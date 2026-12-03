@@ -1,3 +1,7 @@
+> **eze-paz/blink**: a fork of [jart/blink](https://github.com/jart/blink) maintained for
+> walios (x86-64 Linux programs inside a browser, built as `blink.wasm`). Branch `walios`
+> carries the changes; `master` tracks upstream. Licence unchanged (ISC, see LICENSE).
+
 ![Screenshot of Blink running GCC 9.4.0](blink/blink-gcc.png)
 
 # Blinkenlights
