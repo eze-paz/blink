@@ -594,9 +594,9 @@ static int Cmps(int imm, float x, float y) {
     case 4:
       return x != y ? -1 : 0;
     case 5:
-      return x >= y ? -1 : 0;
+      return !(x < y) ? -1 : 0;  // NLT: true when unordered
     case 6:
-      return x > y ? -1 : 0;
+      return !(x <= y) ? -1 : 0;  // NLE: true when unordered
     case 7:
       return !(isnan(x) || isnan(y)) ? -1 : 0;
     default:
@@ -617,9 +617,9 @@ static i32 Cmpd(int imm, double x, double y) {
     case 4:
       return x != y ? -1 : 0;
     case 5:
-      return x >= y ? -1 : 0;
+      return !(x < y) ? -1 : 0;  // NLT: true when unordered
     case 6:
-      return x > y ? -1 : 0;
+      return !(x <= y) ? -1 : 0;  // NLE: true when unordered
     case 7:
       return !(isnan(x) || isnan(y)) ? -1 : 0;
     default:
