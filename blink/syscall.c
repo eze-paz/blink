@@ -4128,16 +4128,34 @@ static int SysSigaltstack(struct Machine *m, i64 newaddr, i64 oldaddr) {
   return 0;
 }
 
+// Guest clock ids: the Linux ones, plus the CPU-time clocks glibc encodes for
+// pthread_getcpuclockid/clock_getcpuclockid (negative: ~id << 3 | per-thread 4
+// | type 2 = sched). Only the caller's own thread and process are supported.
+static int XlatGuestClock(struct Machine *m, int clock, clock_t *sysclock) {
+  int id;
+  if (clock == CLOCK_REALTIME_LINUX) {
+    *sysclock = CLOCK_REALTIME;
+    return 0;
+  }
+  if (clock >= 0) return XlatClock(clock, sysclock);
+  id = ~(clock >> 3);
+  if ((clock & 3) == 3) return einval();
+  if (clock & 4) {
+    if (id && id != m->tid) return einval();
+    *sysclock = CLOCK_THREAD_CPUTIME_ID;
+  } else {
+    if (id && id != m->system->pid) return einval();
+    *sysclock = CLOCK_PROCESS_CPUTIME_ID;
+  }
+  return 0;
+}
+
 static int SysClockGettime(struct Machine *m, int clock, i64 ts) {
   int rc;
   clock_t sysclock;
   struct timespec htimespec;
   struct timespec_linux gtimespec;
-  if (clock == CLOCK_REALTIME_LINUX) {
-    sysclock = CLOCK_REALTIME;
-  } else if (XlatClock(clock, &sysclock) == -1) {
-    return -1;
-  }
+  if (XlatGuestClock(m, clock, &sysclock) == -1) return -1;
   if ((rc = clock_gettime(sysclock, &htimespec)) != -1) {
     if (ts) {
       Write64(gtimespec.sec, htimespec.tv_sec);
@@ -4148,26 +4166,20 @@ static int SysClockGettime(struct Machine *m, int clock, i64 ts) {
   return rc;
 }
 
-#ifdef HAVE_CLOCK_SETTIME
+// Setting a clock is a host-wide change; an emulated process never gets to.
 static int SysClockSettime(struct Machine *m, int clock, i64 ts) {
   clock_t sysclock;
-  struct timespec ht;
-  const struct timespec_linux *gt;
-  if (XlatClock(clock, &sysclock) == -1) return -1;
-  if ((gt = (const struct timespec_linux *)SchlepR(m, ts, sizeof(*gt)))) {
-    ht.tv_sec = Read64(gt->sec);
-    ht.tv_nsec = Read64(gt->nsec);
-  }
-  return clock_settime(sysclock, &ht);
+  if (XlatGuestClock(m, clock, &sysclock) == -1) return -1;
+  if (!SchlepR(m, ts, sizeof(struct timespec_linux))) return -1;
+  return eperm();
 }
-#endif
 
 static int SysClockGetres(struct Machine *m, int clock, i64 ts) {
   int rc;
   clock_t sysclock;
   struct timespec htimespec;
   struct timespec_linux gtimespec;
-  if (XlatClock(clock, &sysclock) == -1) return -1;
+  if (XlatGuestClock(m, clock, &sysclock) == -1) return -1;
   if ((rc = clock_getres(sysclock, &htimespec)) != -1) {
     if (ts) {
       Write64(gtimespec.sec, htimespec.tv_sec);
@@ -5594,9 +5606,7 @@ void OpSyscall(P) {
     SYSCALL(3, 0x0D9, "getdents", SysGetdents, STRACE_3);
     SYSCALL(1, 0x0DA, "set_tid_address", SysSetTidAddress, STRACE_1);
     SYSCALL(4, 0x0DD, "fadvise", SysFadvise, STRACE_4);
-#ifdef HAVE_CLOCK_SETTIME
     SYSCALL(2, 0x0E3, "clock_settime", SysClockSettime, STRACE_2);
-#endif
     SYSCALL(2, 0x0E5, "clock_getres", SysClockGetres, STRACE_2);
     SYSCALL(4, 0x0E6, "clock_nanosleep", SysClockNanosleep, STRACE_CLOCK_SLEEP);
     SYSCALL(2, 0x084, "utime", SysUtime, STRACE_2);
