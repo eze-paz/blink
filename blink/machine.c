@@ -37,6 +37,7 @@
 #include "blink/flag.h"
 #include "blink/flags.h"
 #include "blink/fpu.h"
+#include "blink/ldbl.h"
 #include "blink/jit.h"
 #include "blink/likely.h"
 #include "blink/log.h"
@@ -1238,7 +1239,11 @@ static void OpFxsave(P) {
   Write16(buf + 0, m->fpu.cw);
 #ifndef DISABLE_X87
   Write16(buf + 2, m->fpu.sw);
-  Write8(buf + 4, m->fpu.tw);
+  {
+    int i, t = 0;  // abridged tag byte: bit i set = physical register i in use
+    for (i = 0; i < 8; ++i) t |= ((m->fpu.tw >> (i * 2) & 3) != 3) << i;
+    Write8(buf + 4, t);
+  }
   Write16(buf + 6, m->fpu.op);
   Write32(buf + 8, m->fpu.ip);
 #endif
@@ -1246,7 +1251,13 @@ static void OpFxsave(P) {
   v = ComputeAddress(A);
   CopyToUser(m, v + 0, buf, 32);
 #ifndef DISABLE_X87
-  CopyToUser(m, v + 32, m->fpu.st, 128);
+  {
+    int i;
+    u8 st[128];
+    memset(st, 0, sizeof(st));
+    for (i = 0; i < 8; ++i) SerializeLdbl(st + i * 16, *FpuSt(m, i));
+    CopyToUser(m, v + 32, st, 128);
+  }
 #endif
   CopyToUser(m, v + 160, m->xmm, 256);
   SetWriteAddr(m, v, 416);
@@ -1258,14 +1269,20 @@ static void OpFxrstor(P) {
   v = ComputeAddress(A);
   SetReadAddr(m, v, 416);
   CopyFromUser(m, buf, v + 0, 32);
-#ifndef DISABLE_X87
-  CopyFromUser(m, m->fpu.st, v + 32, 128);
-#endif
   CopyFromUser(m, m->xmm, v + 160, 256);
   m->fpu.cw = Load16(buf + 0);
 #ifndef DISABLE_X87
-  m->fpu.sw = Load16(buf + 2);
-  m->fpu.tw = Load8(buf + 4);
+  m->fpu.sw = Load16(buf + 2);  // before FpuSt: the image is in ST(i) order
+  {
+    int i;
+    u8 st[128];
+    CopyFromUser(m, st, v + 32, 128);
+    for (i = 0; i < 8; ++i) *FpuSt(m, i) = DeserializeLdbl(st + i * 16);
+    // abridged tag byte: bit i set = physical register i is not empty
+    for (m->fpu.tw = 0, i = 0; i < 8; ++i) {
+      if (!(buf[4] >> i & 1)) m->fpu.tw |= 3 << (i * 2);
+    }
+  }
   m->fpu.op = Load16(buf + 6);
   m->fpu.ip = Load32(buf + 8);
 #endif

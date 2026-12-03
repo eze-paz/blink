@@ -49,9 +49,9 @@
 
 #define FpuSt(m, i) ((m)->fpu.st + (((i) + ((m->fpu.sw & kFpuSwSp) >> 11)) & 7))
 
-double FpuPop(struct Machine *);
+fpu_t FpuPop(struct Machine *);
 int FpuGetTag(struct Machine *, unsigned);
-void FpuPush(struct Machine *, double);
+void FpuPush(struct Machine *, fpu_t);
 void FpuSetTag(struct Machine *, unsigned, unsigned);
 void OpFinit(struct Machine *);
 void OpFpu(P);

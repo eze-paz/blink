@@ -22,6 +22,7 @@
 #include "blink/tsan.h"
 #include "blink/tunables.h"
 #include "blink/x86.h"
+#include "blink/x87.h"
 
 #define EXIT_FAILURE_EXEC_FAILED 127
 #define EXIT_FAILURE_WITH_SIGNAL(sig) 128 + sig
@@ -198,7 +199,7 @@ struct FileMap {
 
 struct MachineFpu {
 #ifndef DISABLE_X87
-  double st[8];
+  fpu_t st[8];
   u32 sw;
   int tw;
   int op;

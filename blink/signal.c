@@ -27,6 +27,7 @@
 #include "blink/atomic.h"
 #include "blink/bitscan.h"
 #include "blink/endian.h"
+#include "blink/fpu.h"
 #include "blink/ldbl.h"
 #include "blink/linux.h"
 #include "blink/log.h"
@@ -112,7 +113,7 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
   {
     int i;
     for (i = 0; i < 8; ++i) {
-      SerializeLdbl(sf.fp.st[i], m->fpu.st[i]);
+      SerializeLdbl(sf.fp.st[i], *FpuSt(m, i));
     }
   }
 #endif
@@ -209,7 +210,7 @@ void SigRestore(struct Machine *m) {
   {
     int i;
     for (i = 0; i < 8; ++i) {
-      m->fpu.st[i] = DeserializeLdbl(sf.fp.st[i]);
+      *FpuSt(m, i) = DeserializeLdbl(sf.fp.st[i]);
     }
   }
 #endif

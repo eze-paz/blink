@@ -18,6 +18,8 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/fpu.h"
 
+#include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,30 +63,180 @@ static void OpFldcw(struct Machine *m) {
 
 #ifndef DISABLE_X87
 
+#if X87_EXTENDED
+#define L(f) f##l
+#else
+#define L(f) f
+#endif
+
+#if LDBL_MANT_DIG == 113
+typedef unsigned __int128 u128;
+
+// Rounds a binary128 result to what x87 keeps: a 64-bit significand (or 53/24
+// under the precision-control field), using the rounding-control field. x87
+// and binary128 share the exponent range, and binary128's subnormal scale is
+// x87's shifted by 49 bits, so this is plain rounding of the low bits.
+static fpu_t FpuNarrow(struct Machine *m, fpu_t x) {
+  u128 v, sign, mask, rem, half;
+  int drop;
+  bool up;
+  memcpy(&v, &x, 16);
+  if (((v >> 112) & 0x7fff) == 0x7fff) return x;  // inf, nan
+  drop = 49;
+  if (((v >> 112) & 0x7fff) != 0) {
+    switch ((m->fpu.cw & kFpuCwPc) >> 8) {
+      case 0:
+        drop += 40;  // 24-bit significand
+        break;
+      case 2:
+        drop += 11;  // 53-bit significand
+        break;
+      default:
+        break;
+    }
+  }
+  sign = v >> 127 << 127;
+  v &= ~sign;
+  mask = ((u128)1 << drop) - 1;
+  half = (u128)1 << (drop - 1);
+  rem = v & mask;
+  if (!rem) return x;
+  v &= ~mask;
+  switch ((m->fpu.cw & kFpuCwRc) >> 10) {
+    case 0:
+      up = rem > half || (rem == half && ((v >> drop) & 1));
+      break;
+    case 1:
+      up = !!sign;  // toward -inf
+      break;
+    case 2:
+      up = !sign;  // toward +inf
+      break;
+    default:
+      up = false;
+      break;
+  }
+  if (up) v += mask + 1;  // a carry into the exponent is the next binade / inf
+  v |= sign;
+  memcpy(&x, &v, 16);
+  return x;
+}
+
+// musl's binary128 expl/log2l/log1pl are double-precision placeholders, so the
+// two x87 transcendental primitives are computed here in binary128 (about 110
+// good bits), which leaves the final rounding to 64 bits as the only error.
+static const fpu_t kLn2 = 0.693147180559945309417232121458176568L;
+static const fpu_t kLog2e = 1.442695040888963407359924681001892137L;
+
+static fpu_t Expm1Kernel(fpu_t t) {
+  int n, k = 0;
+  fpu_t term, sum;
+  while (fabsl(t) > 0x1p-8L) t *= 0.5L, ++k;
+  for (term = sum = t, n = 2; n < 40; ++n) {
+    term *= t / n;
+    sum += term;
+    if (fabsl(term) <= 0x1p-120L * fabsl(sum)) break;
+  }
+  while (k--) sum = sum * (sum + 2);  // expm1(2t) = expm1(t) * (expm1(t) + 2)
+  return sum;
+}
+
+// 2 * atanh(s) / ln 2, i.e. log2((1 + s) / (1 - s)), for |s| <= ~0.18
+static fpu_t Log2Series(fpu_t s) {
+  int n;
+  fpu_t s2, term, sum;
+  for (s2 = s * s, term = sum = s, n = 3; n < 99; n += 2) {
+    term *= s2;
+    sum += term / n;
+    if (fabsl(term) <= 0x1p-120L * fabsl(sum)) break;
+  }
+  return 2 * kLog2e * sum;
+}
+
+static fpu_t Log2Kernel(fpu_t x) {  // x > 0, finite
+  int e;
+  fpu_t f = frexpl(x, &e);  // [0.5, 1)
+  if (f < 0.70710678118654752440084436210484903928L) f *= 2, --e;
+  return e + Log2Series((f - 1) / (f + 1));
+}
+
+static fpu_t f2xm1(fpu_t x) {
+  if (!isfinite(x)) return expm1l(x);  // -inf -> -1, +inf, nan
+  if (!x) return x;
+  if (fabsl(x) > 20000) return x > 0 ? INFINITY : -1;
+  return Expm1Kernel(x * kLn2);
+}
+
+static fpu_t fyl2x(fpu_t x, fpu_t y) {
+  if (!(x > 0) || isinf(x) || isnan(y)) return y * log2l(x);
+  if (isinf(y)) return x == 1 ? y * 0 : y * (x > 1 ? 1 : -1);
+  return y * Log2Kernel(x);
+}
+
+static fpu_t fyl2xp1(fpu_t x, fpu_t y) {
+  if (isnan(x) || isnan(y) || isinf(x) || isinf(y) || !(x > -1)) {
+    return y * log2l(x + 1);
+  }
+  if (fabsl(x) > 0.3L) return y * Log2Kernel(x + 1);
+  return y * Log2Series(x / (2 + x));
+}
+
+#else
+
+static fpu_t FpuNarrow(struct Machine *m, fpu_t x) {
+  return x;  // the host format is the register format
+}
+
+static fpu_t f2xm1(fpu_t x) {
+  return L(exp2)(x) - 1;
+}
+
+static fpu_t fyl2x(fpu_t x, fpu_t y) {
+  return y * L(log2)(x);
+}
+
+static fpu_t fyl2xp1(fpu_t x, fpu_t y) {
+  return y * L(log2)(x + 1);
+}
+
+#endif
+
+static i16 FpuToI16(fpu_t x) {  // x86 integer indefinite when out of range
+  return x > -32769.0L && x < 32768.0L ? (i16)x : INT16_MIN;
+}
+
+static i32 FpuToI32(fpu_t x) {
+  return x > -2147483649.0L && x < 2147483648.0L ? (i32)x : INT32_MIN;
+}
+
+static i64 FpuToI64(fpu_t x) {
+  return x >= -0x1p63L && x < 0x1p63L ? (i64)x : INT64_MIN;
+}
+
 static void OnFpuStackOverflow(struct Machine *m) {
   m->fpu.sw |= kFpuSwIe | kFpuSwC1 | kFpuSwSf;
 }
 
-static double OnFpuStackUnderflow(struct Machine *m) {
+static fpu_t OnFpuStackUnderflow(struct Machine *m) {
   m->fpu.sw |= kFpuSwIe | kFpuSwSf;
   m->fpu.sw &= ~kFpuSwC1;
   return -NAN;
 }
 
-static double St(struct Machine *m, int i) {
+static fpu_t St(struct Machine *m, int i) {
   if (FpuGetTag(m, i) == kFpuTagEmpty) OnFpuStackUnderflow(m);
   return *FpuSt(m, i);
 }
 
-static double St0(struct Machine *m) {
+static fpu_t St0(struct Machine *m) {
   return St(m, 0);
 }
 
-static double St1(struct Machine *m) {
+static fpu_t St1(struct Machine *m) {
   return St(m, 1);
 }
 
-static double StRm(struct Machine *m, u64 rde) {
+static fpu_t StRm(struct Machine *m, u64 rde) {
   return St(m, ModrmRm(rde));
 }
 
@@ -96,20 +248,20 @@ static void FpuClearOutOfRangeIndicator(struct Machine *m) {
   m->fpu.sw &= ~kFpuSwC2;
 }
 
-static void FpuSetSt0(struct Machine *m, double x) {
-  *FpuSt(m, 0) = x;
+static void FpuSetSt0(struct Machine *m, fpu_t x) {
+  *FpuSt(m, 0) = FpuNarrow(m, x);
 }
 
-static void FpuSetStRm(struct Machine *m, u64 rde, double x) {
-  *FpuSt(m, ModrmRm(rde)) = x;
+static void FpuSetStRm(struct Machine *m, u64 rde, fpu_t x) {
+  *FpuSt(m, ModrmRm(rde)) = FpuNarrow(m, x);
 }
 
-static void FpuSetStPop(struct Machine *m, int i, double x) {
-  *FpuSt(m, i) = x;
+static void FpuSetStPop(struct Machine *m, int i, fpu_t x) {
+  *FpuSt(m, i) = FpuNarrow(m, x);
   FpuPop(m);
 }
 
-static void FpuSetStRmPop(struct Machine *m, u64 rde, double x) {
+static void FpuSetStRmPop(struct Machine *m, u64 rde, fpu_t x) {
   FpuSetStPop(m, ModrmRm(rde), x);
 }
 
@@ -159,12 +311,12 @@ static void FpuSetMemoryDouble(struct Machine *m, double f) {
   FpuSetMemoryLong(m, u.i);
 }
 
-static double FpuGetMemoryLdbl(struct Machine *m) {
+static fpu_t FpuGetMemoryLdbl(struct Machine *m) {
   u8 b[10];
   return DeserializeLdbl(Load(m, m->fpu.dp, 10, b));
 }
 
-static void FpuSetMemoryLdbl(struct Machine *m, double f) {
+static void FpuSetMemoryLdbl(struct Machine *m, fpu_t f) {
   void *p[2];
   u8 b[10], t[10];
   SerializeLdbl(b, f);
@@ -172,31 +324,22 @@ static void FpuSetMemoryLdbl(struct Machine *m, double f) {
   EndStore(m, m->fpu.dp, 10, p, t);
 }
 
-static double f2xm1(double x) {
-  return exp2(x) - 1;
-}
-
-static double fyl2x(double x, double y) {
-  return y * log2(x);
-}
-
-static double fyl2xp1(double x, double y) {
-  return y * log2(x + 1);
-}
-
-static double fscale(double significand, double exponent) {
+static fpu_t fscale(fpu_t significand, fpu_t exponent) {
   if (isunordered(significand, exponent)) return NAN;
-  return ldexp(significand, exponent);
+  exponent = L(trunc)(exponent);  // fscale truncates ST(1) toward zero
+  return L(ldexp)(significand, exponent > 70000   ? 70000
+                               : exponent < -70000 ? -70000
+                                                   : (int)exponent);
 }
 
-static double x87remainder(double x, double y, u32 *sw,
-                           double rem(double, double), double rnd(double)) {
+static fpu_t x87remainder(fpu_t x, fpu_t y, u32 *sw,
+                           fpu_t rem(fpu_t, fpu_t), fpu_t rnd(fpu_t)) {
   int s;
-  long q;
-  double r;
+  i64 q;
+  fpu_t r;
   s = 0;
   r = rem(x, y);
-  q = rnd(x / y);
+  q = FpuToI64(L(fmod)(rnd(x / y), 0x1p62L));  // only the low 3 bits are used
   s &= ~kFpuSwC2; /* ty libm */
   if (q & 1) s |= kFpuSwC1;
   if (q & 2) s |= kFpuSwC3;
@@ -205,110 +348,61 @@ static double x87remainder(double x, double y, u32 *sw,
   return r;
 }
 
-static double fprem(double dividend, double modulus, u32 *sw) {
-  return x87remainder(dividend, modulus, sw, fmod, trunc);
+static fpu_t fprem(fpu_t dividend, fpu_t modulus, u32 *sw) {
+  return x87remainder(dividend, modulus, sw, L(fmod), L(trunc));
 }
 
-static double fprem1(double dividend, double modulus, u32 *sw) {
-  return x87remainder(dividend, modulus, sw, remainder, rint);
+static fpu_t fprem1(fpu_t dividend, fpu_t modulus, u32 *sw) {
+  return x87remainder(dividend, modulus, sw, L(remainder), L(rint));
 }
 
-static double FpuAdd(struct Machine *m, double x, double y) {
-  if (!isunordered(x, y)) {
-    switch (isinf(y) << 1 | isinf(x)) {
-      case 0:
-        return x + y;
-      case 1:
-        return x;
-      case 2:
-        return y;
-      case 3:
-        if (signbit(x) == signbit(y)) {
-          return x;
-        } else {
-          m->fpu.sw |= kFpuSwIe;
-          return copysign(NAN, x);
-        }
-      default:
-        __builtin_unreachable();
-    }
-  } else {
-    return NAN;
+// IEEE arithmetic already gives x87's results for infinities, zeros and
+// signed overflow; what is left is the invalid case (inf-inf, 0*inf, 0/0,
+// inf/inf), where x87 raises IE and returns the "real indefinite" -NaN, and
+// NaN operands, which propagate.
+static fpu_t FpuResult(struct Machine *m, fpu_t x, fpu_t y, fpu_t r) {
+  if (isunordered(x, y)) return isnan(x) ? x : y;
+  if (isnan(r)) {
+    m->fpu.sw |= kFpuSwIe;
+    return -NAN;
   }
+  return r;
 }
 
-static double FpuSub(struct Machine *m, double x, double y) {
-  if (!isunordered(x, y)) {
-    switch (isinf(y) << 1 | isinf(x)) {
-      case 0:
-        return x - y;
-      case 1:
-        return -x;
-      case 2:
-        return y;
-      case 3:
-        if (signbit(x) == signbit(y)) {
-          m->fpu.sw |= kFpuSwIe;
-          return copysign(NAN, x);
-        } else {
-          return y;
-        }
-      default:
-        __builtin_unreachable();
-    }
-  } else {
-    return NAN;
-  }
+static fpu_t FpuAdd(struct Machine *m, fpu_t x, fpu_t y) {
+  return FpuResult(m, x, y, x + y);
 }
 
-static double FpuMul(struct Machine *m, double x, double y) {
-  if (!isunordered(x, y)) {
-    if (!((isinf(x) && !y) || (isinf(y) && !x))) {
-      return x * y;
-    } else {
-      m->fpu.sw |= kFpuSwIe;
-      return -NAN;
-    }
-  } else {
-    return NAN;
-  }
+static fpu_t FpuSub(struct Machine *m, fpu_t x, fpu_t y) {
+  return FpuResult(m, x, y, x - y);
 }
 
-static double FpuDiv(struct Machine *m, double x, double y) {
-  if (!isunordered(x, y)) {
-    if (x || y) {
-      if (y) {
-        return x / y;
-      } else {
-        m->fpu.sw |= kFpuSwZe;
-        return copysign(INFINITY, x);
-      }
-    } else {
-      m->fpu.sw |= kFpuSwIe;
-      return copysign(NAN, x);
-    }
-  } else {
-    return NAN;
-  }
+static fpu_t FpuMul(struct Machine *m, fpu_t x, fpu_t y) {
+  return FpuResult(m, x, y, x * y);
 }
 
-static double FpuRound(struct Machine *m, double x) {
+static fpu_t FpuDiv(struct Machine *m, fpu_t x, fpu_t y) {
+  if (!y && x && !isnan(x) && !isinf(x)) m->fpu.sw |= kFpuSwZe;
+  return FpuResult(m, x, y, x / y);
+}
+
+static fpu_t FpuRound(struct Machine *m, fpu_t x) {
   switch ((m->fpu.cw & kFpuCwRc) >> 10) {
     case 0:
-      return rint(x);
+      return L(rint)(x);
     case 1:
-      return floor(x);
+      return L(floor)(x);
     case 2:
-      return ceil(x);
+      return L(ceil)(x);
     case 3:
-      return trunc(x);
+      return L(trunc)(x);
     default:
       __builtin_unreachable();
   }
 }
 
-static void FpuCompare(struct Machine *m, double y) {
-  double x = St0(m);
+static void FpuCompare(struct Machine *m, fpu_t y) {
+  fpu_t x = St0(m);
   m->fpu.sw &= ~(kFpuSwC0 | kFpuSwC1 | kFpuSwC2 | kFpuSwC3);
   if (!isunordered(x, y)) {
     if (x < y) m->fpu.sw |= kFpuSwC0;
@@ -319,7 +413,7 @@ static void FpuCompare(struct Machine *m, double y) {
 }
 
 static void OpFxam(struct Machine *m) {
-  double x;
+  fpu_t x;
   x = *FpuSt(m, 0);
   m->fpu.sw &= ~(kFpuSwC0 | kFpuSwC1 | kFpuSwC2 | kFpuSwC3);
   if (signbit(x)) m->fpu.sw |= kFpuSwC1;
@@ -405,7 +499,7 @@ static void OpFchs(struct Machine *m) {
 }
 
 static void OpFabs(struct Machine *m) {
-  FpuSetSt0(m, fabs(St0(m)));
+  FpuSetSt0(m, L(fabs)(St0(m)));
 }
 
 static void OpF2xm1(struct Machine *m) {
@@ -422,32 +516,32 @@ static void OpFyl2xp1(struct Machine *m) {
 
 static void OpFcos(struct Machine *m) {
   FpuClearOutOfRangeIndicator(m);
-  FpuSetSt0(m, cos(St0(m)));
+  FpuSetSt0(m, L(cos)(St0(m)));
 }
 
 static void OpFsin(struct Machine *m) {
   FpuClearOutOfRangeIndicator(m);
-  FpuSetSt0(m, sin(St0(m)));
+  FpuSetSt0(m, L(sin)(St0(m)));
 }
 
 static void OpFptan(struct Machine *m) {
   FpuClearOutOfRangeIndicator(m);
-  FpuSetSt0(m, tan(St0(m)));
+  FpuSetSt0(m, L(tan)(St0(m)));
   FpuPush(m, 1);
 }
 
 static void OpFsincos(struct Machine *m) {
-  double tsin, tcos;
+  fpu_t tsin, tcos;
   FpuClearOutOfRangeIndicator(m);
-  tsin = sin(St0(m));
-  tcos = cos(St0(m));
+  tsin = L(sin)(St0(m));
+  tcos = L(cos)(St0(m));
   FpuSetSt0(m, tsin);
   FpuPush(m, tcos);
 }
 
 static void OpFpatan(struct Machine *m) {
   FpuClearRoundup(m);
-  FpuSetStPop(m, 1, atan2(St1(m), St0(m)));
+  FpuSetStPop(m, 1, L(atan2)(St1(m), St0(m)));
 }
 
 static void OpFcom(struct Machine *m, u64 rde) {
@@ -672,7 +766,7 @@ static void OpFidivrs(struct Machine *m) {
 
 static void OpFsqrt(struct Machine *m) {
   FpuClearRoundup(m);
-  FpuSetSt0(m, sqrt(St0(m)));
+  FpuSetSt0(m, L(sqrt)(St0(m)));
 }
 
 static void OpFrndint(struct Machine *m) {
@@ -701,9 +795,9 @@ static void OpFincstp(struct Machine *m) {
 }
 
 static void OpFxtract(struct Machine *m) {
-  double x = St0(m);
-  FpuSetSt0(m, logb(x));
-  FpuPush(m, ldexp(x, -ilogb(x)));
+  fpu_t x = St0(m);
+  FpuSetSt0(m, L(logb)(x));
+  FpuPush(m, L(ldexp)(x, -L(ilogb)(x)));
 }
 
 static void OpFld(struct Machine *m, u64 rde) {
@@ -745,7 +839,7 @@ static void OpFstp(struct Machine *m, u64 rde) {
 }
 
 static void OpFxch(struct Machine *m, u64 rde) {
-  double t = StRm(m, rde);
+  fpu_t t = StRm(m, rde);
   FpuSetStRm(m, rde, St0(m));
   FpuSetSt0(m, t);
 }
@@ -758,36 +852,36 @@ static void OpFldl(struct Machine *m) {
   FpuPush(m, FpuGetMemoryDouble(m));
 }
 
-static double Fld1(void) {
+static fpu_t Fld1(void) {
   return 1;
 }
 
-static double Fldl2t(void) {
+static fpu_t Fldl2t(void) {
   return 0xd.49a784bcd1b8afep-2L; /* log₂10 */
 }
 
-static double Fldl2e(void) {
+static fpu_t Fldl2e(void) {
   return 0xb.8aa3b295c17f0bcp-3L; /* log₂𝑒 */
 }
 
-static double Fldpi(void) {
+static fpu_t Fldpi(void) {
   return 0x1.921fb54442d1846ap+1L; /* π */
 }
 
-static double Fldlg2(void) {
+static fpu_t Fldlg2(void) {
   return 0x9.a209a84fbcff799p-5L; /* log₁₀2 */
 }
 
-static double Fldln2(void) {
+static fpu_t Fldln2(void) {
   return 0xb.17217f7d1cf79acp-4L; /* logₑ2 */
 }
 
-static double Fldz(void) {
+static fpu_t Fldz(void) {
   return 0;
 }
 
 static void OpFldConstant(struct Machine *m, u64 rde) {
-  double x;
+  fpu_t x;
   switch (ModrmRm(rde)) {
     CASE(0, x = Fld1());
     CASE(1, x = Fldl2t());
@@ -815,27 +909,27 @@ static void OpFildll(struct Machine *m) {
 }
 
 static void OpFisttpl(struct Machine *m) {
-  FpuSetMemoryInt(m, FpuPop(m));
+  FpuSetMemoryInt(m, FpuToI32(FpuPop(m)));
 }
 
 static void OpFisttpll(struct Machine *m) {
-  FpuSetMemoryLong(m, FpuPop(m));
+  FpuSetMemoryLong(m, FpuToI64(FpuPop(m)));
 }
 
 static void OpFisttps(struct Machine *m) {
-  FpuSetMemoryShort(m, FpuPop(m));
+  FpuSetMemoryShort(m, FpuToI16(FpuPop(m)));
 }
 
 static void OpFists(struct Machine *m) {
-  FpuSetMemoryShort(m, FpuRound(m, St0(m)));
+  FpuSetMemoryShort(m, FpuToI16(FpuRound(m, St0(m))));
 }
 
 static void OpFistl(struct Machine *m) {
-  FpuSetMemoryInt(m, FpuRound(m, St0(m)));
+  FpuSetMemoryInt(m, FpuToI32(FpuRound(m, St0(m))));
 }
 
 static void OpFistll(struct Machine *m) {
-  FpuSetMemoryLong(m, FpuRound(m, St0(m)));
+  FpuSetMemoryLong(m, FpuToI64(FpuRound(m, St0(m))));
 }
 
 static void OpFistpl(struct Machine *m) {
@@ -854,7 +948,7 @@ static void OpFistps(struct Machine *m) {
 }
 
 static void OpFcomi(struct Machine *m, u64 rde) {
-  double x, y;
+  fpu_t x, y;
   x = St0(m);
   y = StRm(m, rde);
   if (!isunordered(x, y)) {
@@ -1009,15 +1103,15 @@ void FpuSetTag(struct Machine *m, unsigned i, unsigned t) {
   m->fpu.tw |= t << i;
 }
 
-void FpuPush(struct Machine *m, double x) {
+void FpuPush(struct Machine *m, fpu_t x) {
   if (FpuGetTag(m, -1) != kFpuTagEmpty) OnFpuStackOverflow(m);
   m->fpu.sw = (m->fpu.sw & ~kFpuSwSp) | ((m->fpu.sw - (1 << 11)) & kFpuSwSp);
-  *FpuSt(m, 0) = x;
+  *FpuSt(m, 0) = FpuNarrow(m, x);
   FpuSetTag(m, 0, kFpuTagValid);
 }
 
-double FpuPop(struct Machine *m) {
-  double x;
+fpu_t FpuPop(struct Machine *m) {
+  fpu_t x;
   if (FpuGetTag(m, 0) != kFpuTagEmpty) {
     x = *FpuSt(m, 0);
     FpuSetTag(m, 0, kFpuTagEmpty);
