@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "blink/builtin.h"
@@ -51,12 +52,20 @@ static double SseRoundDouble(struct Machine *m, double x) {
   }
 }
 
+// x86 float->int conversions return the "integer indefinite" value (the most negative
+// integer) for NaN and out-of-range inputs. A C cast is undefined there (wasm saturates).
+static i32 X86ToI32(double x) {
+  return x > -2147483649.0 && x < 2147483648.0 ? (i32)x : INT32_MIN;
+}
+static i64 X86ToI64(double x) {
+  return x >= -9223372036854775808.0 && x < 9223372036854775808.0 ? (i64)x : INT64_MIN;
+}
+
 static void OpGdqpWssCvttss2si(P) {
   i64 n;
   union FloatPun f;
   f.i = Read32(GetModrmRegisterXmmPointerRead4(A));
-  n = f.f;
-  if (!Rexw(rde)) n &= 0xffffffff;
+  n = Rexw(rde) ? X86ToI64(f.f) : (u32)X86ToI32(f.f);
   Put64(RegRexrReg(m, rde), n);
 }
 
@@ -64,8 +73,7 @@ static void OpGdqpWsdCvttsd2si(P) {
   i64 n;
   union DoublePun d;
   d.i = Read64(GetModrmRegisterXmmPointerRead8(A));
-  n = d.f;
-  if (!Rexw(rde)) n &= 0xffffffff;
+  n = Rexw(rde) ? X86ToI64(d.f) : (u32)X86ToI32(d.f);
   Put64(RegRexrReg(m, rde), n);
 }
 
@@ -73,8 +81,7 @@ static void OpGdqpWssCvtss2si(P) {
   i64 n;
   union FloatPun f;
   f.i = Read32(GetModrmRegisterXmmPointerRead4(A));
-  n = rintf(f.f);
-  if (!Rexw(rde)) n &= 0xffffffff;
+  n = Rexw(rde) ? X86ToI64(rintf(f.f)) : (u32)X86ToI32(rintf(f.f));
   Put64(RegRexrReg(m, rde), n);
 }
 
@@ -82,8 +89,7 @@ static void OpGdqpWsdCvtsd2si(P) {
   i64 n;
   union DoublePun d;
   d.i = Read64(GetModrmRegisterXmmPointerRead8(A));
-  n = SseRoundDouble(m, d.f);
-  if (!Rexw(rde)) n &= 0xffffffff;
+  n = Rexw(rde) ? X86ToI64(SseRoundDouble(m, d.f)) : (u32)X86ToI32(SseRoundDouble(m, d.f));
   Put64(RegRexrReg(m, rde), n);
 }
 
@@ -183,16 +189,16 @@ static void OpPpiWpsqCvtps2pi(P) {
   f[1].i = Read32(p + 1 * 4);
   switch ((m->mxcsr & kMxcsrRc) >> 13) {
     case 0:
-      for (i = 0; i < 2; ++i) n[i] = rintf(f[i].f);
+      for (i = 0; i < 2; ++i) n[i] = X86ToI32(rintf(f[i].f));
       break;
     case 1:
-      for (i = 0; i < 2; ++i) n[i] = floorf(f[i].f);
+      for (i = 0; i < 2; ++i) n[i] = X86ToI32(floorf(f[i].f));
       break;
     case 2:
-      for (i = 0; i < 2; ++i) n[i] = ceilf(f[i].f);
+      for (i = 0; i < 2; ++i) n[i] = X86ToI32(ceilf(f[i].f));
       break;
     case 3:
-      for (i = 0; i < 2; ++i) n[i] = truncf(f[i].f);
+      for (i = 0; i < 2; ++i) n[i] = X86ToI32(truncf(f[i].f));
       break;
     default:
       __builtin_unreachable();
@@ -208,8 +214,8 @@ static void OpPpiWpsqCvttps2pi(P) {
   p = GetModrmRegisterXmmPointerRead8(A);
   f[0].i = Read32(p + 0);
   f[1].i = Read32(p + 4);
-  n[0] = f[0].f;
-  n[1] = f[1].f;
+  n[0] = X86ToI32(f[0].f);
+  n[1] = X86ToI32(f[1].f);
   Put32(MmReg(m, rde) + 0, n[0]);
   Put32(MmReg(m, rde) + 4, n[1]);
 }
@@ -222,7 +228,7 @@ static void OpPpiWpdCvtpd2pi(P) {
   p = GetModrmRegisterXmmPointerRead16(A);
   d[0].i = Read64(p + 0);
   d[1].i = Read64(p + 8);
-  for (i = 0; i < 2; ++i) n[i] = SseRoundDouble(m, d[i].f);
+  for (i = 0; i < 2; ++i) n[i] = X86ToI32(SseRoundDouble(m, d[i].f));
   Put32(MmReg(m, rde) + 0, n[0]);
   Put32(MmReg(m, rde) + 4, n[1]);
 }
@@ -234,8 +240,8 @@ static void OpPpiWpdCvttpd2pi(P) {
   p = GetModrmRegisterXmmPointerRead16(A);
   d[0].i = Read64(p + 0);
   d[1].i = Read64(p + 8);
-  n[0] = d[0].f;
-  n[1] = d[1].f;
+  n[0] = X86ToI32(d[0].f);
+  n[1] = X86ToI32(d[1].f);
   Put32(MmReg(m, rde) + 0, n[0]);
   Put32(MmReg(m, rde) + 4, n[1]);
 }
@@ -323,10 +329,10 @@ static void OpVdqWpsCvttps2dq(P) {
   f[1].i = Read32(p + 1 * 4);
   f[2].i = Read32(p + 2 * 4);
   f[3].i = Read32(p + 3 * 4);
-  n[0] = f[0].f;
-  n[1] = f[1].f;
-  n[2] = f[2].f;
-  n[3] = f[3].f;
+  n[0] = X86ToI32(f[0].f);
+  n[1] = X86ToI32(f[1].f);
+  n[2] = X86ToI32(f[2].f);
+  n[3] = X86ToI32(f[3].f);
   Put32(XmmRexrReg(m, rde) + 0 * 4, n[0]);
   Put32(XmmRexrReg(m, rde) + 1 * 4, n[1]);
   Put32(XmmRexrReg(m, rde) + 2 * 4, n[2]);
@@ -345,16 +351,16 @@ static void OpVdqWpsCvtps2dq(P) {
   f[3].i = Read32(p + 3 * 4);
   switch ((m->mxcsr & kMxcsrRc) >> 13) {
     case 0:
-      for (i = 0; i < 4; ++i) n[i] = rintf(f[i].f);
+      for (i = 0; i < 4; ++i) n[i] = X86ToI32(rintf(f[i].f));
       break;
     case 1:
-      for (i = 0; i < 4; ++i) n[i] = floorf(f[i].f);
+      for (i = 0; i < 4; ++i) n[i] = X86ToI32(floorf(f[i].f));
       break;
     case 2:
-      for (i = 0; i < 4; ++i) n[i] = ceilf(f[i].f);
+      for (i = 0; i < 4; ++i) n[i] = X86ToI32(ceilf(f[i].f));
       break;
     case 3:
-      for (i = 0; i < 4; ++i) n[i] = truncf(f[i].f);
+      for (i = 0; i < 4; ++i) n[i] = X86ToI32(truncf(f[i].f));
       break;
     default:
       __builtin_unreachable();
@@ -372,8 +378,8 @@ static void OpVdqWpdCvttpd2dq(P) {
   p = GetModrmRegisterXmmPointerRead16(A);
   d[0].i = Read64(p + 0);
   d[1].i = Read64(p + 8);
-  n[0] = d[0].f;
-  n[1] = d[1].f;
+  n[0] = X86ToI32(d[0].f);
+  n[1] = X86ToI32(d[1].f);
   Put32(XmmRexrReg(m, rde) + 0, n[0]);
   Put32(XmmRexrReg(m, rde) + 4, n[1]);
 }
@@ -386,7 +392,7 @@ static void OpVdqWpdCvtpd2dq(P) {
   p = GetModrmRegisterXmmPointerRead16(A);
   d[0].i = Read64(p + 0);
   d[1].i = Read64(p + 8);
-  for (i = 0; i < 2; ++i) n[i] = SseRoundDouble(m, d[i].f);
+  for (i = 0; i < 2; ++i) n[i] = X86ToI32(SseRoundDouble(m, d[i].f));
   Put32(XmmRexrReg(m, rde) + 0, n[0]);
   Put32(XmmRexrReg(m, rde) + 4, n[1]);
 }
