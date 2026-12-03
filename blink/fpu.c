@@ -499,12 +499,14 @@ static void OpFsubrEstSt(struct Machine *m, u64 rde) {
   FpuSetStRm(m, rde, FpuSub(m, StRm(m, rde), St0(m)));
 }
 
+// DC F0+i (reg 6) is FDIVR ST(i),ST(0): ST(i) = ST(0) / ST(i)    [Intel SDM]
 static void OpFdivEstSt(struct Machine *m, u64 rde) {
-  FpuSetStRm(m, rde, FpuDiv(m, StRm(m, rde), St0(m)));
+  FpuSetStRm(m, rde, FpuDiv(m, St0(m), StRm(m, rde)));
 }
 
+// DC F8+i (reg 7) is FDIV ST(i),ST(0): ST(i) = ST(i) / ST(0)
 static void OpFdivrEstSt(struct Machine *m, u64 rde) {
-  FpuSetStRm(m, rde, FpuDiv(m, St0(m), StRm(m, rde)));
+  FpuSetStRm(m, rde, FpuDiv(m, StRm(m, rde), St0(m)));
 }
 
 static void OpFaddp(struct Machine *m, u64 rde) {
@@ -525,7 +527,7 @@ static void OpFsubp(struct Machine *m, u64 rde) {
 }
 
 static void OpFsubrp(struct Machine *m, u64 rde) {
-  FpuSetStPop(m, 1, FpuSub(m, StRm(m, rde), St0(m)));
+  FpuSetStRmPop(m, rde, FpuSub(m, StRm(m, rde), St0(m)));  // ST(i), not ST(1)
 }
 
 static void OpFdivp(struct Machine *m, u64 rde) {
