@@ -674,7 +674,14 @@ static int SysFutexWait(struct Machine *m,  //
     if (!(0 <= timeout.tv_nsec && timeout.tv_nsec < 1000000000)) {
       return einval();
     }
-    deadline = AddTime(now, timeout);
+    if ((op & ~FUTEX_CLOCK_REALTIME_LINUX) != FUTEX_WAIT_BITSET_LINUX) {
+      deadline = AddTime(now, timeout);  // FUTEX_WAIT: relative timeout
+    } else if (op & FUTEX_CLOCK_REALTIME_LINUX) {
+      deadline = timeout;  // absolute CLOCK_REALTIME, the clock GetTime() reads
+    } else {
+      // absolute CLOCK_MONOTONIC: carry the time left over to our clock
+      deadline = AddTime(now, SubtractTime(timeout, GetMonotonic()));
+    }
   } else {
     deadline = GetMaxTime();
   }
@@ -760,14 +767,20 @@ static int SysFutex(struct Machine *m,  //
       return SysFutexWait(m, uaddr, op, val, timeout_addr);
     case FUTEX_WAKE_LINUX:
       return SysFutexWake(m, uaddr, val);
+    case FUTEX_WAIT_LINUX | FUTEX_CLOCK_REALTIME_LINUX:  // relative timeout
+      return SysFutexWait(m, uaddr, op, val, timeout_addr);
     case FUTEX_WAIT_BITSET_LINUX:
     case FUTEX_WAIT_BITSET_LINUX | FUTEX_CLOCK_REALTIME_LINUX:
-      // will be supported soon
-      // avoid logging when cosmo feature checks this
-      if (!m->system->iscosmo) goto DefaultCase;
-      return einval();
+      // glibc's timed waits (pthread_cond_timedwait, sem_timedwait, ...) use
+      // an absolute deadline. The bitset is not tracked: a waiter woken for
+      // another bitset sees an unchanged word or a spurious wakeup, both of
+      // which futex users must handle anyway.
+      if (!val3) return einval();
+      return SysFutexWait(m, uaddr, op, val, timeout_addr);
+    case FUTEX_WAKE_BITSET_LINUX:
+      if (!val3) return einval();
+      return SysFutexWake(m, uaddr, val);
     default:
-    DefaultCase:
       LOGF("unsupported %s op %#x", "futex", op);
       return einval();
   }

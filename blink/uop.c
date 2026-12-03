@@ -26,6 +26,7 @@
 #include "blink/bus.h"
 #include "blink/endian.h"
 #include "blink/flags.h"
+#include "blink/fround.h"
 #include "blink/intrin.h"
 #include "blink/jit.h"
 #include "blink/log.h"
@@ -293,67 +294,67 @@ MICRO_OP u64 Pick(u32 p, u64 x, u64 y) {
 ////////////////////////////////////////////////////////////////////////////////
 // FLOATING POINT
 
-MICRO_OP void OpPsdMuls1(u8 *p, struct Machine *m, long reg) {
+void OpPsdMuls1(u8 *p, struct Machine *m, long reg) {
   union FloatPun x, y;
   y.i = Read32(p);
   x.i = Read32(m->xmm[reg]);
-  x.f = x.f * y.f;
+  x.f = MxcsrRc(m) ? FroundS(kFroundMul, x.f, y.f, MxcsrRc(m)) : x.f * y.f;
   Write32(m->xmm[reg], x.i);
 }
 
-MICRO_OP void OpPsdMuld1(u8 *p, struct Machine *m, long reg) {
+void OpPsdMuld1(u8 *p, struct Machine *m, long reg) {
   union DoublePun x, y;
   y.i = Read64(p);
   x.i = Read64(m->xmm[reg]);
-  x.f = x.f * y.f;
+  x.f = MxcsrRc(m) ? FroundD(kFroundMul, x.f, y.f, MxcsrRc(m)) : x.f * y.f;
   Write64(m->xmm[reg], x.i);
 }
 
-MICRO_OP void OpPsdAdds1(u8 *p, struct Machine *m, long reg) {
+void OpPsdAdds1(u8 *p, struct Machine *m, long reg) {
   union FloatPun x, y;
   y.i = Read32(p);
   x.i = Read32(m->xmm[reg]);
-  x.f = x.f + y.f;
+  x.f = MxcsrRc(m) ? FroundS(kFroundAdd, x.f, y.f, MxcsrRc(m)) : x.f + y.f;
   Write32(m->xmm[reg], x.i);
 }
 
-MICRO_OP void OpPsdAddd1(u8 *p, struct Machine *m, long reg) {
+void OpPsdAddd1(u8 *p, struct Machine *m, long reg) {
   union DoublePun x, y;
   y.i = Read64(p);
   x.i = Read64(m->xmm[reg]);
-  x.f = x.f + y.f;
+  x.f = MxcsrRc(m) ? FroundD(kFroundAdd, x.f, y.f, MxcsrRc(m)) : x.f + y.f;
   Write64(m->xmm[reg], x.i);
 }
 
-MICRO_OP void OpPsdSubs1(u8 *p, struct Machine *m, long reg) {
+void OpPsdSubs1(u8 *p, struct Machine *m, long reg) {
   union FloatPun x, y;
   y.i = Read32(p);
   x.i = Read32(m->xmm[reg]);
-  x.f = x.f - y.f;
+  x.f = MxcsrRc(m) ? FroundS(kFroundSub, x.f, y.f, MxcsrRc(m)) : x.f - y.f;
   Write32(m->xmm[reg], x.i);
 }
 
-MICRO_OP void OpPsdSubd1(u8 *p, struct Machine *m, long reg) {
+void OpPsdSubd1(u8 *p, struct Machine *m, long reg) {
   union DoublePun x, y;
   y.i = Read64(p);
   x.i = Read64(m->xmm[reg]);
-  x.f = x.f - y.f;
+  x.f = MxcsrRc(m) ? FroundD(kFroundSub, x.f, y.f, MxcsrRc(m)) : x.f - y.f;
   Write64(m->xmm[reg], x.i);
 }
 
-MICRO_OP void OpPsdDivs1(u8 *p, struct Machine *m, long reg) {
+void OpPsdDivs1(u8 *p, struct Machine *m, long reg) {
   union FloatPun x, y;
   y.i = Read32(p);
   x.i = Read32(m->xmm[reg]);
-  x.f = x.f / y.f;
+  x.f = MxcsrRc(m) ? FroundS(kFroundDiv, x.f, y.f, MxcsrRc(m)) : x.f / y.f;
   Write32(m->xmm[reg], x.i);
 }
 
-MICRO_OP void OpPsdDivd1(u8 *p, struct Machine *m, long reg) {
+void OpPsdDivd1(u8 *p, struct Machine *m, long reg) {
   union DoublePun x, y;
   y.i = Read64(p);
   x.i = Read64(m->xmm[reg]);
-  x.f = x.f / y.f;
+  x.f = MxcsrRc(m) ? FroundD(kFroundDiv, x.f, y.f, MxcsrRc(m)) : x.f / y.f;
   Write64(m->xmm[reg], x.i);
 }
 

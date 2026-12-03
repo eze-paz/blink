@@ -23,6 +23,7 @@
 #include "blink/endian.h"
 #include "blink/flags.h"
 #include "blink/fpu.h"
+#include "blink/fround.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/modrm.h"
@@ -263,7 +264,7 @@ void OpSqrtpsd(P) {
       u[1].i = Read32(p + 1 * 4);
       u[2].i = Read32(p + 2 * 4);
       u[3].i = Read32(p + 3 * 4);
-      for (i = 0; i < 4; ++i) u[i].f = sqrtf(u[i].f);
+      for (i = 0; i < 4; ++i) u[i].f = FroundS(kFroundSqrt, u[i].f, 0, MxcsrRc(m));
       p = XmmRexrReg(m, rde);
       Write32(p + 0 * 4, u[0].i);
       Write32(p + 1 * 4, u[1].i);
@@ -278,7 +279,7 @@ void OpSqrtpsd(P) {
       p = GetModrmRegisterXmmPointerRead16(A);
       u[0].i = Read64(p + 0 * 8);
       u[1].i = Read64(p + 1 * 8);
-      for (i = 0; i < 2; ++i) u[i].f = sqrt(u[i].f);
+      for (i = 0; i < 2; ++i) u[i].f = FroundD(kFroundSqrt, u[i].f, 0, MxcsrRc(m));
       p = XmmRexrReg(m, rde);
       Write64(p + 0 * 8, u[0].i);
       Write64(p + 1 * 8, u[1].i);
@@ -287,14 +288,14 @@ void OpSqrtpsd(P) {
     case 2: {
       union DoublePun u;
       u.i = Read64(GetModrmRegisterXmmPointerRead8(A));
-      u.f = sqrt(u.f);
+      u.f = FroundD(kFroundSqrt, u.f, 0, MxcsrRc(m));
       Write64(XmmRexrReg(m, rde), u.i);
       break;
     }
     case 3: {
       union FloatPun u;
       u.i = Read32(GetModrmRegisterXmmPointerRead4(A));
-      u.f = sqrtf(u.f);
+      u.f = FroundS(kFroundSqrt, u.f, 0, MxcsrRc(m));
       Write32(XmmRexrReg(m, rde), u.i);
       break;
     }
@@ -441,9 +442,12 @@ void OpComissVsWs(P) {
   IGNORE_RACES_END();
 }
 
-static void OpPsd(P, float fs(float x, float y), double fd(double x, double y),
+// op is a kFround* code for arithmetic that MXCSR.RC rounds, or -1 (min/max)
+static void OpPsd(P, int op, float fs(float x, float y),
+                  double fd(double x, double y),
                   void s1(u8 *, struct Machine *, long),
                   void d1(u8 *, struct Machine *, long)) {
+  int rc = op >= 0 ? MxcsrRc(m) : 0;
   IGNORE_RACES_START();
   if (Rep(rde) == 2) {
     d1(GetModrmRegisterXmmPointerRead8(A), m, RexrReg(rde));
@@ -453,14 +457,14 @@ static void OpPsd(P, float fs(float x, float y), double fd(double x, double y),
              "a2i"    // arg2 = RexrReg(rde)
              "s0a1="  // arg1 = machine
              "t"      // arg0 = res0
-             "m",     // call function (d1)
+             "c",     // call function (d1): a call, as it may call FroundD
              RexrReg(rde), d1);
     }
   } else if (Rep(rde) == 3) {
     union FloatPun x, y;
     y.i = Read32(GetModrmRegisterXmmPointerRead4(A));
     x.i = Read32(XmmRexrReg(m, rde));
-    x.f = fs(x.f, y.f);
+    x.f = rc ? FroundS(op, x.f, y.f, rc) : fs(x.f, y.f);
     Write32(XmmRexrReg(m, rde), x.i);
     if (IsMakingPath(m)) {
       Jitter(A,
@@ -468,7 +472,7 @@ static void OpPsd(P, float fs(float x, float y), double fd(double x, double y),
              "a2i"    // arg2 = RexrReg(rde)
              "s0a1="  // arg1 = machine
              "t"      // arg0 = res0
-             "m",     // call function (d1)
+             "c",     // call function (d1): a call, as it may call FroundD
              RexrReg(rde), s1);
     }
   } else if (Osz(rde)) {
@@ -480,8 +484,8 @@ static void OpPsd(P, float fs(float x, float y), double fd(double x, double y),
     p = XmmRexrReg(m, rde);
     x[0].i = Read64(p + 0 * 8);
     x[1].i = Read64(p + 1 * 8);
-    x[0].f = fd(x[0].f, y[0].f);
-    x[1].f = fd(x[1].f, y[1].f);
+    x[0].f = rc ? FroundD(op, x[0].f, y[0].f, rc) : fd(x[0].f, y[0].f);
+    x[1].f = rc ? FroundD(op, x[1].f, y[1].f, rc) : fd(x[1].f, y[1].f);
     Write64(p + 0 * 8, x[0].i);
     Write64(p + 1 * 8, x[1].i);
   } else {
@@ -497,10 +501,10 @@ static void OpPsd(P, float fs(float x, float y), double fd(double x, double y),
     x[1].i = Read32(p + 1 * 4);
     x[2].i = Read32(p + 2 * 4);
     x[3].i = Read32(p + 3 * 4);
-    x[0].f = fs(x[0].f, y[0].f);
-    x[1].f = fs(x[1].f, y[1].f);
-    x[2].f = fs(x[2].f, y[2].f);
-    x[3].f = fs(x[3].f, y[3].f);
+    x[0].f = rc ? FroundS(op, x[0].f, y[0].f, rc) : fs(x[0].f, y[0].f);
+    x[1].f = rc ? FroundS(op, x[1].f, y[1].f, rc) : fs(x[1].f, y[1].f);
+    x[2].f = rc ? FroundS(op, x[2].f, y[2].f, rc) : fs(x[2].f, y[2].f);
+    x[3].f = rc ? FroundS(op, x[3].f, y[3].f, rc) : fs(x[3].f, y[3].f);
     Write32(p + 0 * 4, x[0].i);
     Write32(p + 1 * 4, x[1].i);
     Write32(p + 2 * 4, x[2].i);
@@ -518,7 +522,7 @@ static inline double Addd(double x, double y) {
 }
 
 void OpAddpsd(P) {
-  OpPsd(A, Adds, Addd, OpPsdAdds1, OpPsdAddd1);
+  OpPsd(A, kFroundAdd, Adds, Addd, OpPsdAdds1, OpPsdAddd1);
 }
 
 static inline float Subs(float x, float y) {
@@ -530,7 +534,7 @@ static inline double Subd(double x, double y) {
 }
 
 void OpSubpsd(P) {
-  OpPsd(A, Subs, Subd, OpPsdSubs1, OpPsdSubd1);
+  OpPsd(A, kFroundSub, Subs, Subd, OpPsdSubs1, OpPsdSubd1);
 }
 
 static inline float Muls(float x, float y) {
@@ -542,7 +546,7 @@ static inline double Muld(double x, double y) {
 }
 
 void OpMulpsd(P) {
-  OpPsd(A, Muls, Muld, OpPsdMuls1, OpPsdMuld1);
+  OpPsd(A, kFroundMul, Muls, Muld, OpPsdMuls1, OpPsdMuld1);
 }
 
 static inline float Divs(float x, float y) {
@@ -554,7 +558,7 @@ static inline double Divd(double x, double y) {
 }
 
 void OpDivpsd(P) {
-  OpPsd(A, Divs, Divd, OpPsdDivs1, OpPsdDivd1);
+  OpPsd(A, kFroundDiv, Divs, Divd, OpPsdDivs1, OpPsdDivd1);
 }
 
 static inline float Mins(float x, float y) {
@@ -566,7 +570,7 @@ static inline double Mind(double x, double y) {
 }
 
 void OpMinpsd(P) {
-  OpPsd(A, Mins, Mind, OpPsdMins1, OpPsdMind1);
+  OpPsd(A, -1, Mins, Mind, OpPsdMins1, OpPsdMind1);
 }
 
 static inline float Maxs(float x, float y) {
@@ -578,7 +582,7 @@ static inline double Maxd(double x, double y) {
 }
 
 void OpMaxpsd(P) {
-  OpPsd(A, Maxs, Maxd, OpPsdMaxs1, OpPsdMaxd1);
+  OpPsd(A, -1, Maxs, Maxd, OpPsdMaxs1, OpPsdMaxd1);
 }
 
 static int Cmps(int imm, float x, float y) {
