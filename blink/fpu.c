@@ -332,28 +332,36 @@ static fpu_t fscale(fpu_t significand, fpu_t exponent) {
                                                    : (int)exponent);
 }
 
-static fpu_t x87remainder(fpu_t x, fpu_t y, u32 *sw,
-                           fpu_t rem(fpu_t, fpu_t), fpu_t rnd(fpu_t)) {
-  int s;
-  i64 q;
-  fpu_t r;
-  s = 0;
-  r = rem(x, y);
-  q = FpuToI64(L(fmod)(rnd(x / y), 0x1p62L));  // only the low 3 bits are used
-  s &= ~kFpuSwC2; /* ty libm */
-  if (q & 1) s |= kFpuSwC1;
-  if (q & 2) s |= kFpuSwC3;
-  if (q & 4) s |= kFpuSwC0;
-  if (sw) *sw = s | (*sw & ~(kFpuSwC0 | kFpuSwC1 | kFpuSwC2 | kFpuSwC3));
+// FPREM (truncating) and FPREM1 (round to nearest): the exact remainder plus
+// the low three quotient bits in C0/C3/C1. fmod is exact, and reducing modulo
+// 8|y| first leaves three exact subtractions (4|y|, 2|y|, |y|) for those bits.
+static fpu_t x87remainder(struct Machine *m, fpu_t x, fpu_t y, bool nearest) {
+  int q, k;
+  fpu_t ay, t, r;
+  u32 sw = m->fpu.sw & ~(kFpuSwC0 | kFpuSwC1 | kFpuSwC2 | kFpuSwC3);
+  if (isnan(x) || isnan(y) || isinf(x) || !y) {
+    m->fpu.sw = sw;
+    if (isnan(x) || isnan(y)) return isnan(x) ? x : y;
+    m->fpu.sw |= kFpuSwIe;
+    return -NAN;
+  }
+  if (isinf(y) || !x) {
+    m->fpu.sw = sw;
+    return x;
+  }
+  ay = L(fabs)(y);
+  t = L(fabs)(L(fmod)(x, isinf(ay * 8) ? ay : ay * 8));  // [0, 8|y|)
+  for (q = 0, k = 4; k; k >>= 1) {
+    if (t >= ay * k) t -= ay * k, q += k;  // exact (Sterbenz): t < 2 * k * ay
+  }
+  if (nearest && (t > ay / 2 || (t == ay / 2 && (q & 1)))) t -= ay, ++q;
+  r = L(copysign)(1, x) * t;
+  if (!r) r = L(copysign)(0, x);
+  if (q & 1) sw |= kFpuSwC1;
+  if (q & 2) sw |= kFpuSwC3;
+  if (q & 4) sw |= kFpuSwC0;
+  m->fpu.sw = sw;
   return r;
-}
-
-static fpu_t fprem(fpu_t dividend, fpu_t modulus, u32 *sw) {
-  return x87remainder(dividend, modulus, sw, L(fmod), L(trunc));
-}
-
-static fpu_t fprem1(fpu_t dividend, fpu_t modulus, u32 *sw) {
-  return x87remainder(dividend, modulus, sw, L(remainder), L(rint));
 }
 
 // IEEE arithmetic already gives x87's results for infinities, zeros and
@@ -779,11 +787,11 @@ static void OpFscale(struct Machine *m) {
 }
 
 static void OpFprem(struct Machine *m) {
-  FpuSetSt0(m, fprem(St0(m), St1(m), &m->fpu.sw));
+  FpuSetSt0(m, x87remainder(m, St0(m), St1(m), false));
 }
 
 static void OpFprem1(struct Machine *m) {
-  FpuSetSt0(m, fprem1(St0(m), St1(m), &m->fpu.sw));
+  FpuSetSt0(m, x87remainder(m, St0(m), St1(m), true));
 }
 
 static void OpFdecstp(struct Machine *m) {
