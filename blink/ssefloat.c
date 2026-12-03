@@ -276,12 +276,12 @@ void OpSqrtpsd(P) {
       u8 *p;
       union DoublePun u[2];
       p = GetModrmRegisterXmmPointerRead16(A);
-      u[0].i = Read32(p + 0 * 8);
-      u[1].i = Read32(p + 1 * 8);
+      u[0].i = Read64(p + 0 * 8);
+      u[1].i = Read64(p + 1 * 8);
       for (i = 0; i < 2; ++i) u[i].f = sqrt(u[i].f);
       p = XmmRexrReg(m, rde);
-      Write32(p + 0 * 8, u[0].i);
-      Write32(p + 1 * 8, u[1].i);
+      Write64(p + 0 * 8, u[0].i);
+      Write64(p + 1 * 8, u[1].i);
       break;
     }
     case 2: {
@@ -634,13 +634,13 @@ void OpCmppsd(P) {
     union DoublePun x, y;
     y.i = Read64(GetModrmRegisterXmmPointerRead8(A));
     x.i = Read64(XmmRexrReg(m, rde));
-    x.f = Cmpd(imm, x.f, y.f);
+    x.i = Cmpd(imm, x.f, y.f) ? -1ull : 0;
     Write64(XmmRexrReg(m, rde), x.i);
   } else if (Rep(rde) == 3) {
     union FloatPun x, y;
     y.i = Read32(GetModrmRegisterXmmPointerRead4(A));
     x.i = Read32(XmmRexrReg(m, rde));
-    x.f = Cmps(imm, x.f, y.f);
+    x.i = Cmps(imm, x.f, y.f) ? 0xffffffffu : 0;
     Write32(XmmRexrReg(m, rde), x.i);
   } else if (Osz(rde)) {
     u8 *p;
@@ -651,8 +651,8 @@ void OpCmppsd(P) {
     p = XmmRexrReg(m, rde);
     x[0].i = Read64(p + 0 * 8);
     x[1].i = Read64(p + 1 * 8);
-    x[0].f = Cmpd(imm, x[0].f, y[0].f);
-    x[1].f = Cmpd(imm, x[1].f, y[1].f);
+    x[0].i = Cmpd(imm, x[0].f, y[0].f) ? -1ull : 0;
+    x[1].i = Cmpd(imm, x[1].f, y[1].f) ? -1ull : 0;
     Write64(p + 0 * 8, x[0].i);
     Write64(p + 1 * 8, x[1].i);
   } else {
@@ -668,10 +668,10 @@ void OpCmppsd(P) {
     x[1].i = Read32(p + 1 * 4);
     x[2].i = Read32(p + 2 * 4);
     x[3].i = Read32(p + 3 * 4);
-    x[0].f = Cmps(imm, x[0].f, y[0].f);
-    x[1].f = Cmps(imm, x[1].f, y[1].f);
-    x[2].f = Cmps(imm, x[2].f, y[2].f);
-    x[3].f = Cmps(imm, x[3].f, y[3].f);
+    x[0].i = Cmps(imm, x[0].f, y[0].f) ? 0xffffffffu : 0;
+    x[1].i = Cmps(imm, x[1].f, y[1].f) ? 0xffffffffu : 0;
+    x[2].i = Cmps(imm, x[2].f, y[2].f) ? 0xffffffffu : 0;
+    x[3].i = Cmps(imm, x[3].f, y[3].f) ? 0xffffffffu : 0;
     Write32(p + 0 * 4, x[0].i);
     Write32(p + 1 * 4, x[1].i);
     Write32(p + 2 * 4, x[2].i);

@@ -270,6 +270,7 @@ static void OpVpsWpdCvtpd2ps(P) {
   f[1].f = d[1].f;
   Put32(XmmRexrReg(m, rde) + 0, f[0].i);
   Put32(XmmRexrReg(m, rde) + 4, f[1].i);
+  Put64(XmmRexrReg(m, rde) + 8, 0);  // CVTPD2PS zeroes the upper half
 }
 
 static void OpVssWsdCvtsd2ss(P) {
@@ -382,6 +383,7 @@ static void OpVdqWpdCvttpd2dq(P) {
   n[1] = X86ToI32(d[1].f);
   Put32(XmmRexrReg(m, rde) + 0, n[0]);
   Put32(XmmRexrReg(m, rde) + 4, n[1]);
+  Put64(XmmRexrReg(m, rde) + 8, 0);  // the upper half is zeroed
 }
 
 static void OpVdqWpdCvtpd2dq(P) {
@@ -395,6 +397,7 @@ static void OpVdqWpdCvtpd2dq(P) {
   for (i = 0; i < 2; ++i) n[i] = X86ToI32(SseRoundDouble(m, d[i].f));
   Put32(XmmRexrReg(m, rde) + 0, n[0]);
   Put32(XmmRexrReg(m, rde) + 4, n[1]);
+  Put64(XmmRexrReg(m, rde) + 8, 0);  // the upper half is zeroed
 }
 
 static void OpCvt(P, unsigned long op) {
@@ -457,11 +460,11 @@ static void OpCvt(P, unsigned long op) {
     case kOpCvt0f5b + 3:
       OpVdqWpsCvttps2dq(A);
       break;
-    case kOpCvt0fE6 + 1:
-      OpVdqWpdCvtpd2dq(A);
-      break;
-    case kOpCvt0fE6 + 2:
+    case kOpCvt0fE6 + 1:  // 66 0F E6: CVTTPD2DQ (truncates)
       OpVdqWpdCvttpd2dq(A);
+      break;
+    case kOpCvt0fE6 + 2:  // F2 0F E6: CVTPD2DQ (MXCSR rounding)
+      OpVdqWpdCvtpd2dq(A);
       break;
     case kOpCvt0fE6 + 3:
       OpVpdWdqCvtdq2pd(A);
