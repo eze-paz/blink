@@ -106,7 +106,11 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
   Write16(sf.fp.cwd, m->fpu.cw);
 #ifndef DISABLE_X87
   Write16(sf.fp.swd, m->fpu.sw);
-  Write16(sf.fp.ftw, m->fpu.tw);
+  {
+    int i, t = 0;  // fxsave format: abridged tags, bit i = register i in use
+    for (i = 0; i < 8; ++i) t |= ((m->fpu.tw >> (i * 2) & 3) != 3) << i;
+    Write16(sf.fp.ftw, t);
+  }
   Write16(sf.fp.fop, m->fpu.op);
   Write64(sf.fp.rip, m->fpu.ip);
   Write64(sf.fp.rdp, m->fpu.dp);
@@ -118,6 +122,8 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
   }
 #endif
   memcpy(sf.fp.xmm, m->xmm, sizeof(sf.fp.xmm));
+  Write32(sf.fp.mxcsr, m->mxcsr);
+  Write32(sf.fp.mxcr_mask, 0xffff);
   // set the thread signal mask to the one specified by the signal
   // handler. by default, the signal being delivered will be added
   // within the mask unless the guest program specifies SA_NODEFER
@@ -203,7 +209,12 @@ void SigRestore(struct Machine *m) {
   memcpy(m->sp, sf.uc.rsp, 8);
 #ifndef DISABLE_X87
   m->fpu.sw = Read16(sf.fp.swd);
-  m->fpu.tw = Read16(sf.fp.ftw);
+  {
+    int i, t = Read16(sf.fp.ftw);
+    for (m->fpu.tw = 0, i = 0; i < 8; ++i) {
+      if (!(t >> i & 1)) m->fpu.tw |= 3 << (i * 2);
+    }
+  }
   m->fpu.op = Read16(sf.fp.fop);
   m->fpu.ip = Read64(sf.fp.rip);
   m->fpu.dp = Read64(sf.fp.rdp);
@@ -215,6 +226,7 @@ void SigRestore(struct Machine *m) {
   }
 #endif
   memcpy(m->xmm, sf.fp.xmm, sizeof(sf.fp.xmm));
+  m->mxcsr = Read32(sf.fp.mxcsr) & 0xffff;
   m->restored = true;
   atomic_store_explicit(&m->attention, true, memory_order_release);
 }
