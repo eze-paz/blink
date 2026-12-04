@@ -129,7 +129,6 @@ enum {
   L_B = 10,
   L_C = 11,
   L_D = 12,
-  L_R0 = 13,  // i64 x 16: the guest registers the region uses (see TranslateRegion)
 };
 
 enum {
@@ -169,8 +168,6 @@ struct Em {
   int depth;      // open wasm blocks/loops/ifs
   int loopdepth;  // depth inside the region loop
   struct JitRegion *rg;
-  u32 used, dirty;    // registers read or written / written (collected while emitting)
-  u32 fused, fdirty;  // the same, from the first pass: what entry, Flush and Reload use
 };
 
 static void Op(struct Em *e, u8 x) {
@@ -241,40 +238,15 @@ static void End(struct Em *e) {
   --e->depth;
 }
 
-// guest registers are locals for the whole region: loaded at entry, written back
-// (Flush) before anything that returns or may look at m->weg, reloaded after handlers
+// push m->field address base (the struct pointer) for a store
 static void LoadReg(struct Em *e, unsigned r) {
-  e->used |= 1u << r;
-  Get(e, L_R0 + r);
-}
-static void SetReg(struct Em *e, unsigned r) {  // reg = value on the stack
-  e->used |= 1u << r;
-  e->dirty |= 1u << r;
-  Set(e, L_R0 + r);
+  Get(e, L_M);
+  Mem(e, 0x29, 3, kOffRegs + 8 * r);
 }
 static void StoreRegFrom(struct Em *e, unsigned r, u8 local) {
+  Get(e, L_M);
   Get(e, local);
-  SetReg(e, r);
-}
-static void Flush(struct Em *e) {
-  unsigned r;
-  for (r = 0; r < 16; ++r) {
-    if (e->fdirty & (1u << r)) {
-      Get(e, L_M), Get(e, L_R0 + r), Mem(e, 0x37, 3, kOffRegs + 8 * r);
-    }
-  }
-}
-static void Reload(struct Em *e) {
-  unsigned r;
-  for (r = 0; r < 16; ++r) {
-    if (e->fused & (1u << r)) {
-      Get(e, L_M), Mem(e, 0x29, 3, kOffRegs + 8 * r), Set(e, L_R0 + r);
-    }
-  }
-}
-static void Ret(struct Em *e) {  // back to the dispatcher
-  Flush(e);
-  Op(e, 0x0f);
+  Mem(e, 0x37, 3, kOffRegs + 8 * r);
 }
 static void Mask32(struct Em *e) {
   I64(e, 0xffffffff);
@@ -298,7 +270,6 @@ static void SyncForCall(struct Em *e) {
   I32(e, e->len);
   Mem(e, 0x3a, 0, kOffOplen);
   StoreIpRel(e, e->next);
-  Flush(e);
 }
 static void ClearOplen(struct Em *e) {
   Get(e, L_M);
@@ -610,7 +581,7 @@ static void Exit(struct Em *e, i64 rel) {
     If(e, 0x40);
     Stat(e, JS_XATTN);
     StoreIpRel(e, rel);
-    Ret(e);
+    Op(e, 0x0f);
     End(e);
     Stat(e, JS_XIN);
     I32(e, t);
@@ -620,7 +591,7 @@ static void Exit(struct Em *e, i64 rel) {
   }
   Stat(e, ((e->j->pc + rel) ^ e->j->pc) & -4096 ? JS_XPAGE : JS_XSAME);
   StoreIpRel(e, rel);
-  Ret(e);
+  Op(e, 0x0f);
 }
 
 // ret: if L_T is the return site of a call made in this region, jump there
@@ -649,7 +620,8 @@ static void RetInRegion(struct Em *e) {
 }
 
 static void EmPush(struct Em *e, u8 val) {
-  LoadReg(e, 4);
+  Get(e, L_M);
+  Mem(e, 0x29, 3, kOffSp);
   I64(e, 8);
   Op(e, 0x7d);
   Set(e, L_VA);
@@ -658,7 +630,8 @@ static void EmPush(struct Em *e, u8 val) {
 }
 
 static void EmPop(struct Em *e) {  // -> L_T
-  LoadReg(e, 4);
+  Get(e, L_M);
+  Mem(e, 0x29, 3, kOffSp);
   Set(e, L_VA);
   EmitLoad(e, 3);
   Set(e, L_T);
@@ -680,6 +653,7 @@ static bool ByteRegOk(u64 rde, unsigned r) {
   return Rex(rde) || r < 4;
 }
 static void StoreByteReg(struct Em *e, unsigned r, u8 val) {  // low byte only
+  Get(e, L_M);
   LoadReg(e, r);
   I64(e, ~(i64)0xff);
   Op(e, 0x83);
@@ -687,7 +661,7 @@ static void StoreByteReg(struct Em *e, unsigned r, u8 val) {  // low byte only
   I64(e, 0xff);
   Op(e, 0x83);
   Op(e, 0x84);  // i64.or
-  SetReg(e, r);
+  Mem(e, 0x37, 3, kOffRegs + 8 * r);
 }
 static void ReadEb(struct Em *e) {
   if (IsModrmRegister(e->rde)) {
@@ -1008,8 +982,9 @@ static bool Sse(struct Em *e, unsigned op) {
         Get(e, L_M), Mem(e, k == 8 ? 0x29 : 0x28, 0, kOffXmm(r));
         Mem(e, k == 8 ? 0x37 : 0x36, 0, 0);
       } else {
+        Get(e, L_M);
         Get(e, L_M), Mem(e, k == 8 ? 0x29 : 0x35, 0, kOffXmm(r));
-        SetReg(e, RexbRm(rde));
+        Mem(e, 0x37, 3, kOffRegs + 8 * RexbRm(rde));
       }
       GuardElse(e, true);
       return true;
@@ -1484,7 +1459,7 @@ static bool Native(struct Em *e, bool *ends) {
       Get(e, L_M);
       Get(e, L_T);
       Mem(e, 0x37, 3, kOffIp);
-      Ret(e);
+      Op(e, 0x0f);
       *ends = true;
       return true;
     case 0x005: case 0x00D: case 0x025: case 0x02D: case 0x035: case 0x03D:
@@ -1672,7 +1647,7 @@ static bool Native(struct Em *e, bool *ends) {
           Get(e, L_M);
           Get(e, L_Y);
           Mem(e, 0x37, 3, kOffIp);
-          Ret(e);
+          Op(e, 0x0f);
           *ends = true;
           return true;
         case 6:  // push Eq
@@ -1813,7 +1788,6 @@ static void Fallback(struct Em *e, bool last) {
   I64(e, e->disp);
   I64(e, (i64)e->uimm0);
   CallOp(e, (void *)e->in->op);
-  Reload(e);
   // if (m->stashaddr) CommitStash(m)
   Get(e, L_M);
   Mem(e, 0x29, 3, kOffStash);
@@ -1840,28 +1814,24 @@ static void Fallback(struct Em *e, bool last) {
     Op(e, 0x72);
     If(e, 0x40);
     Stat(e, JS_XFB);
-    Op(e, 0x0f);  // registers are in memory already (flushed for the handler)
+    Op(e, 0x0f);
     End(e);
   }
 }
 
 // one function per region: loop { block*nb { br_table k } code0 ... codeN-1 }
-static void EmitRegion(struct Machine *m, struct BlockCache *bc, struct JitEntry *j,
-                       struct Wbuf *c, u32 *used, u32 *dirty) {
+static void TranslateRegion(struct Machine *m, struct BlockCache *bc,
+                            struct JitEntry *j, struct Wbuf *c) {
   unsigned i, k, nb;
   bool ends, called;
   struct JitRegion *rg = j->rg;
   struct Em e = {c, m, bc, j};
   e.rg = rg;
-  e.fused = *used;
-  e.fdirty = *dirty;
   nb = rg->nb;
-  WB(c, 4);  // locals: 6 x i64, 2 x i32, 4 x i64, 16 x i64 (registers)
+  WB(c, 3);  // locals: 6 x i64, 2 x i32, 4 x i64
   WB(c, 6), WB(c, 0x7e);
   WB(c, 2), WB(c, 0x7f);
   WB(c, 4), WB(c, 0x7e);
-  WB(c, 16), WB(c, 0x7e);
-  Reload(&e);
   Get(&e, L_M);
   Mem(&e, 0x29, 3, kOffIp);
   Set(&e, L_IP0);
@@ -1889,7 +1859,7 @@ static void EmitRegion(struct Machine *m, struct BlockCache *bc, struct JitEntry
     if (!ends) {
       if (called) {
         Stat(&e, JS_XFB);
-        Op(&e, 0x0f);  // the handler has set m->ip; registers are in memory
+        Op(&e, 0x0f);  // the handler has set m->ip
       } else {
         Exit(&e, e.next);  // fall through to the next instruction
       }
@@ -1897,18 +1867,6 @@ static void EmitRegion(struct Machine *m, struct BlockCache *bc, struct JitEntry
   }
   End(&e);  // loop
   End(&e);  // function
-  *used = e.used;
-  *dirty = e.dirty;
-}
-
-// the first pass only finds the registers used and written
-static void TranslateRegion(struct Machine *m, struct BlockCache *bc,
-                            struct JitEntry *j, struct Wbuf *c) {
-  static _Thread_local struct Wbuf scratch;
-  u32 used = 0xffff, dirty = 0xffff;
-  scratch.n = 0;
-  EmitRegion(m, bc, j, &scratch, &used, &dirty);
-  EmitRegion(m, bc, j, c, &used, &dirty);
 }
 
 // ---- modules ----
