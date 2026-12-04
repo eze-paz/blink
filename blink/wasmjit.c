@@ -141,6 +141,8 @@ enum {
 #define kOffStash offsetof(struct Machine, stashaddr)
 #define kOffRegs  offsetof(struct Machine, weg)
 #define kOffSp    (kOffRegs + 8 * 4)
+#define kOffXmm(r) (offsetof(struct Machine, xmm) + 16 * (r))
+#define kOffMxcsr offsetof(struct Machine, mxcsr)
 #define kOffInval \
   (offsetof(struct Machine, opcache) + offsetof(struct OpCache, invalidated))
 #define kOffSegBase(i)                                         \
@@ -181,7 +183,7 @@ static void Mem(struct Em *e, u8 op, u32 align, u32 off) {
 // Generated modules import these four blink.wasm functions (func indices 0-3) rather
 // than blink.wasm's table: V8 keeps every instance that imports a table alive for as
 // long as the table lives, so table-importing modules could never be freed.
-enum { F_OP, F_LOAD, F_STORE, F_STASH, F_IMPORTS };
+enum { F_OP, F_LOAD, F_STORE, F_STASH, F_TOUCH, F_IMPORTS };
 static void Call(struct Em *e, u32 f) {
   WB(e->c, 0x10), WUleb(e->c, f);
 }
@@ -548,8 +550,49 @@ static void EmPop(struct Em *e) {  // -> L_T
   StoreRegFrom(e, 4, L_VA);
 }
 
+static void MaskLg(struct Em *e, unsigned lg) {
+  if (lg == 2) Mask32(e);
+  if (lg == 1) I64(e, 0xffff), Op(e, 0x83);
+  if (lg == 0) I64(e, 0xff), Op(e, 0x83);
+}
+
+// byte registers: without REX, 4-7 are ah/ch/dh/bh (not translated)
+static bool ByteRegOk(u64 rde, unsigned r) {
+  return Rex(rde) || r < 4;
+}
+static void StoreByteReg(struct Em *e, unsigned r, u8 val) {  // low byte only
+  Get(e, L_M);
+  LoadReg(e, r);
+  I64(e, ~(i64)0xff);
+  Op(e, 0x83);
+  Get(e, val);
+  I64(e, 0xff);
+  Op(e, 0x83);
+  Op(e, 0x84);  // i64.or
+  Mem(e, 0x37, 3, kOffRegs + 8 * r);
+}
+static void ReadEb(struct Em *e) {
+  if (IsModrmRegister(e->rde)) {
+    LoadReg(e, RexbRm(e->rde));
+    I64(e, 0xff);
+    Op(e, 0x83);
+  } else {
+    EmitEa(e, true);
+    EmitLoad(e, 0);
+  }
+}
+static void WriteEb(struct Em *e, u8 val) {  // memory: L_VA still holds the address
+  if (IsModrmRegister(e->rde)) {
+    StoreByteReg(e, RexbRm(e->rde), val);
+  } else {
+    EmitStore(e, 0, val);
+  }
+}
+
+enum { DST_EV = -1, DST_GV = -2 };
+
 // Z = X op Y (masked), flags if read later, write back unless cmp/test
-static void Alu(struct Em *e, int alu, unsigned lg, bool to_ev) {
+static void Alu(struct Em *e, int alu, unsigned lg, int dst) {
   bool write = alu != 7 && alu != 8;  // 7 cmp, 8 test
   int kind;
   Get(e, L_X);
@@ -575,20 +618,255 @@ static void Alu(struct Em *e, int alu, unsigned lg, bool to_ev) {
     default:
       __builtin_unreachable();
   }
-  if (lg == 2) Mask32(e);
+  MaskLg(e, lg);
   Set(e, L_Z);
-  if (NeedFlags(e)) EmitFlags(e, kind, lg == 3 ? 64 : 32);
+  if (NeedFlags(e)) EmitFlags(e, kind, 8 << lg);
   if (write) {
-    if (to_ev) {
-      WriteEv(e, lg, L_Z);
-    } else {
+    if (dst == DST_EV) {
+      if (lg) {
+        WriteEv(e, lg, L_Z);
+      } else {
+        WriteEb(e, L_Z);
+      }
+    } else if (dst == DST_GV) {
       StoreRegFrom(e, RexrReg(e->rde), L_Z);
+    } else if (lg) {
+      StoreRegFrom(e, dst, L_Z);
+    } else {
+      StoreByteReg(e, dst, L_Z);
     }
   }
 }
 
 static bool IsAluOk(int alu) {
   return alu == 0 || alu == 1 || alu == 4 || alu == 5 || alu == 6 || alu == 7;
+}
+
+static void Fallback(struct Em *, bool);
+
+// ---- guarded paths: native when the condition holds, else Blink's handler ----
+
+static bool IsSse(u64 rde) {
+  return Mode(rde) == XED_MODE_LONG && Eamode(rde) == XED_MODE_LONG && !Lock(rde);
+}
+
+// open an if on the fast-path condition: memory operand on a known page (and 16-byte
+// aligned if asked), MXCSR rounding to nearest if asked; sets L_VA/L_H for memory
+static void Guard(struct Em *e, unsigned size, bool write, bool align, bool mx) {
+  bool any = false;
+  if (!IsModrmRegister(e->rde)) {
+    EmitEa(e, true);
+    TlbEntry(e);
+    TlbHit(e, size, write);
+    if (align) {
+      Get(e, L_VA), Op(e, 0xa7), I32(e, 15), Op(e, 0x71), Op(e, 0x45), Op(e, 0x71);
+    }
+    any = true;
+  }
+  if (mx) {
+    Get(e, L_M), Mem(e, 0x28, 2, kOffMxcsr), I32(e, 0x6000), Op(e, 0x71), Op(e, 0x45);
+    if (any) Op(e, 0x71);
+    any = true;
+  }
+  if (!any) I32(e, 1);
+  If(e, 0x40);
+}
+// else: refill the page table for next time, run the handler; close the if
+static void GuardElse(struct Em *e, bool write) {
+  Else(e);
+  if (!IsModrmRegister(e->rde)) {
+    Get(e, L_M), Get(e, L_VA), I32(e, write), Call(e, F_TOUCH), Op(e, 0x1a);
+  }
+  Fallback(e, false);
+  End(e);
+}
+
+// push the i32 base address of the r/m xmm operand (register file or host memory)
+static void XmmRm(struct Em *e, u32 *off, bool write) {
+  if (IsModrmRegister(e->rde)) {
+    Get(e, L_M);
+    *off = kOffXmm(RexbRm(e->rde));
+  } else {
+    HostAddr(e, write);
+    *off = 0;
+  }
+}
+static void XmmReg(struct Em *e, unsigned r, u32 *off) {
+  Get(e, L_M);
+  *off = kOffXmm(r);
+}
+// copy n (4, 8 or 16) bytes from r/m to xmm reg (load form) or from reg to r/m
+static void XmmCopy(struct Em *e, bool store, unsigned n) {
+  u32 so, doff, k;
+  unsigned r = RexrReg(e->rde);
+  for (k = 0; k < n; k += n >= 8 ? 8 : 4) {
+    if (store) {
+      XmmRm(e, &doff, true);
+      XmmReg(e, r, &so);
+    } else {
+      XmmReg(e, r, &doff);
+      XmmRm(e, &so, false);
+    }
+    Mem(e, n >= 8 ? 0x29 : 0x28, 0, so + k);
+    Mem(e, n >= 8 ? 0x37 : 0x36, 0, doff + k);
+  }
+}
+static void XmmZero(struct Em *e, unsigned r, unsigned from) {  // bytes from..15
+  if (from == 4) Get(e, L_M), I32(e, 0), Mem(e, 0x36, 0, kOffXmm(r) + 4);
+  if (from <= 8) Get(e, L_M), I64(e, 0), Mem(e, 0x37, 0, kOffXmm(r) + 8);
+}
+
+static bool Sse(struct Em *e, unsigned op) {
+  u64 rde = e->rde;
+  unsigned r = RexrReg(rde), sel = Rep(rde) | Osz(rde), k;
+  u32 a, b;
+  bool mem = !IsModrmRegister(rde);
+  if (!IsSse(rde)) return false;
+  switch (op) {
+    case 0x110:  // movups/movupd/movsd/movss V, W
+    case 0x111:  // ... W, V
+      k = sel <= 1 ? 16 : sel == 2 ? 8 : 4;
+      Guard(e, k, op == 0x111, false, false);
+      XmmCopy(e, op == 0x111, k);
+      if (op == 0x110 && mem && k < 16) XmmZero(e, r, k);
+      GuardElse(e, op == 0x111);
+      return true;
+    case 0x128:  // movaps/movapd V, W
+    case 0x129:  // ... W, V
+      if (Rep(rde)) return false;
+      Guard(e, 16, op == 0x129, true, false);
+      XmmCopy(e, op == 0x129, 16);
+      GuardElse(e, op == 0x129);
+      return true;
+    case 0x158:  // add
+    case 0x159:  // mul
+    case 0x15C:  // sub
+    case 0x15E:  // div  (scalar sd/ss only)
+      if (Rep(rde) != 2 && Rep(rde) != 3) return false;
+      k = Rep(rde) == 2 ? 8 : 4;
+      Guard(e, k, false, false, true);
+      XmmReg(e, r, &a);  // address for the store
+      XmmReg(e, r, &a);
+      Mem(e, k == 8 ? 0x2b : 0x2a, 0, a);  // f64/f32.load
+      XmmRm(e, &b, false);
+      Mem(e, k == 8 ? 0x2b : 0x2a, 0, b);
+      switch (op) {
+        case 0x158: Op(e, k == 8 ? 0xa0 : 0x92); break;
+        case 0x159: Op(e, k == 8 ? 0xa2 : 0x94); break;
+        case 0x15C: Op(e, k == 8 ? 0xa1 : 0x93); break;
+        default: Op(e, k == 8 ? 0xa3 : 0x95); break;
+      }
+      Mem(e, k == 8 ? 0x39 : 0x38, 0, a);  // f64/f32.store
+      GuardElse(e, false);
+      return true;
+    case 0x154:  // andps/andpd
+    case 0x155:  // andnps/andnpd
+    case 0x156:  // orps/orpd
+    case 0x157:  // xorps/xorpd
+    case 0x1DB:  // pand
+    case 0x1DF:  // pandn
+    case 0x1EB:  // por
+    case 0x1EF:  // pxor
+      if (Rep(rde) || (op >= 0x1DB && !Osz(rde))) return false;  // mmx forms
+      Guard(e, 16, false, true, false);
+      for (k = 0; k < 16; k += 8) {
+        XmmReg(e, r, &a);
+        XmmReg(e, r, &a);
+        Mem(e, 0x29, 0, a + k);
+        if (op == 0x155 || op == 0x1DF) I64(e, -1), Op(e, 0x85);  // ~dst
+        XmmRm(e, &b, false);
+        Mem(e, 0x29, 0, b + k);
+        switch (op) {
+          case 0x156: case 0x1EB: Op(e, 0x84); break;
+          case 0x157: case 0x1EF: Op(e, 0x85); break;
+          default: Op(e, 0x83); break;
+        }
+        Mem(e, 0x37, 0, a + k);
+      }
+      GuardElse(e, false);
+      return true;
+    case 0x114:  // unpcklpd: dst.hi = src.lo
+      if (Rep(rde) || !Osz(rde)) return false;
+      Guard(e, 16, false, true, false);
+      XmmReg(e, r, &a);
+      XmmRm(e, &b, false);
+      Mem(e, 0x29, 0, b);
+      Mem(e, 0x37, 0, a + 8);
+      GuardElse(e, false);
+      return true;
+    case 0x16E:  // movd/movq xmm, Ed/Eq
+      if (Rep(rde) || !Osz(rde)) return false;
+      k = Rexw(rde) ? 8 : 4;
+      Guard(e, k, false, false, false);
+      Get(e, L_M);
+      if (mem) {
+        HostAddr(e, false);
+        Mem(e, k == 8 ? 0x29 : 0x35, 0, 0);  // i64.load / i64.load32_u
+      } else {
+        LoadReg(e, RexbRm(rde));
+        if (k == 4) Mask32(e);
+      }
+      Mem(e, 0x37, 0, kOffXmm(r));
+      XmmZero(e, r, 8);
+      GuardElse(e, false);
+      return true;
+    case 0x17E:
+      if (Rep(rde) == 3) {  // movq xmm, xmm/m64
+        Guard(e, 8, false, false, false);
+        XmmCopy(e, false, 8);
+        XmmZero(e, r, 8);
+        GuardElse(e, false);
+        return true;
+      }
+      if (Rep(rde) || !Osz(rde)) return false;
+      // movd/movq Ed/Eq, xmm
+      k = Rexw(rde) ? 8 : 4;
+      Guard(e, k, true, false, false);
+      if (mem) {
+        HostAddr(e, true);
+        Get(e, L_M), Mem(e, k == 8 ? 0x29 : 0x28, 0, kOffXmm(r));
+        Mem(e, k == 8 ? 0x37 : 0x36, 0, 0);
+      } else {
+        Get(e, L_M);
+        Get(e, L_M), Mem(e, k == 8 ? 0x29 : 0x35, 0, kOffXmm(r));
+        Mem(e, 0x37, 3, kOffRegs + 8 * RexbRm(rde));
+      }
+      GuardElse(e, true);
+      return true;
+    case 0x1D6:  // movq xmm/m64, xmm
+      if (Rep(rde) || !Osz(rde)) return false;
+      Guard(e, 8, true, false, false);
+      XmmRm(e, &a, true);
+      XmmReg(e, r, &b);
+      Mem(e, 0x29, 0, b);
+      Mem(e, 0x37, 0, a);
+      if (!mem) XmmZero(e, RexbRm(rde), 8);
+      GuardElse(e, true);
+      return true;
+    case 0x12A:  // cvtsi2sd/ss xmm, Ed/Eq
+      if (Rep(rde) != 2 && Rep(rde) != 3) return false;
+      k = Rexw(rde) ? 8 : 4;
+      Guard(e, k, false, false, true);
+      XmmReg(e, r, &a);
+      if (mem) {
+        HostAddr(e, false);
+        Mem(e, k == 8 ? 0x29 : 0x34, 0, 0);  // i64.load / i64.load32_s
+      } else {
+        LoadReg(e, RexbRm(rde));
+        if (k == 4) Op(e, 0xa7), Op(e, 0xac);  // sign-extend the low 32
+      }
+      if (Rep(rde) == 2) {
+        Op(e, 0xb9);  // f64.convert_i64_s
+        Mem(e, 0x39, 0, a);
+      } else {
+        Op(e, 0xb4);  // f32.convert_i64_s
+        Mem(e, 0x38, 0, a);
+      }
+      GuardElse(e, false);
+      return true;
+    default:
+      return false;
+  }
 }
 
 // translate one instruction natively; false = not handled (caller emits a call)
@@ -606,7 +884,7 @@ static bool Native(struct Em *e, bool *ends) {
       LoadReg(e, RexrReg(rde));
       if (lg == 2) Mask32(e);
       Set(e, L_Y);
-      Alu(e, alu, lg, true);
+      Alu(e, alu, lg, DST_EV);
       return true;
     case 0x003: case 0x00B: case 0x023: case 0x02B: case 0x033: case 0x03B:
       // alu Gv, Ev
@@ -617,7 +895,7 @@ static bool Native(struct Em *e, bool *ends) {
       LoadReg(e, RexrReg(rde));
       if (lg == 2) Mask32(e);
       Set(e, L_X);
-      Alu(e, alu, lg, false);
+      Alu(e, alu, lg, DST_GV);
       return true;
     case 0x081: case 0x083:  // alu Ev, imm
       if (!IsPlain(rde) || !IsAluOk(alu = ModrmReg(rde))) return false;
@@ -625,7 +903,7 @@ static bool Native(struct Em *e, bool *ends) {
       Set(e, L_X);
       I64(e, lg == 2 ? (i64)(u32)e->uimm0 : (i64)e->uimm0);
       Set(e, L_Y);
-      Alu(e, alu, lg, true);
+      Alu(e, alu, lg, DST_EV);
       return true;
     case 0x085:  // test Ev, Gv
       if (!IsPlain(rde)) return false;
@@ -634,7 +912,7 @@ static bool Native(struct Em *e, bool *ends) {
       LoadReg(e, RexrReg(rde));
       if (lg == 2) Mask32(e);
       Set(e, L_Y);
-      Alu(e, 8, lg, true);
+      Alu(e, 8, lg, DST_EV);
       return true;
     case 0x089:  // mov Ev, Gv
       if (!IsPlain(rde)) return false;
@@ -743,7 +1021,185 @@ static bool Native(struct Em *e, bool *ends) {
       Op(e, 0x0f);
       *ends = true;
       return true;
+    case 0x005: case 0x00D: case 0x025: case 0x02D: case 0x035: case 0x03D:
+      // alu rAX, imm
+      if (!IsPlain(rde)) return false;
+      alu = (Opcode(rde) & 070) >> 3;
+      LoadReg(e, 0);
+      if (lg == 2) Mask32(e);
+      Set(e, L_X);
+      I64(e, lg == 2 ? (i64)(u32)e->uimm0 : (i64)e->uimm0);
+      Set(e, L_Y);
+      Alu(e, alu, lg, 0);
+      return true;
+    case 0x0A9:  // test rAX, imm
+      if (!IsPlain(rde)) return false;
+      LoadReg(e, 0);
+      if (lg == 2) Mask32(e);
+      Set(e, L_X);
+      I64(e, lg == 2 ? (i64)(u32)e->uimm0 : (i64)e->uimm0);
+      Set(e, L_Y);
+      Alu(e, 8, lg, 0);
+      return true;
+    case 0x0A8:  // test al, imm8
+    case 0x03C:  // cmp al, imm8
+      if (!IsPlain(rde)) return false;
+      LoadReg(e, 0);
+      MaskLg(e, 0);
+      Set(e, L_X);
+      I64(e, e->uimm0 & 0xff);
+      Set(e, L_Y);
+      Alu(e, op == 0x0A8 ? 8 : 7, 0, 0);
+      return true;
+    case 0x080:  // alu Eb, imm8
+      if (!IsPlain(rde) || !IsAluOk(alu = ModrmReg(rde))) return false;
+      if (IsModrmRegister(rde) && !ByteRegOk(rde, RexbRm(rde))) return false;
+      ReadEb(e);
+      Set(e, L_X);
+      I64(e, e->uimm0 & 0xff);
+      Set(e, L_Y);
+      Alu(e, alu, 0, DST_EV);
+      return true;
+    case 0x084:  // test Eb, Gb
+      if (!IsPlain(rde) || !ByteRegOk(rde, RexrReg(rde)) ||
+          (IsModrmRegister(rde) && !ByteRegOk(rde, RexbRm(rde)))) {
+        return false;
+      }
+      ReadEb(e);
+      Set(e, L_X);
+      LoadReg(e, RexrReg(rde));
+      MaskLg(e, 0);
+      Set(e, L_Y);
+      Alu(e, 8, 0, DST_EV);
+      return true;
+    case 0x0F6:  // test Eb, imm8
+    case 0x0F7:  // test Ev, imm32
+      if (!IsPlain(rde) || ModrmReg(rde) != 0) return false;
+      if (op == 0x0F6) {
+        if (IsModrmRegister(rde) && !ByteRegOk(rde, RexbRm(rde))) return false;
+        ReadEb(e);
+        lg = 0;
+      } else {
+        ReadEv(e, lg);
+      }
+      Set(e, L_X);
+      I64(e, lg == 0   ? (i64)(e->uimm0 & 0xff)
+             : lg == 2 ? (i64)(u32)e->uimm0
+                       : (i64)e->uimm0);
+      Set(e, L_Y);
+      Alu(e, 8, lg, DST_EV);
+      return true;
+    case 0x088:  // mov Eb, Gb
+      if (!IsPlain(rde) || !ByteRegOk(rde, RexrReg(rde)) ||
+          (IsModrmRegister(rde) && !ByteRegOk(rde, RexbRm(rde)))) {
+        return false;
+      }
+      LoadReg(e, RexrReg(rde));
+      Set(e, L_Z);
+      if (!IsModrmRegister(rde)) EmitEa(e, true);
+      WriteEb(e, L_Z);
+      return true;
+    case 0x08A:  // mov Gb, Eb
+      if (!IsPlain(rde) || !ByteRegOk(rde, RexrReg(rde)) ||
+          (IsModrmRegister(rde) && !ByteRegOk(rde, RexbRm(rde)))) {
+        return false;
+      }
+      ReadEb(e);
+      Set(e, L_Z);
+      StoreByteReg(e, RexrReg(rde), L_Z);
+      return true;
+    case 0x1BE:  // movsx Gv, Eb
+    case 0x1BF:  // movsx Gv, Ew
+      if (!IsPlain(rde)) return false;
+      if (IsModrmRegister(rde)) {
+        if (op == 0x1BE && !ByteRegOk(rde, RexbRm(rde))) return false;
+        LoadReg(e, RexbRm(rde));
+      } else {
+        EmitEa(e, true);
+        EmitLoad(e, op == 0x1BE ? 0 : 1);
+      }
+      Op(e, op == 0x1BE ? 0xc2 : 0xc3);  // i64.extend8_s / extend16_s
+      if (lg == 2) Mask32(e);
+      Set(e, L_Z);
+      StoreRegFrom(e, RexrReg(rde), L_Z);
+      return true;
+    case 0x1AF:  // imul Gv, Ev (flags left to the handler)
+    case 0x069:  // imul Gv, Ev, imm32
+    case 0x06B:  // imul Gv, Ev, imm8
+      if (!IsPlain(rde) || NeedFlags(e)) return false;
+      ReadEv(e, lg);
+      if (op == 0x1AF) {
+        LoadReg(e, RexrReg(rde));
+      } else {
+        I64(e, (i64)e->uimm0);
+      }
+      Op(e, 0x7e);  // i64.mul (the low half doesn't depend on signedness)
+      if (lg == 2) Mask32(e);
+      Set(e, L_Z);
+      StoreRegFrom(e, RexrReg(rde), L_Z);
+      return true;
+    case 0x0C1:  // shl/shr/sar Ev, imm8 (flags left to the handler)
+      if (!IsPlain(rde) || NeedFlags(e)) return false;
+      alu = ModrmReg(rde);
+      if (alu != 4 && alu != 5 && alu != 7) return false;
+      if (!(e->uimm0 & (lg == 3 ? 63 : 31))) return false;
+      ReadEv(e, lg);
+      if (alu == 7 && lg == 2) Op(e, 0xa7), Op(e, 0xac);  // sar: sign-extend first
+      I64(e, e->uimm0 & (lg == 3 ? 63 : 31));
+      Op(e, alu == 4 ? 0x86 : alu == 5 ? 0x88 : 0x87);
+      if (lg == 2) Mask32(e);
+      Set(e, L_Z);
+      WriteEv(e, lg, L_Z);
+      return true;
+    case 0x0FF:
+      switch (ModrmReg(rde)) {
+        case 0:  // inc Ev
+        case 1:  // dec Ev (flags left to the handler)
+          if (!IsPlain(rde) || NeedFlags(e)) return false;
+          ReadEv(e, lg);
+          I64(e, ModrmReg(rde) ? -1 : 1);
+          Op(e, 0x7c);
+          if (lg == 2) Mask32(e);
+          Set(e, L_Z);
+          WriteEv(e, lg, L_Z);
+          return true;
+        case 2:  // call Eq
+        case 4:  // jmp Eq
+          if (!IsPlain(rde)) return false;
+          ReadEv(e, 3);
+          Set(e, L_Y);
+          if (ModrmReg(rde) == 2) {
+            Get(e, L_IP0);
+            I64(e, e->next);
+            Op(e, 0x7c);
+            Set(e, L_Z);
+            EmPush(e, L_Z);
+          }
+          Get(e, L_M);
+          Get(e, L_Y);
+          Mem(e, 0x37, 3, kOffIp);
+          Op(e, 0x0f);
+          *ends = true;
+          return true;
+        case 6:  // push Eq
+          if (!IsPlain(rde)) return false;
+          ReadEv(e, 3);
+          Set(e, L_Z);
+          EmPush(e, L_Z);
+          return true;
+        default:
+          return false;
+      }
+    case 0x0C9:  // leave
+      if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
+      LoadReg(e, 5);
+      Set(e, L_Z);
+      StoreRegFrom(e, 4, L_Z);
+      EmPop(e);
+      StoreRegFrom(e, 5, L_T);
+      return true;
     default:
+      if (op >= 0x100) return Sse(e, op);
       return false;
   }
 }
@@ -825,11 +1281,11 @@ static const u8 kModHead[] = {
     0x60, 0x03, 0x7f, 0x7e, 0x7f, 0x01, 0x7e,        //
     0x60, 0x04, 0x7f, 0x7e, 0x7f, 0x7e, 0x00,        //
     // imports: e.m shared memory (max 65536 pages); functions e.o (walijit_op),
-    // e.l (JitLoad), e.s (JitStore), e.c (walijit_stash)
-    0x02, 0x23, 0x05, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
+    // e.l (JitLoad), e.s (JitStore), e.c (walijit_stash), e.f (walijit_touch)
+    0x02, 0x29, 0x06, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
     0x04, 0x01, 0x65, 0x01, 0x6f, 0x00, 0x01, 0x01, 0x65, 0x01, 0x6c, 0x00,
     0x02, 0x01, 0x65, 0x01, 0x73, 0x00, 0x03, 0x01, 0x65, 0x01, 0x63, 0x00,
-    0x00,
+    0x00, 0x01, 0x65, 0x01, 0x66, 0x00, 0x02,
 };
 
 static void Section(struct Wbuf *mod, u8 id, struct Wbuf *body) {
@@ -1000,6 +1456,14 @@ __attribute__((export_name("walijit_store"))) void JitStore(struct Machine *m, i
   EndStore(m, va, 1u << lg, p, b);
   m->oplen = 0;
   JitTlbFill(m, va, true);
+}
+
+// generated code's guarded paths (SSE...) fall back to the handler on a page-table
+// miss; this refills the page table afterwards so the next run takes the fast path
+__attribute__((export_name("walijit_touch"))) u64 WalijitTouch(struct Machine *m,
+                                                                i64 va, u32 write) {
+  JitTlbFill(m, va, write);
+  return 0;
 }
 
 void JitResetTlb(struct BlockCache *bc) {

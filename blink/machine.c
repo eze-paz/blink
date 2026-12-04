@@ -2217,8 +2217,10 @@ static dontinline void BlockDispatch(P) {
     }
   }
 #ifdef BLINK_WASMJIT
-  if (b->jit >= 0 && ++b->hits >= BLINK_JIT_HOT) {
-    b->hits = 0;
+  // hotness is counted by pc, not in the block (block slots get rebuilt too often
+  // for a block to reach the threshold)
+  if (b->jit >= 0 && ++bc->heat[j - bc->jit] >= BLINK_JIT_HOT) {
+    bc->heat[j - bc->jit] = 0;
     if (g_jitoff || !IsJittable(b)) {
       b->jit = -1;
     } else if (j->pc == pc && j->queued && j->gen == bc->gen) {

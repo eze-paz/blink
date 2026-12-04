@@ -9,16 +9,16 @@
 #define BLINK_BLOCK_INSNS 32
 #endif
 #ifndef BLINK_BLOCKS
-#define BLINK_BLOCKS 2048
+#define BLINK_BLOCKS 4096
 #endif
 #ifndef BLINK_JIT_HOT
 #define BLINK_JIT_HOT 32  // a block run this often is queued for translation
 #endif
 #ifndef BLINK_JIT_ENTRIES
-#define BLINK_JIT_ENTRIES 8192  // translated blocks kept per thread (power of 2)
+#define BLINK_JIT_ENTRIES 65536  // translated blocks kept per thread (power of 2)
 #endif
 #ifndef BLINK_JIT_SLOTS
-#define BLINK_JIT_SLOTS 16384  // function-table slots per thread; full = flush all
+#define BLINK_JIT_SLOTS 65536  // function-table slots per thread; full = flush all
 #endif
 #ifndef BLINK_JIT_BATCH
 #define BLINK_JIT_BATCH 32  // blocks per generated module
@@ -71,6 +71,7 @@ struct BlockCache {
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
   struct JitEntry jit[BLINK_JIT_ENTRIES];
+  u8 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitEntryFor's index)
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
