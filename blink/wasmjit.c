@@ -167,6 +167,7 @@ struct Em {
   u32 len;
   int depth;      // open wasm blocks/loops/ifs
   int loopdepth;  // depth inside the region loop
+  int cur;        // region block being translated
   struct JitRegion *rg;
 };
 
@@ -574,6 +575,11 @@ static int RegionIndex(struct Em *e, u64 pc) {
 // the dispatcher: signal, code or page-table change), else m->ip = it; return
 static void Exit(struct Em *e, i64 rel) {
   int t = RegionIndex(e, e->j->pc + rel);
+  if (t > e->cur) {  // a later block: its wasm block is still open, br lands on its code
+    Stat(e, JS_XIN);  // (forward only, so no loop can form without the checks below)
+    WB(e->c, 0x0c), WUleb(e->c, e->depth - (e->loopdepth + (int)e->rg->nb - t));
+    return;
+  }
   if (t >= 0) {
     Get(e, L_M), Mem(e, 0x2d, 0, kOffAttn);
     Get(e, L_M), Mem(e, 0x2d, 0, kOffInval), Op(e, 0x72);
@@ -1844,6 +1850,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc,
   WUleb(c, nb - 1);
   for (i = 0; i < nb; ++i) {
     End(&e);  // code of block i follows
+    e.cur = i;
     e.next = rg->pc[i] - rg->pc[0];
     ends = called = false;
     for (k = rg->start[i]; k < rg->start[i + 1] && !ends; ++k) {
