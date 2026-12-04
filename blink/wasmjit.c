@@ -113,7 +113,7 @@ enum {
 
 enum {
   T_BLOCK = 0,  // (i32) -> ()
-  T_OP = 1,     // (i32 i64 i64 i64) -> ()
+  T_OP = 1,     // (i32 i64 i64 i64 i32) -> (): handler call through walijit_op
   T_LOAD = 2,   // (i32 i64 i32) -> i64
   T_STORE = 3,  // (i32 i64 i32 i64) -> ()
 };
@@ -163,9 +163,16 @@ static void I64(struct Em *e, i64 v) {
 static void Mem(struct Em *e, u8 op, u32 align, u32 off) {
   WB(e->c, op), WUleb(e->c, align), WUleb(e->c, off);
 }
-static void CallIndirect(struct Em *e, u8 type, void *fn) {
+// Generated modules import these four blink.wasm functions (func indices 0-3) rather
+// than blink.wasm's table: V8 keeps every instance that imports a table alive for as
+// long as the table lives, so table-importing modules could never be freed.
+enum { F_OP, F_LOAD, F_STORE, F_STASH, F_IMPORTS };
+static void Call(struct Em *e, u32 f) {
+  WB(e->c, 0x10), WUleb(e->c, f);
+}
+static void CallOp(struct Em *e, void *fn) {  // args (m rde disp uimm0) already pushed
   I32(e, (i32)(uintptr_t)fn);
-  WB(e->c, 0x11), WB(e->c, type), WB(e->c, 0);
+  Call(e, F_OP);
 }
 static void If(struct Em *e, u8 blocktype) {
   WB(e->c, 0x04), WB(e->c, blocktype);
@@ -220,6 +227,13 @@ static void ClearOplen(struct Em *e) {
 
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
+
+__attribute__((export_name("walijit_op"))) void WalijitOp(P, nexgen32e_f f) {
+  f(A);
+}
+__attribute__((export_name("walijit_stash"))) void WalijitStash(struct Machine *m) {
+  CommitStash(m);
+}
 
 static void TlbEntry(struct Em *e) {  // L_H = &bc->tlb[(VA >> 12) & mask]
   I32(e, (i32)(uintptr_t)e->bc->tlb);
@@ -283,7 +297,7 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
   Get(e, L_M);
   Get(e, L_VA);
   I32(e, lg);
-  CallIndirect(e, T_LOAD, (void *)JitLoad);
+  Call(e, F_LOAD);
   End(e);
 }
 
@@ -300,7 +314,7 @@ static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
   Get(e, L_VA);
   I32(e, lg);
   Get(e, val);
-  CallIndirect(e, T_STORE, (void *)JitStore);
+  Call(e, F_STORE);
   End(e);
 }
 
@@ -723,7 +737,7 @@ static void Fallback(struct Em *e, bool last) {
   I64(e, (i64)e->rde);
   I64(e, e->disp);
   I64(e, (i64)e->uimm0);
-  CallIndirect(e, T_OP, (void *)e->in->op);
+  CallOp(e, (void *)e->in->op);
   // if (m->stashaddr) CommitStash(m)
   Get(e, L_M);
   Mem(e, 0x29, 3, kOffStash);
@@ -731,7 +745,7 @@ static void Fallback(struct Em *e, bool last) {
   Op(e, 0x45);
   If(e, 0x40);
   Get(e, L_M);
-  CallIndirect(e, T_BLOCK, (void *)CommitStash);
+  Call(e, F_STASH);
   End(e);
   ClearOplen(e);
   if (!last) {
@@ -785,16 +799,19 @@ static void TranslateBlock(struct Machine *m, struct BlockCache *bc,
 
 static const u8 kModHead[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,  // magic, version
-    // types: (i32)->(), (i32 i64 i64 i64)->(), (i32 i64 i32)->i64,
+    // types: (i32)->(), (i32 i64 i64 i64 i32)->(), (i32 i64 i32)->i64,
     // (i32 i64 i32 i64)->()
-    0x01, 0x1a, 0x04,                                //
+    0x01, 0x1b, 0x04,                                //
     0x60, 0x01, 0x7f, 0x00,                          //
-    0x60, 0x04, 0x7f, 0x7e, 0x7e, 0x7e, 0x00,        //
+    0x60, 0x05, 0x7f, 0x7e, 0x7e, 0x7e, 0x7f, 0x00,  //
     0x60, 0x03, 0x7f, 0x7e, 0x7f, 0x01, 0x7e,        //
     0x60, 0x04, 0x7f, 0x7e, 0x7f, 0x7e, 0x00,        //
-    // imports: e.m shared memory (max 65536 pages), e.t funcref table
-    0x02, 0x13, 0x02, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
-    0x04, 0x01, 0x65, 0x01, 0x74, 0x01, 0x70, 0x00, 0x00,
+    // imports: e.m shared memory (max 65536 pages); functions e.o (walijit_op),
+    // e.l (JitLoad), e.s (JitStore), e.c (walijit_stash)
+    0x02, 0x23, 0x05, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
+    0x04, 0x01, 0x65, 0x01, 0x6f, 0x00, 0x01, 0x01, 0x65, 0x01, 0x6c, 0x00,
+    0x02, 0x01, 0x65, 0x01, 0x73, 0x00, 0x03, 0x01, 0x65, 0x01, 0x63, 0x00,
+    0x00,
 };
 
 static void Section(struct Wbuf *mod, u8 id, struct Wbuf *body) {
@@ -846,7 +863,7 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
     WUleb(&sec, k);
     WBytes(&sec, name, k);
     WB(&sec, 0);
-    WUleb(&sec, i);
+    WUleb(&sec, F_IMPORTS + i);
   }
   Section(&mod, 7, &sec);
   WUleb(&code, n);
@@ -919,7 +936,8 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
   if (write) t->wr = (u32)(uintptr_t)h;
 }
 
-u64 JitLoad(struct Machine *m, i64 va, u32 lg) {
+__attribute__((export_name("walijit_load"))) u64 JitLoad(struct Machine *m, i64 va,
+                                                          u32 lg) {
   u8 b[8], *p;
   u64 x;
   p = Load(m, va, 1u << lg, b);
@@ -942,7 +960,8 @@ u64 JitLoad(struct Machine *m, i64 va, u32 lg) {
   return x;
 }
 
-void JitStore(struct Machine *m, i64 va, u32 lg, u64 x) {
+__attribute__((export_name("walijit_store"))) void JitStore(struct Machine *m, i64 va,
+                                                            u32 lg, u64 x) {
   u8 b[8], *q;
   void *p[2];
   q = BeginStore(m, va, 1u << lg, p, b);
