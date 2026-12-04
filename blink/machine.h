@@ -41,6 +41,9 @@
 #define kMinThreadId  262144
 
 #define kInstructionBytes 40
+#ifndef BLINK_ICACHE_ENTRIES
+#define BLINK_ICACHE_ENTRIES 512  // decoded-instruction cache, per thread (power of 2)
+#endif
 
 #define kMachineExit                 256
 #define kMachineHalt                 -1
@@ -260,7 +263,7 @@ struct OpCache {
   u32 stashsize;  // for writes that overlap page
   bool writable;
   _Atomic(bool) invalidated;
-  u64 icache[512][kInstructionBytes / 8];
+  u64 icache[BLINK_ICACHE_ENTRIES][kInstructionBytes / 8];
 };
 
 struct System {
