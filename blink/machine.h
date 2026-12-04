@@ -41,6 +41,9 @@
 #define kMinThreadId  262144
 
 #define kInstructionBytes 40
+#ifndef BLINK_TLB_ENTRIES
+#define BLINK_TLB_ENTRIES 32  // per thread, direct-mapped (power of 2)
+#endif
 #ifndef BLINK_ICACHE_ENTRIES
 #define BLINK_ICACHE_ENTRIES 512  // decoded-instruction cache, per thread (power of 2)
 #endif
@@ -444,7 +447,7 @@ struct Machine {               //
   bool boop;                             //
   i8 trapno;                             //
   i8 segvcode;                           //
-  struct MachineTlb tlb[32];             //
+  struct MachineTlb tlb[BLINK_TLB_ENTRIES];  // power of 2
   sigjmp_buf onhalt;                     //
   struct sigaltstack_linux sigaltstack;  //
   i64 robust_list;                       //
