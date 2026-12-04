@@ -22,6 +22,9 @@
 #include "blink/flags.h"
 #include "blink/machine.h"
 #include "blink/stats.h"
+#ifdef BLINK_BLOCKCACHE
+#include "blink/blockcache.h"
+#endif
 
 #define LDBL 3
 #define RINT 0
@@ -107,6 +110,9 @@ void ResetTlb(struct Machine *m) {
   memset(m->tlb, 0, sizeof(m->tlb));
   m->opcache->codevirt = 0;
   m->opcache->codehost = 0;
+#if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
+  if (m->bcache) JitResetTlb(m->bcache);  // the translator's page table too
+#endif
 }
 
 void ResetInstructionCache(struct Machine *m) {

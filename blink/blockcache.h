@@ -1,0 +1,85 @@
+#ifndef BLINK_BLOCKCACHE_H_
+#define BLINK_BLOCKCACHE_H_
+// Block cache and wasm translator state (walios; see machine.c BlockDispatch and
+// wasmjit.c). Modified for walios: not part of upstream Blink.
+#include "blink/machine.h"
+#include "blink/types.h"
+
+#ifndef BLINK_BLOCK_INSNS
+#define BLINK_BLOCK_INSNS 32
+#endif
+#ifndef BLINK_BLOCKS
+#define BLINK_BLOCKS 2048
+#endif
+#ifndef BLINK_JIT_HOT
+#define BLINK_JIT_HOT 32  // a block run this often is queued for translation
+#endif
+#ifndef BLINK_JIT_ENTRIES
+#define BLINK_JIT_ENTRIES 8192  // translated blocks kept per thread (power of 2)
+#endif
+#ifndef BLINK_JIT_SLOTS
+#define BLINK_JIT_SLOTS 16384  // function-table slots per thread; full = flush all
+#endif
+#ifndef BLINK_JIT_BATCH
+#define BLINK_JIT_BATCH 32  // blocks per generated module
+#endif
+#ifndef BLINK_JIT_TLB
+#define BLINK_JIT_TLB 512  // guest page -> host page, for generated code
+#endif
+
+struct BlockInsn {
+  u64 xedd[kInstructionBytes / 8];
+  nexgen32e_f op;
+};
+
+struct Block {
+  u64 pc;
+  u32 gen;
+  u32 n;
+  i32 jit;  // 0 not yet; 1 queued or translated; -1 never
+  u32 hits;
+  struct BlockInsn i[BLINK_BLOCK_INSNS];
+};
+
+// A translated block, keyed by pc apart from the block cache (whose slots get rebuilt
+// often); it owns the decoded instructions its fallback calls point m->xedd at.
+struct JitEntry {
+  u64 pc;
+  u32 gen;   // block-cache generation it was made in
+  u32 jgen;  // translator generation (bumped when the slots are recycled)
+  i32 slot;  // function-table slot; 0 = not callable (queued, or dead)
+  bool queued;
+  u32 n;
+  struct BlockInsn *ins;
+};
+
+struct JitTlb {  // read by generated code: keep the layout in step with wasmjit.c
+  i64 page;      // guest page, or -1
+  u32 rd;        // host page for reads, 0 if not known readable
+  u32 wr;        // host page for writes, 0 if not known writable
+};
+
+struct BlockCache {
+  u32 gen;  // first member: ResetInstructionCache bumps it
+  struct Block b[BLINK_BLOCKS];
+#ifdef BLINK_WASMJIT
+  u32 jgen;
+  i32 slotbase;  // first of BLINK_JIT_SLOTS reserved table slots, 0 = none yet
+  u32 slotused;
+  u32 nqueue;
+  u32 fails;
+  struct JitEntry *queue[BLINK_JIT_BATCH];
+  struct JitTlb tlb[BLINK_JIT_TLB];
+  struct JitEntry jit[BLINK_JIT_ENTRIES];
+#endif
+};
+
+#ifdef BLINK_WASMJIT
+extern bool g_jitoff;
+struct JitEntry *JitEntryFor(struct BlockCache *, u64);
+void JitQueue(struct Machine *, struct BlockCache *, struct Block *);
+void JitFlushQueue(struct Machine *, struct BlockCache *);
+void JitResetTlb(struct BlockCache *);
+#endif
+
+#endif /* BLINK_BLOCKCACHE_H_ */
