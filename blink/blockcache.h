@@ -24,10 +24,10 @@
 #define BLINK_JIT_BATCH 32  // blocks per generated module
 #endif
 #ifndef BLINK_REGION
-#define BLINK_REGION 16  // blocks translated together (entry + same-page successors)
+#define BLINK_REGION 32  // blocks translated together (entry + successors)
 #endif
 #ifndef BLINK_REGION_INSNS
-#define BLINK_REGION_INSNS 256
+#define BLINK_REGION_INSNS 512
 #endif
 #ifndef BLINK_JIT_TLB
 #define BLINK_JIT_TLB 512  // guest page -> host page, for generated code

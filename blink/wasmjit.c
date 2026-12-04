@@ -2046,7 +2046,10 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   for (q = 0; q < nb && nb < BLINK_REGION; ++q) {
     ns = Successors(bl[q], succ);
     for (k = 0; k < ns && nb < BLINK_REGION; ++k) {
-      if ((succ[k] ^ b->pc) & -4096) continue;  // same page only: known mapped
+      if ((succ[k] ^ b->pc) & -4096) {  // another page: only if mapped executable now
+        u64 pte = FindPageTableEntry(m, succ[k] & -4096);
+        if ((pte & (PAGE_V | PAGE_U | PAGE_XD)) != (PAGE_V | PAGE_U)) continue;
+      }
       for (i = 0; i < nb; ++i) {
         if (bl[i]->pc == succ[k]) break;
       }
