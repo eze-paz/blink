@@ -338,7 +338,7 @@ void OpMulRdxRaxEvqpSigned(P) {
     i64 edxeax = (i64)(i32)Get32(m->ax) * (i32)Load32(p);
     unsigned of = edxeax != (i32)edxeax;
     Put64(m->ax, (u32)edxeax);
-    Put64(m->dx, edxeax >> 32);
+    Put64(m->dx, (u32)(edxeax >> 32));  // walios: edx zero-extends (was sign-extended)
     m->flags = SetFlag(m->flags, FLAGS_CF, of);
     m->flags = SetFlag(m->flags, FLAGS_OF, of);
   } else {

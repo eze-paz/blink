@@ -125,6 +125,10 @@ enum {
   L_T = 6,   // i64: scratch
   L_H = 7,   // i32: JitTlb entry
   L_K = 8,   // i32: region block to run next
+  L_A = 9,   // i64 scratch for mul/div
+  L_B = 10,
+  L_C = 11,
+  L_D = 12,
 };
 
 enum {
@@ -201,6 +205,20 @@ static void If(struct Em *e, u8 blocktype) {
 }
 static void Else(struct Em *e) {
   WB(e->c, 0x05);
+}
+static int Block(struct Em *e) {  // returns the label's depth for Br/BrIf
+  WB(e->c, 0x02), WB(e->c, 0x40);
+  return ++e->depth;
+}
+static int Loop(struct Em *e) {
+  WB(e->c, 0x03), WB(e->c, 0x40);
+  return ++e->depth;
+}
+static void Br(struct Em *e, int label) {
+  WB(e->c, 0x0c), WUleb(e->c, e->depth - label);
+}
+static void BrIf(struct Em *e, int label) {
+  WB(e->c, 0x0d), WUleb(e->c, e->depth - label);
 }
 static void End(struct Em *e) {
   WB(e->c, 0x0b);
@@ -401,19 +419,21 @@ static void WriteEv(struct Em *e, unsigned lg, u8 val) {
 
 // ---- flags ----
 
-enum { K_ADD, K_SUB, K_LOGIC };
+enum { K_ADD, K_SUB, K_LOGIC, K_INC, K_DEC };
 
 static bool NeedFlags(struct Em *e) {
   int need = GetNeededFlags(e->m, e->j->pc + e->next, CF | ZF | SF | OF | AF | PF);
   return need != 0;
 }
 
-// m->flags from X, Y, Z (masked to the operand width)
+// m->flags from X, Y, Z (masked to the operand width); inc/dec leave CF alone
 static void EmitFlags(struct Em *e, int kind, unsigned bits) {
+  bool add = kind == K_ADD || kind == K_INC;
+  bool incdec = kind == K_INC || kind == K_DEC;
   Get(e, L_M);
   Get(e, L_M);
   Mem(e, 0x28, 2, kOffFlags);
-  I32(e, ~(CF | ZF | SF | OF | AF | 0xFF000000u));
+  I32(e, ~((incdec ? 0 : CF) | ZF | SF | OF | AF | 0xFF000000u));
   Op(e, 0x71);
   Get(e, L_Z);  // ZF
   Op(e, 0x50);  // i64.eqz
@@ -433,16 +453,17 @@ static void EmitFlags(struct Em *e, int kind, unsigned bits) {
   Op(e, 0x74);
   Op(e, 0x72);
   if (kind != K_LOGIC) {
-    // CF
-    if (kind == K_ADD) {
-      Get(e, L_Z), Get(e, L_Y);
-    } else {
-      Get(e, L_X), Get(e, L_Z);
+    if (!incdec) {  // CF
+      if (add) {
+        Get(e, L_Z), Get(e, L_Y);
+      } else {
+        Get(e, L_X), Get(e, L_Z);
+      }
+      Op(e, 0x54);  // i64.lt_u
+      Op(e, 0x72);
     }
-    Op(e, 0x54);  // i64.lt_u
-    Op(e, 0x72);
     // AF
-    if (kind == K_ADD) {
+    if (add) {
       Get(e, L_Z), I64(e, 15), Op(e, 0x83);
       Get(e, L_Y), I64(e, 15), Op(e, 0x83);
     } else {
@@ -454,7 +475,7 @@ static void EmitFlags(struct Em *e, int kind, unsigned bits) {
     Op(e, 0x74);
     Op(e, 0x72);
     // OF
-    if (kind == K_ADD) {  // (z ^ x) & (z ^ y)
+    if (add) {  // (z ^ x) & (z ^ y)
       Get(e, L_Z), Get(e, L_X), Op(e, 0x85);
       Get(e, L_Z), Get(e, L_Y), Op(e, 0x85);
     } else {  // (x ^ y) & (z ^ x)
@@ -810,6 +831,48 @@ static bool Sse(struct Em *e, unsigned op) {
       }
       GuardElse(e, false);
       return true;
+    case 0x15D:  // min
+    case 0x15F:  // max: dst = dst < (>) src ? dst : src, so src if unordered or both 0
+      if (Rep(rde) == 2 || Rep(rde) == 3) {
+        k = Rep(rde) == 2 ? 8 : 4;
+        Guard(e, k, false, false, true);
+        lanes = k;
+      } else if (!Rep(rde)) {
+        k = Osz(rde) ? 8 : 4;
+        Guard(e, 16, false, true, true);
+        lanes = 16;
+      } else {
+        return false;
+      }
+      for (j = 0; j < lanes; j += k) {
+        XmmReg(e, r, &a);
+        Mem(e, k == 8 ? 0x29 : 0x35, 0, a + j);  // i64.load / i64.load32_u
+        Set(e, L_X);
+        XmmRm(e, &b, false);
+        Mem(e, k == 8 ? 0x29 : 0x35, 0, b + j);
+        Set(e, L_Y);
+        XmmReg(e, r, &a);
+        Get(e, L_X);
+        Get(e, L_Y);
+        PushF(e, L_X, k);
+        PushF(e, L_Y, k);
+        if (op == 0x15F) {
+          Op(e, k == 8 ? 0x64 : 0x5e);  // f64/f32.gt
+        } else {
+          Op(e, k == 8 ? 0x63 : 0x5d);  // f64/f32.lt
+        }
+        Op(e, 0x1b);  // select the bits
+        Mem(e, k == 8 ? 0x37 : 0x3e, 0, a + j);
+      }
+      GuardElse(e, false);
+      return true;
+    case 0x16F:  // movdqa (66) / movdqu (f3) V, W
+    case 0x17F:  // ... W, V
+      if (!(Osz(rde) && !Rep(rde)) && !(Rep(rde) == 3 && !Osz(rde))) return false;
+      Guard(e, 16, op == 0x17F, Osz(rde), false);
+      XmmCopy(e, op == 0x17F, 16);
+      GuardElse(e, op == 0x17F);
+      return true;
     case 0x154:  // andps/andpd
     case 0x155:  // andnps/andnpd
     case 0x156:  // orps/orpd
@@ -995,6 +1058,216 @@ static bool Sse(struct Em *e, unsigned op) {
 }
 
 // translate one instruction natively; false = not handled (caller emits a call)
+static void Sext32(struct Em *e) {  // i64 -> (i64)(i32)
+  Op(e, 0xa7), Op(e, 0xac);
+}
+
+// L_X = operand -> L_Z = L_X +/- 1 (masked); flags except CF if read later
+static void IncDec(struct Em *e, unsigned lg, bool dec) {
+  Get(e, L_X);
+  I64(e, 1);
+  Op(e, dec ? 0x7d : 0x7c);
+  MaskLg(e, lg);
+  Set(e, L_Z);
+  if (NeedFlags(e)) {
+    I64(e, 1);
+    Set(e, L_Y);
+    EmitFlags(e, dec ? K_DEC : K_INC, 8 << lg);
+  }
+}
+
+// value (zero-extended, lg 2 or 3) on the stack, count in local cnt -> L_Z
+static void Rotate(struct Em *e, unsigned lg, bool right, u8 cnt) {
+  if (lg == 3) {
+    Get(e, cnt);
+    Op(e, right ? 0x8a : 0x89);  // i64.rotr / rotl
+  } else {
+    Op(e, 0xa7);
+    Get(e, cnt);
+    Op(e, 0xa7);
+    Op(e, right ? 0x78 : 0x77);  // i32.rotr / rotl
+    Op(e, 0xad);                 // i64.extend_i32_u
+  }
+  Set(e, L_Z);
+}
+
+static void Bswap(struct Em *e, unsigned lg, unsigned r) {
+  unsigned n = lg == 3 ? 8 : 4, i;
+  LoadReg(e, r);
+  Set(e, L_X);
+  for (i = 0; i < n; ++i) {  // byte i goes to byte n-1-i
+    Get(e, L_X);
+    if (i) I64(e, 8 * i), Op(e, 0x88);
+    I64(e, 0xff), Op(e, 0x83);
+    if (n - 1 - i) I64(e, 8 * (n - 1 - i)), Op(e, 0x86);
+    if (i) Op(e, 0x84);
+  }
+  Set(e, L_Z);
+  StoreRegFrom(e, r, L_Z);
+}
+
+// L_B = high 64 bits of L_X * L_Y (signed or unsigned), from 32-bit partial products
+static void MulHi(struct Em *e, bool sgn) {
+  Get(e, L_X), Mask32(e), Set(e, L_A);  // a lo
+  Get(e, L_Y), Mask32(e), Set(e, L_C);  // b lo
+  Get(e, L_A), Get(e, L_C), Op(e, 0x7e), I64(e, 32), Op(e, 0x88), Set(e, L_T);
+  Get(e, L_X), I64(e, 32), Op(e, 0x88), Set(e, L_B);  // a hi
+  Get(e, L_Y), I64(e, 32), Op(e, 0x88), Set(e, L_D);  // b hi
+  Get(e, L_B), Get(e, L_C), Op(e, 0x7e), Get(e, L_T), Op(e, 0x7c), Set(e, L_T);
+  Get(e, L_A), Get(e, L_D), Op(e, 0x7e), Get(e, L_T), Mask32(e), Op(e, 0x7c), Set(e, L_A);
+  Get(e, L_B), Get(e, L_D), Op(e, 0x7e);
+  Get(e, L_T), I64(e, 32), Op(e, 0x88), Op(e, 0x7c);
+  Get(e, L_A), I64(e, 32), Op(e, 0x88), Op(e, 0x7c);
+  if (sgn) {  // minus (x < 0 ? y : 0) and (y < 0 ? x : 0)
+    Get(e, L_Y), I64(e, 0), Get(e, L_X), I64(e, 0), Op(e, 0x53), Op(e, 0x1b), Op(e, 0x7d);
+    Get(e, L_X), I64(e, 0), Get(e, L_Y), I64(e, 0), Op(e, 0x53), Op(e, 0x1b), Op(e, 0x7d);
+  }
+  Set(e, L_B);
+}
+
+// F7 /4 mul, /5 imul: rdx:rax = rax * Ev; /6 div, /7 idiv: rax, rdx = rdx:rax / Ev
+// (divide errors and 128-bit dividends go to the handler)
+static bool MulDiv(struct Em *e, unsigned lg, unsigned k) {
+  bool sgn = k & 1;
+  ReadEv(e, lg);
+  Set(e, L_Y);
+  LoadReg(e, 0);
+  if (lg == 2) Mask32(e);
+  Set(e, L_X);
+  if (k < 6) {
+    if (lg == 2) {
+      Get(e, L_X);
+      if (sgn) Sext32(e);
+      Get(e, L_Y);
+      if (sgn) Sext32(e);
+      Op(e, 0x7e);
+      Set(e, L_Z);  // the whole product
+      Get(e, L_Z), Mask32(e), Set(e, L_A);
+      Get(e, L_Z), I64(e, 32), Op(e, 0x88), Mask32(e), Set(e, L_B);
+      Get(e, L_Z);  // overflow: the product doesn't fit 32 bits
+      if (sgn) {
+        Get(e, L_Z), Sext32(e);
+      } else {
+        Get(e, L_A);
+      }
+    } else {
+      MulHi(e, sgn);
+      Get(e, L_X), Get(e, L_Y), Op(e, 0x7e), Set(e, L_A);
+      Get(e, L_B);
+      if (sgn) {
+        Get(e, L_A), I64(e, 63), Op(e, 0x87);
+      } else {
+        I64(e, 0);
+      }
+    }
+    Op(e, 0x52);  // i64.ne
+    Set(e, L_H);
+    StoreRegFrom(e, 0, L_A);
+    StoreRegFrom(e, 2, L_B);
+    if (NeedFlags(e)) {  // CF = OF = overflow; the rest as before
+      Get(e, L_M);
+      Get(e, L_M), Mem(e, 0x28, 2, kOffFlags);
+      I32(e, ~(CF | OF)), Op(e, 0x71);
+      Get(e, L_H), Op(e, 0x72);
+      Get(e, L_H), I32(e, FLAGS_OF), Op(e, 0x74), Op(e, 0x72);
+      Mem(e, 0x36, 2, kOffFlags);
+    }
+    return true;
+  }
+  LoadReg(e, 2);
+  if (lg == 2) Mask32(e);
+  Set(e, L_A);  // rdx
+  if (lg == 2) {
+    Get(e, L_A), I64(e, 32), Op(e, 0x86), Get(e, L_X), Op(e, 0x84), Set(e, L_X);
+    if (sgn) {
+      Get(e, L_Y), Sext32(e), Set(e, L_Y);
+      Get(e, L_Y), I64(e, 0), Op(e, 0x52);
+      Get(e, L_X), I64(e, INT64_MIN), Op(e, 0x52);
+      Op(e, 0x71);
+    } else {
+      Get(e, L_A), Get(e, L_Y), Op(e, 0x54);  // edx < divisor: quotient fits
+    }
+  } else if (sgn) {  // rdx = sign of rax, divisor != 0, not MIN / -1
+    Get(e, L_A), Get(e, L_X), I64(e, 63), Op(e, 0x87), Op(e, 0x51);
+    Get(e, L_Y), I64(e, 0), Op(e, 0x52), Op(e, 0x71);
+    Get(e, L_X), I64(e, INT64_MIN), Op(e, 0x52);
+    Get(e, L_Y), I64(e, -1), Op(e, 0x52);
+    Op(e, 0x72), Op(e, 0x71);
+  } else {  // rdx = 0, divisor != 0
+    Get(e, L_A), Op(e, 0x50);
+    Get(e, L_Y), I64(e, 0), Op(e, 0x52), Op(e, 0x71);
+  }
+  If(e, 0x7f);
+  Get(e, L_X), Get(e, L_Y), Op(e, sgn ? 0x7f : 0x80), Set(e, L_Z);
+  Get(e, L_X), Get(e, L_Y), Op(e, sgn ? 0x81 : 0x82), Set(e, L_T);
+  if (lg == 2 && sgn) {  // the quotient must fit 32 bits
+    Get(e, L_Z), Get(e, L_Z), Sext32(e), Op(e, 0x51);
+  } else {
+    I32(e, 1);
+  }
+  Else(e);
+  I32(e, 0);
+  End(e);
+  If(e, 0x40);
+  if (lg == 2) {
+    Get(e, L_Z), Mask32(e), Set(e, L_Z);
+    Get(e, L_T), Mask32(e), Set(e, L_T);
+  }
+  StoreRegFrom(e, 0, L_Z);
+  StoreRegFrom(e, 2, L_T);
+  Else(e);
+  Fallback(e, false);
+  End(e);
+  return true;
+}
+
+// movs/stos with 4/8-byte elements, DF clear; with rep, only counts up to 64 (larger
+// ones go to the handler, whose RepFast copies a page at a time)
+static bool StringOp(struct Em *e, unsigned op) {
+  u64 rde = e->rde;
+  unsigned lg = Rexw(rde) ? 3 : 2, n = 1u << lg;
+  int out, top;
+  if (Mode(rde) != XED_MODE_LONG || Eamode(rde) != XED_MODE_LONG || Osz(rde) ||
+      Lock(rde) || Sego(rde)) {
+    return false;
+  }
+  Get(e, L_M), Mem(e, 0x28, 2, kOffFlags);
+  I32(e, 1 << FLAGS_DF), Op(e, 0x71), Op(e, 0x45);
+  if (Rep(rde)) LoadReg(e, 1), I64(e, 64), Op(e, 0x58), Op(e, 0x71);  // rcx <= 64
+  If(e, 0x40);
+  if (op == 0x0AB) {
+    LoadReg(e, 0);
+    if (lg == 2) Mask32(e);
+    Set(e, L_Z);
+  }
+  out = top = 0;
+  if (Rep(rde)) {
+    out = Block(e);
+    top = Loop(e);
+    LoadReg(e, 1), Op(e, 0x50), BrIf(e, out);
+  }
+  if (op == 0x0A5) {
+    LoadReg(e, 6), Set(e, L_VA);
+    EmitLoad(e, lg);
+    Set(e, L_Z);
+  }
+  LoadReg(e, 7), Set(e, L_VA);
+  EmitStore(e, lg, L_Z);
+  // registers advance only after the element is done (a fault restarts it)
+  if (op == 0x0A5) LoadReg(e, 6), I64(e, n), Op(e, 0x7c), Set(e, L_T), StoreRegFrom(e, 6, L_T);
+  LoadReg(e, 7), I64(e, n), Op(e, 0x7c), Set(e, L_T), StoreRegFrom(e, 7, L_T);
+  if (Rep(rde)) {
+    LoadReg(e, 1), I64(e, 1), Op(e, 0x7d), Set(e, L_T), StoreRegFrom(e, 1, L_T);
+    Br(e, top);
+    End(e);
+    End(e);
+  }
+  Else(e);
+  Fallback(e, false);
+  End(e);
+  return true;
+}
+
 static bool Native(struct Em *e, bool *ends) {
   u64 rde = e->rde;
   unsigned lg = Lg(rde), op = Mopcode(rde), alu;
@@ -1216,6 +1489,9 @@ static bool Native(struct Em *e, bool *ends) {
         Alu(e, 5, lg, DST_EV);
         return true;
       }
+      if (op == 0x0F7 && IsPlain(rde) && ModrmReg(rde) >= 4) {
+        return MulDiv(e, lg, ModrmReg(rde));
+      }
       if (!IsPlain(rde) || ModrmReg(rde) != 0) return false;
       if (op == 0x0F6) {
         if (IsModrmRegister(rde) && !ByteRegOk(rde, RexbRm(rde))) return false;
@@ -1280,9 +1556,18 @@ static bool Native(struct Em *e, bool *ends) {
       Set(e, L_Z);
       StoreRegFrom(e, RexrReg(rde), L_Z);
       return true;
-    case 0x0C1:  // shl/shr/sar Ev, imm8 (flags left to the handler)
+    case 0x0C1:  // shl/shr/sar/rol/ror Ev, imm8 (flags left to the handler)
       if (!IsPlain(rde) || NeedFlags(e)) return false;
       alu = ModrmReg(rde);
+      if (alu <= 1) {
+        if (!(e->uimm0 & (lg == 3 ? 63 : 31))) return false;
+        I64(e, e->uimm0 & (lg == 3 ? 63 : 31));
+        Set(e, L_Y);
+        ReadEv(e, lg);
+        Rotate(e, lg, alu, L_Y);
+        WriteEv(e, lg, L_Z);
+        return true;
+      }
       if (alu != 4 && alu != 5 && alu != 7) return false;
       if (!(e->uimm0 & (lg == 3 ? 63 : 31))) return false;
       ReadEv(e, lg);
@@ -1296,13 +1581,11 @@ static bool Native(struct Em *e, bool *ends) {
     case 0x0FF:
       switch (ModrmReg(rde)) {
         case 0:  // inc Ev
-        case 1:  // dec Ev (flags left to the handler)
-          if (!IsPlain(rde) || NeedFlags(e)) return false;
+        case 1:  // dec Ev
+          if (!IsPlain(rde)) return false;
           ReadEv(e, lg);
-          I64(e, ModrmReg(rde) ? -1 : 1);
-          Op(e, 0x7c);
-          if (lg == 2) Mask32(e);
-          Set(e, L_Z);
+          Set(e, L_X);
+          IncDec(e, lg, ModrmReg(rde));
           WriteEv(e, lg, L_Z);
           return true;
         case 2:  // call Eq
@@ -1332,6 +1615,21 @@ static bool Native(struct Em *e, bool *ends) {
         default:
           return false;
       }
+    case 0x0FE:  // inc/dec Eb
+      if (!IsPlain(rde) || ModrmReg(rde) > 1) return false;
+      if (IsModrmRegister(rde) && !ByteRegOk(rde, RexbRm(rde))) return false;
+      ReadEb(e);
+      Set(e, L_X);
+      IncDec(e, 0, ModrmReg(rde));
+      WriteEb(e, L_Z);
+      return true;
+    case 0x0A5:  // movs (rep: small counts)
+    case 0x0AB:  // stos
+      return StringOp(e, op);
+    case 0x1C8 ... 0x1CF:  // bswap
+      if (!IsPlain(rde)) return false;
+      Bswap(e, lg, RexbSrm(rde));
+      return true;
     case 0x0C9:  // leave
       if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
       LoadReg(e, 5);
@@ -1373,7 +1671,7 @@ static bool Native(struct Em *e, bool *ends) {
     case 0x0D3:  // shl/shr/sar Ev, cl (count 0 and flags left to the handler)
       if (!IsPlain(rde) || NeedFlags(e)) return false;
       alu = ModrmReg(rde);
-      if (alu != 4 && alu != 5 && alu != 7) return false;
+      if (alu > 1 && alu != 4 && alu != 5 && alu != 7) return false;
       LoadReg(e, 1);
       I64(e, lg == 3 ? 63 : 31);
       Op(e, 0x83);
@@ -1384,11 +1682,15 @@ static bool Native(struct Em *e, bool *ends) {
       Fallback(e, false);
       Else(e);
       ReadEv(e, lg);
-      if (alu == 7 && lg == 2) Op(e, 0xa7), Op(e, 0xac);
-      Get(e, L_Y);
-      Op(e, alu == 4 ? 0x86 : alu == 5 ? 0x88 : 0x87);
-      if (lg == 2) Mask32(e);
-      Set(e, L_Z);
+      if (alu <= 1) {
+        Rotate(e, lg, alu, L_Y);
+      } else {
+        if (alu == 7 && lg == 2) Op(e, 0xa7), Op(e, 0xac);
+        Get(e, L_Y);
+        Op(e, alu == 4 ? 0x86 : alu == 5 ? 0x88 : 0x87);
+        if (lg == 2) Mask32(e);
+        Set(e, L_Z);
+      }
       WriteEv(e, lg, L_Z);
       End(e);
       return true;
@@ -1481,9 +1783,10 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc,
   struct Em e = {c, m, bc, j};
   e.rg = rg;
   nb = rg->nb;
-  WB(c, 2);  // locals: 6 x i64, 2 x i32
+  WB(c, 3);  // locals: 6 x i64, 2 x i32, 4 x i64
   WB(c, 6), WB(c, 0x7e);
   WB(c, 2), WB(c, 0x7f);
+  WB(c, 4), WB(c, 0x7e);
   Get(&e, L_M);
   Mem(&e, 0x29, 3, kOffIp);
   Set(&e, L_IP0);
