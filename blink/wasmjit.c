@@ -124,6 +124,7 @@ enum {
   L_VA = 5,  // i64: guest address
   L_T = 6,   // i64: scratch
   L_H = 7,   // i32: JitTlb entry
+  L_K = 8,   // i32: region block to run next
 };
 
 enum {
@@ -158,8 +159,11 @@ struct Em {
   u64 rde;
   i64 disp;
   u64 uimm0;
-  u64 next;  // offset of the next instruction from the block entry
+  u64 next;  // offset of the next instruction from the region entry
   u32 len;
+  int depth;      // open wasm blocks/loops/ifs
+  int loopdepth;  // depth inside the region loop
+  struct JitRegion *rg;
 };
 
 static void Op(struct Em *e, u8 x) {
@@ -193,12 +197,14 @@ static void CallOp(struct Em *e, void *fn) {  // args (m rde disp uimm0) already
 }
 static void If(struct Em *e, u8 blocktype) {
   WB(e->c, 0x04), WB(e->c, blocktype);
+  ++e->depth;
 }
 static void Else(struct Em *e) {
   WB(e->c, 0x05);
 }
 static void End(struct Em *e) {
   WB(e->c, 0x0b);
+  --e->depth;
 }
 
 // push m->field address base (the struct pointer) for a store
@@ -522,7 +528,31 @@ static unsigned Lg(u64 rde) {
   return Rexw(rde) ? 3 : 2;
 }
 
-static void Exit(struct Em *e, i64 rel) {  // m->ip = IP0 + rel; return
+static int RegionIndex(struct Em *e, u64 pc) {
+  unsigned i;
+  for (i = 0; i < e->rg->nb; ++i) {
+    if (e->rg->pc[i] == pc) return i;
+  }
+  return -1;
+}
+
+// go to IP0 + rel: within the region if it's one of its blocks (and nothing needs
+// the dispatcher: signal, code or page-table change), else m->ip = it; return
+static void Exit(struct Em *e, i64 rel) {
+  int t = RegionIndex(e, e->j->pc + rel);
+  if (t >= 0) {
+    Get(e, L_M), Mem(e, 0x2d, 0, kOffAttn);
+    Get(e, L_M), Mem(e, 0x2d, 0, kOffInval), Op(e, 0x72);
+    Get(e, L_M), Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated)), Op(e, 0x72);
+    If(e, 0x40);
+    StoreIpRel(e, rel);
+    Op(e, 0x0f);
+    End(e);
+    I32(e, t);
+    Set(e, L_K);
+    WB(e->c, 0x0c), WUleb(e->c, e->depth - e->loopdepth);  // br to the loop
+    return;
+  }
   StoreIpRel(e, rel);
   Op(e, 0x0f);
 }
@@ -1442,31 +1472,52 @@ static void Fallback(struct Em *e, bool last) {
   }
 }
 
-static void TranslateBlock(struct Machine *m, struct BlockCache *bc,
-                           struct JitEntry *j, struct Wbuf *c) {
-  unsigned i;
-  bool ends = false, called = false;
+// one function per region: loop { block*nb { br_table k } code0 ... codeN-1 }
+static void TranslateRegion(struct Machine *m, struct BlockCache *bc,
+                            struct JitEntry *j, struct Wbuf *c) {
+  unsigned i, k, nb;
+  bool ends, called;
+  struct JitRegion *rg = j->rg;
   struct Em e = {c, m, bc, j};
-  WB(c, 2);  // locals: 6 x i64, 1 x i32
+  e.rg = rg;
+  nb = rg->nb;
+  WB(c, 2);  // locals: 6 x i64, 2 x i32
   WB(c, 6), WB(c, 0x7e);
-  WB(c, 1), WB(c, 0x7f);
+  WB(c, 2), WB(c, 0x7f);
   Get(&e, L_M);
   Mem(&e, 0x29, 3, kOffIp);
   Set(&e, L_IP0);
-  for (e.next = i = 0; i < j->n && !ends; ++i) {
-    struct XedDecodedInst *x = (struct XedDecodedInst *)j->ins[i].xedd;
-    e.in = j->ins + i;
-    e.rde = x->op.rde;
-    e.disp = x->op.disp;
-    e.uimm0 = x->op.uimm0;
-    e.len = Oplength(e.rde);
-    e.next += e.len;
-    if ((called = !Native(&e, &ends))) Fallback(&e, i + 1 == j->n);
+  WB(c, 0x03), WB(c, 0x40);  // loop
+  e.loopdepth = ++e.depth;
+  for (i = 0; i < nb; ++i) WB(c, 0x02), WB(c, 0x40), ++e.depth;
+  Get(&e, L_K);
+  WB(c, 0x0e), WUleb(c, nb - 1);  // br_table 0..nb-2, default nb-1
+  for (i = 0; i + 1 < nb; ++i) WUleb(c, i);
+  WUleb(c, nb - 1);
+  for (i = 0; i < nb; ++i) {
+    End(&e);  // code of block i follows
+    e.next = rg->pc[i] - rg->pc[0];
+    ends = called = false;
+    for (k = rg->start[i]; k < rg->start[i + 1] && !ends; ++k) {
+      struct XedDecodedInst *x = (struct XedDecodedInst *)rg->ins[k].xedd;
+      e.in = rg->ins + k;
+      e.rde = x->op.rde;
+      e.disp = x->op.disp;
+      e.uimm0 = x->op.uimm0;
+      e.len = Oplength(e.rde);
+      e.next += e.len;
+      if ((called = !Native(&e, &ends))) Fallback(&e, k + 1 == rg->start[i + 1]);
+    }
+    if (!ends) {
+      if (called) {
+        Op(&e, 0x0f);  // the handler has set m->ip
+      } else {
+        Exit(&e, e.next);  // fall through to the next instruction
+      }
+    }
   }
-  if (!ends && !called) {  // after a handler call, m->ip is already right
-    StoreIpRel(&e, e.next);
-  }
-  End(&e);
+  End(&e);  // loop
+  End(&e);  // function
 }
 
 // ---- modules ----
@@ -1543,7 +1594,7 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
   WUleb(&code, n);
   for (i = 0; i < n; ++i) {
     body.n = 0;
-    TranslateBlock(m, bc, q[i], &body);
+    TranslateRegion(m, bc, q[i], &body);
     WUleb(&code, body.n);
     WBytes(&code, body.p, body.n);
   }
@@ -1570,14 +1621,65 @@ struct JitEntry *JitEntryFor(struct BlockCache *bc, u64 pc) {
   return bc->jit + ((pc ^ (pc >> 13)) & (BLINK_JIT_ENTRIES - 1));
 }
 
+// static successors of a block: jcc/jmp/call targets and the fall-through
+static unsigned Successors(struct Block *b, u64 *out) {
+  unsigned i, n = 0, op;
+  u64 p = b->pc, rde;
+  struct XedDecodedInst *x;
+  for (i = 0; i < b->n; ++i) {
+    x = (struct XedDecodedInst *)b->i[i].xedd;
+    rde = x->op.rde;
+    p += Oplength(rde);
+    op = Mopcode(rde);
+    if ((op >= 0x070 && op <= 0x07F) || (op >= 0x180 && op <= 0x18F) ||
+        op == 0x0E8 || op == 0x0E9 || op == 0x0EB) {
+      out[n++] = p + x->op.disp;
+    }
+    if (i + 1 == b->n && op != 0x0E9 && op != 0x0EB && op != 0x0C3 &&
+        !(op == 0x0FF && (ModrmReg(rde) == 2 || ModrmReg(rde) == 4))) {
+      out[n++] = p;
+    }
+  }
+  return n;
+}
+
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
-  struct BlockInsn *ins;
+  static _Thread_local struct Block tmp[BLINK_REGION];
+  struct Block *bl[BLINK_REGION];
+  u64 succ[BLINK_BLOCK_INSNS + 1];
+  unsigned nb, q, i, k, ns, total;
+  struct JitRegion *rg;
   struct JitEntry *j = JitEntryFor(bc, b->pc);
   bool inqueue = j->queued;
-  if (!(ins = (struct BlockInsn *)realloc(j->ins, b->n * sizeof(*ins)))) return;
-  j->ins = ins;
-  memcpy(ins, b->i, b->n * sizeof(*ins));
-  j->n = b->n;
+  bl[0] = b, nb = 1, total = b->n;
+  for (q = 0; q < nb && nb < BLINK_REGION; ++q) {
+    ns = Successors(bl[q], succ);
+    for (k = 0; k < ns && nb < BLINK_REGION; ++k) {
+      if ((succ[k] ^ b->pc) & -4096) continue;  // same page only: known mapped
+      for (i = 0; i < nb; ++i) {
+        if (bl[i]->pc == succ[k]) break;
+      }
+      if (i < nb) continue;
+      if (!JitDecodeBlock(m, bc, tmp + nb, succ[k])) continue;
+      if (total + tmp[nb].n > BLINK_REGION_INSNS) continue;
+      total += tmp[nb].n;
+      bl[nb] = tmp + nb;
+      ++nb;
+    }
+  }
+  if (!(rg = (struct JitRegion *)malloc(sizeof(*rg) + total * sizeof(rg->ins[0])))) {
+    return;
+  }
+  rg->nb = nb;
+  for (total = i = 0; i < nb; ++i) {
+    rg->pc[i] = bl[i]->pc;
+    rg->start[i] = total;
+    memcpy(rg->ins + total, bl[i]->i, bl[i]->n * sizeof(rg->ins[0]));
+    total += bl[i]->n;
+  }
+  rg->start[nb] = total;
+  free(j->rg);
+  j->rg = rg;
   j->pc = b->pc;
   j->gen = bc->gen;
   j->slot = 0;

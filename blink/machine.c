@@ -2145,8 +2145,11 @@ static bool IsJittable(struct Block *b) {
 }
 #endif
 
+// spec: decoding ahead of execution (translator regions): no instruction may reach the
+// next page, which could be unmapped. Otherwise only the first instruction (about to
+// run) may cross a page; it then makes a block of its own.
 static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b,
-                       u64 pc) {
+                       u64 pc, bool spec) {
   u64 p, rde;
   unsigned n;
   b->jit = 0;
@@ -2154,9 +2157,9 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   b->pc = -1;
   for (n = 0, p = pc; n < BLINK_BLOCK_INSNS;) {
     if ((p ^ pc) & -4096) break;
+    if ((n || spec) && (p & 4095) + 15 > 4096) break;
     if (LoadInstruction2(m, p)) break;
     rde = m->xedd->op.rde;
-    if ((p & 4095) + Oplength(rde) > 4096) break;  // crosses into the next page
     memcpy(b->i[n].xedd, m->xedd, kInstructionBytes);
     b->i[n].op = GetOp(Mopcode(rde));
     ++n;
@@ -2169,6 +2172,13 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   b->pc = pc;
   return true;
 }
+
+#ifdef BLINK_WASMJIT
+bool JitDecodeBlock(struct Machine *m, struct BlockCache *bc, struct Block *b,
+                    u64 pc) {
+  return BuildBlock(m, bc, b, pc, true) && IsJittable(b);
+}
+#endif
 
 static dontinline void BlockDispatch(P) {
   u64 pc, next;
@@ -2226,7 +2236,7 @@ static dontinline void BlockDispatch(P) {
   b = bc->b + ((pc ^ (pc >> 12)) & (BLINK_BLOCKS - 1));
   if (b->pc != pc || b->gen != bc->gen) {
     JITSTAT(bc, JS_BUILD, 1);
-    if (!BuildBlock(m, bc, b, pc)) {
+    if (!BuildBlock(m, bc, b, pc, false)) {
       JitlessDispatch(A);  // fault or page-crossing instruction: the slow path
       return;
     }

@@ -23,6 +23,12 @@
 #ifndef BLINK_JIT_BATCH
 #define BLINK_JIT_BATCH 32  // blocks per generated module
 #endif
+#ifndef BLINK_REGION
+#define BLINK_REGION 16  // blocks translated together (entry + same-page successors)
+#endif
+#ifndef BLINK_REGION_INSNS
+#define BLINK_REGION_INSNS 256
+#endif
 #ifndef BLINK_JIT_TLB
 #define BLINK_JIT_TLB 512  // guest page -> host page, for generated code
 #endif
@@ -41,16 +47,25 @@ struct Block {
   struct BlockInsn i[BLINK_BLOCK_INSNS];
 };
 
-// A translated block, keyed by pc apart from the block cache (whose slots get rebuilt
-// often); it owns the decoded instructions its fallback calls point m->xedd at.
+// The blocks one generated function covers: the entry block and the successors on its
+// page (jump targets, fall-throughs) found when it was queued; jumps between them stay
+// inside the function. Owns the decoded instructions fallback calls point m->xedd at.
+struct JitRegion {
+  u32 nb;
+  u32 start[BLINK_REGION + 1];  // block i is ins[start[i] .. start[i+1])
+  u64 pc[BLINK_REGION];
+  struct BlockInsn ins[];
+};
+
+// A translated region, keyed by its entry pc apart from the block cache (whose slots
+// get rebuilt often).
 struct JitEntry {
   u64 pc;
   u32 gen;   // block-cache generation it was made in
   u32 jgen;  // translator generation (bumped when the slots are recycled)
   i32 slot;  // function-table slot; 0 = not callable (queued, or dead)
   bool queued;
-  u32 n;
-  struct BlockInsn *ins;
+  struct JitRegion *rg;
 };
 
 struct JitTlb {  // read by generated code: keep the layout in step with wasmjit.c
@@ -97,6 +112,7 @@ struct JitEntry *JitEntryFor(struct BlockCache *, u64);
 void JitQueue(struct Machine *, struct BlockCache *, struct Block *);
 void JitFlushQueue(struct Machine *, struct BlockCache *);
 void JitResetTlb(struct BlockCache *);
+bool JitDecodeBlock(struct Machine *, struct BlockCache *, struct Block *, u64);
 #endif
 
 #endif /* BLINK_BLOCKCACHE_H_ */
