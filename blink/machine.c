@@ -19,6 +19,7 @@
 #include "blink/machine.h"
 
 #include <errno.h>
+#include <stddef.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2114,12 +2115,22 @@ nexgen32e_f GetOp(long op) {
 // (taken branch, fault, signal), so conditional branches don't end a block. Blocks stay
 // within one code page and are dropped whenever the instruction cache is reset (exec, or
 // executable code unmapped/made non-executable). Unlike the per-instruction cache, a
-// store into an executable page is not noticed (self-modifying code): spike only.
+// store into an executable page is not noticed (self-modifying code).
+//
+// -DBLINK_WASMJIT adds a call-threaded wasm JIT on top: a block run BLINK_JIT_HOT times
+// becomes one wasm function (the same handler calls with the decoded arguments as
+// constants), compiled by the host through the walijit.compile import into a slot of
+// blink.wasm's own function table. Blocks with a precious op (syscall...) stay
+// interpreted, so guest fork (asyncify, which can't unwind through generated code)
+// never has a generated frame on the stack.
 #ifndef BLINK_BLOCK_INSNS
 #define BLINK_BLOCK_INSNS 32
 #endif
 #ifndef BLINK_BLOCKS
 #define BLINK_BLOCKS 2048
+#endif
+#ifndef BLINK_JIT_HOT
+#define BLINK_JIT_HOT 8
 #endif
 struct BlockInsn {
   u64 xedd[kInstructionBytes / 8];
@@ -2129,10 +2140,18 @@ struct Block {
   u64 pc;
   u32 gen;
   u32 n;
+#ifdef BLINK_WASMJIT
+  i32 jit;  // table slot of the generated function; 0 none yet, -1 never
+  u32 hits;
+#endif
   struct BlockInsn i[BLINK_BLOCK_INSNS];
 };
 struct BlockCache {
   u32 gen;  // first member: ResetInstructionCache bumps it
+#ifdef BLINK_WASMJIT
+  u32 nfree;
+  i32 freeslots[64];  // table slots of dropped blocks, reused
+#endif
   struct Block b[BLINK_BLOCKS];
 };
 
@@ -2146,10 +2165,212 @@ static bool EndsBlock(u64 rde) {
   }
 }
 
+#ifdef BLINK_WASMJIT
+__attribute__((import_module("walijit"), import_name("compile"))) int
+WalijitCompile(const u8 *, u32, int);
+
+static bool g_jitoff;  // the host has no walijit: stop asking
+
+struct Wbuf {
+  u8 *p;
+  u32 n, c;
+};
+
+static void WB(struct Wbuf *b, u8 x) {
+  if (b->n == b->c) {
+    b->c = b->c ? b->c * 2 : 1024;
+    unassert((b->p = (u8 *)realloc(b->p, b->c)));
+  }
+  b->p[b->n++] = x;
+}
+
+static void WUleb(struct Wbuf *b, u64 v) {
+  do {
+    u8 c = v & 127;
+    v >>= 7;
+    if (v) c |= 128;
+    WB(b, c);
+  } while (v);
+}
+
+static void WSleb(struct Wbuf *b, i64 v) {
+  for (;;) {
+    u8 c = v & 127;
+    v >>= 7;  // arithmetic shift
+    if ((v == 0 && !(c & 64)) || (v == -1 && (c & 64))) {
+      WB(b, c);
+      return;
+    }
+    WB(b, c | 128);
+  }
+}
+
+static void WBytes(struct Wbuf *b, const void *s, u32 n) {
+  const u8 *p = (const u8 *)s;
+  while (n--) WB(b, *p++);
+}
+
+static void WMem(struct Wbuf *b, u8 op, u32 align, u32 off) {
+  WB(b, op);
+  WUleb(b, align);
+  WUleb(b, off);
+}
+
+static void WSection(struct Wbuf *b, u8 id, struct Wbuf *body) {
+  WB(b, id);
+  WUleb(b, body->n);
+  WBytes(b, body->p, body->n);
+  body->n = 0;
+}
+
+#define kOffIp    offsetof(struct Machine, ip)
+#define kOffOplen offsetof(struct Machine, oplen)
+#define kOffXedd  offsetof(struct Machine, xedd)
+#define kOffAttn  offsetof(struct Machine, attention)
+#define kOffStash offsetof(struct Machine, stashaddr)
+#define kOffInval \
+  (offsetof(struct Machine, opcache) + offsetof(struct OpCache, invalidated))
+
+static bool IsJittable(struct Block *b) {
+  unsigned i;
+  for (i = 0; i < b->n; ++i) {
+    if (ClassifyOp(((struct XedDecodedInst *)b->i[i].xedd)->op.rde) ==
+        kOpPrecious) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static const u8 kWasmHead[] = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,  // magic, version
+    // type section: 0 = (i32) -> (), 1 = (i32 i64 i64 i64) -> ()
+    0x01, 0x0c, 0x02, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x04, 0x7f, 0x7e, 0x7e,
+    0x7e, 0x00,
+    // import section: e.m shared memory min 0 max 65536, e.t funcref table min 0
+    0x02, 0x13, 0x02, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
+    0x04, 0x01, 0x65, 0x01, 0x74, 0x01, 0x70, 0x00, 0x00,
+    // function section: one function of type 0
+    0x03, 0x02, 0x01, 0x00,
+    // export section: "f" = function 0
+    0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+};
+
+static i32 CompileBlock(struct BlockCache *bc, struct Block *b) {
+  static _Thread_local struct Wbuf mod, code;
+  u64 rde, cum;
+  unsigned i;
+  int slot;
+  struct XedDecodedInst *x;
+  mod.n = code.n = 0;
+  WBytes(&mod, kWasmHead, sizeof(kWasmHead));
+  // body: one i64 local (1) = m->ip at entry
+  WB(&code, 1), WB(&code, 1), WB(&code, 0x7e);
+  WB(&code, 0x20), WB(&code, 0);
+  WMem(&code, 0x29, 3, kOffIp);
+  WB(&code, 0x21), WB(&code, 1);
+  for (cum = i = 0; i < b->n; ++i) {
+    x = (struct XedDecodedInst *)b->i[i].xedd;
+    rde = x->op.rde;
+    cum += Oplength(rde);
+    // m->xedd = x
+    WB(&code, 0x20), WB(&code, 0);
+    WB(&code, 0x41), WSleb(&code, (i32)(uintptr_t)x);
+    WMem(&code, 0x36, 2, kOffXedd);
+    // m->oplen = len
+    WB(&code, 0x20), WB(&code, 0);
+    WB(&code, 0x41), WSleb(&code, Oplength(rde));
+    WMem(&code, 0x3a, 0, kOffOplen);
+    // m->ip = entry + cum
+    WB(&code, 0x20), WB(&code, 0);
+    WB(&code, 0x20), WB(&code, 1);
+    WB(&code, 0x42), WSleb(&code, cum);
+    WB(&code, 0x7c);
+    WMem(&code, 0x37, 3, kOffIp);
+    // op(m, rde, disp, uimm0)
+    WB(&code, 0x20), WB(&code, 0);
+    WB(&code, 0x42), WSleb(&code, (i64)rde);
+    WB(&code, 0x42), WSleb(&code, (i64)x->op.disp);
+    WB(&code, 0x42), WSleb(&code, (i64)x->op.uimm0);
+    WB(&code, 0x41), WSleb(&code, (i32)(uintptr_t)b->i[i].op);
+    WB(&code, 0x11), WB(&code, 1), WB(&code, 0);
+    // if (m->stashaddr) CommitStash(m)
+    WB(&code, 0x20), WB(&code, 0);
+    WMem(&code, 0x29, 3, kOffStash);
+    WB(&code, 0x50);  // i64.eqz
+    WB(&code, 0x45);  // i32.eqz
+    WB(&code, 0x04), WB(&code, 0x40);
+    WB(&code, 0x20), WB(&code, 0);
+    WB(&code, 0x41), WSleb(&code, (i32)(uintptr_t)CommitStash);
+    WB(&code, 0x11), WB(&code, 0), WB(&code, 0);
+    WB(&code, 0x0b);
+    // m->oplen = 0
+    WB(&code, 0x20), WB(&code, 0);
+    WB(&code, 0x41), WB(&code, 0);
+    WMem(&code, 0x3a, 0, kOffOplen);
+    if (i + 1 < b->n) {
+      // leave unless ip == entry + cum and nothing needs attention
+      WB(&code, 0x20), WB(&code, 0);
+      WMem(&code, 0x29, 3, kOffIp);
+      WB(&code, 0x20), WB(&code, 1);
+      WB(&code, 0x42), WSleb(&code, cum);
+      WB(&code, 0x7c);
+      WB(&code, 0x52);  // i64.ne
+      WB(&code, 0x20), WB(&code, 0);
+      WMem(&code, 0x2d, 0, kOffAttn);
+      WB(&code, 0x72);  // i32.or
+      WB(&code, 0x20), WB(&code, 0);
+      WMem(&code, 0x2d, 0, kOffInval);
+      WB(&code, 0x72);
+      WB(&code, 0x04), WB(&code, 0x40);
+      WB(&code, 0x0f);  // return
+      WB(&code, 0x0b);
+    }
+  }
+  WB(&code, 0x0b);
+  // code section: one body
+  WB(&mod, 10);
+  WUleb(&mod, 1 + (code.n < 128 ? 1 : code.n < 16384 ? 2 : 3) + code.n);
+  WB(&mod, 1);
+  WUleb(&mod, code.n);
+  WBytes(&mod, code.p, code.n);
+  slot = WalijitCompile(mod.p, mod.n, bc->nfree ? bc->freeslots[--bc->nfree] : 0);
+  if (slot <= 0) {
+    if (slot == -38) g_jitoff = true;  // this host has no walijit
+    return -1;
+  }
+  return slot;
+}
+
+static void DropBlockJit(struct BlockCache *bc, struct Block *b) {
+  if (b->jit > 0 && bc->nfree < ARRAYLEN(bc->freeslots)) {
+    bc->freeslots[bc->nfree++] = b->jit;
+  }
+  b->jit = 0;
+  b->hits = 0;
+}
+
+// fork child: a new wasm instance, whose table has none of the generated functions
+void ForgetWasmJit(struct Machine *m) {
+  unsigned i;
+  struct BlockCache *bc;
+  if (!(bc = m->bcache)) return;
+  bc->nfree = 0;
+  ++bc->gen;
+  for (i = 0; i < BLINK_BLOCKS; ++i) {
+    bc->b[i].jit = 0;
+    bc->b[i].hits = 0;
+  }
+}
+#endif
+
 static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b,
                        u64 pc) {
   u64 p, rde;
   unsigned n;
+#ifdef BLINK_WASMJIT
+  DropBlockJit(bc, b);
+#endif
   b->pc = -1;
   for (n = 0, p = pc; n < BLINK_BLOCK_INSNS;) {
     if (((p ^ pc) & -4096) || (p & 4095) + 15 > 4096) break;
@@ -2192,6 +2413,15 @@ static dontinline void BlockDispatch(P) {
       return;
     }
   }
+#ifdef BLINK_WASMJIT
+  if (b->jit > 0) {
+    ((void (*)(struct Machine *))(uintptr_t)b->jit)(m);
+    return;
+  }
+  if (!b->jit && ++b->hits >= BLINK_JIT_HOT) {
+    b->jit = (!g_jitoff && IsJittable(b)) ? CompileBlock(bc, b) : -1;
+  }
+#endif
   for (i = 0, e = b->i; i < b->n; ++i, ++e) {
     m->xedd = (struct XedDecodedInst *)e->xedd;
     rde = m->xedd->op.rde;

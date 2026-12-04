@@ -509,6 +509,7 @@ _Noreturn void OpUdImpl(struct Machine *);
 _Noreturn void OpUd(P);
 void OpHlt(P);
 void JitlessDispatch(P);
+void ForgetWasmJit(struct Machine *);
 void RestoreIp(struct Machine *);
 void CheckForSignals(struct Machine *);
 void UnlockRobustFutexes(struct Machine *);

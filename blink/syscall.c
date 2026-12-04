@@ -456,6 +456,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     m->tid = m->system->pid = newpid;
     m->system->isfork = true;
     RemoveOtherThreads(m->system);
+#ifdef BLINK_WASMJIT
+    ForgetWasmJit(m);  // the child instance's table lacks the generated functions
+#endif
 #ifdef __CYGWIN__
     // Cygwin doesn't seem to properly set the PROT_EXEC
     // protection for JIT blocks after forking.
