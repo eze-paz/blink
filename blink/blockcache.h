@@ -90,7 +90,7 @@ struct BlockCache {
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
-  u64 st[8];        // see enum JitStat
+  u64 st[16];       // see enum JitStat
   u32 sop[1024];    // interpreted instructions by Mopcode
   u32 sfop[1024];   // handler calls from generated code by Mopcode
 #endif
@@ -98,7 +98,16 @@ struct BlockCache {
 
 #ifdef BLINK_JITSTATS
 enum JitStat {
-  JS_DISPATCH, JS_JITRUN, JS_BLOCKRUN, JS_INSNS, JS_ICACHE, JS_TLB, JS_BUILD, JS_N
+  JS_DISPATCH, JS_JITRUN, JS_BLOCKRUN, JS_INSNS, JS_ICACHE, JS_TLB, JS_BUILD,
+  // how generated code ends a run (counted by the code itself)
+  JS_XPAGE,   // static jump/call/fall-through to another page
+  JS_XSAME,   // ... to the same page, but not a block of the region
+  JS_XRET,    // ret
+  JS_XIND,    // indirect jmp/call
+  JS_XFB,     // after a handler (it moved ip, needs attention, or ended the region)
+  JS_XIN,     // (not an exit) jumps between blocks of the region
+  JS_XATTN,   // in-region jump abandoned: attention/invalidation
+  JS_N
 };
 void JitStatFlush(struct BlockCache *);
 #define JITSTAT(bc, k, v) ((bc)->st[k] += (v))

@@ -199,6 +199,17 @@ static void CallOp(struct Em *e, void *fn) {  // args (m rde disp uimm0) already
   I32(e, (i32)(uintptr_t)fn);
   Call(e, F_OP);
 }
+// -DBLINK_JITSTATS: ++bc->st[k] from generated code
+static void Stat(struct Em *e, int k) {
+#ifdef BLINK_JITSTATS
+  I32(e, (i32)(uintptr_t)&e->bc->st[k]);
+  I32(e, (i32)(uintptr_t)&e->bc->st[k]);
+  Mem(e, 0x29, 3, 0);
+  I64(e, 1);
+  Op(e, 0x7c);
+  Mem(e, 0x37, 3, 0);
+#endif
+}
 static void If(struct Em *e, u8 blocktype) {
   WB(e->c, 0x04), WB(e->c, blocktype);
   ++e->depth;
@@ -566,16 +577,44 @@ static void Exit(struct Em *e, i64 rel) {
     Get(e, L_M), Mem(e, 0x2d, 0, kOffInval), Op(e, 0x72);
     Get(e, L_M), Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated)), Op(e, 0x72);
     If(e, 0x40);
+    Stat(e, JS_XATTN);
     StoreIpRel(e, rel);
     Op(e, 0x0f);
     End(e);
+    Stat(e, JS_XIN);
     I32(e, t);
     Set(e, L_K);
     WB(e->c, 0x0c), WUleb(e->c, e->depth - e->loopdepth);  // br to the loop
     return;
   }
+  Stat(e, ((e->j->pc + rel) ^ e->j->pc) & -4096 ? JS_XPAGE : JS_XSAME);
   StoreIpRel(e, rel);
   Op(e, 0x0f);
+}
+
+// ret: if L_T is the return site of a call made in this region, jump there
+static void RetInRegion(struct Em *e) {
+  struct JitRegion *rg = e->rg;
+  unsigned i, k, last;
+  u64 p, rde;
+  for (i = 0; i < rg->nb; ++i) {
+    p = rg->pc[i];
+    last = 0;
+    for (k = rg->start[i]; k < rg->start[i + 1]; ++k) {
+      rde = ((struct XedDecodedInst *)rg->ins[k].xedd)->op.rde;
+      p += Oplength(rde);
+      last = Mopcode(rde);
+    }
+    if (last != 0x0E8 || RegionIndex(e, p) < 0) continue;
+    Get(e, L_T);
+    Get(e, L_IP0);
+    I64(e, p - rg->pc[0]);
+    Op(e, 0x7c);
+    Op(e, 0x51);  // i64.eq
+    If(e, 0x40);
+    Exit(e, p - rg->pc[0]);
+    End(e);
+  }
 }
 
 static void EmPush(struct Em *e, u8 val) {
@@ -1413,6 +1452,8 @@ static bool Native(struct Em *e, bool *ends) {
     case 0x0C3:  // ret
       if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
       EmPop(e);
+      RetInRegion(e);
+      Stat(e, JS_XRET);
       Get(e, L_M);
       Get(e, L_T);
       Mem(e, 0x37, 3, kOffIp);
@@ -1600,6 +1641,7 @@ static bool Native(struct Em *e, bool *ends) {
             Set(e, L_Z);
             EmPush(e, L_Z);
           }
+          Stat(e, JS_XIND);
           Get(e, L_M);
           Get(e, L_Y);
           Mem(e, 0x37, 3, kOffIp);
@@ -1769,6 +1811,7 @@ static void Fallback(struct Em *e, bool last) {
     Mem(e, 0x2d, 0, kOffInval);
     Op(e, 0x72);
     If(e, 0x40);
+    Stat(e, JS_XFB);
     Op(e, 0x0f);
     End(e);
   }
@@ -1813,6 +1856,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc,
     }
     if (!ends) {
       if (called) {
+        Stat(&e, JS_XFB);
         Op(&e, 0x0f);  // the handler has set m->ip
       } else {
         Exit(&e, e.next);  // fall through to the next instruction
