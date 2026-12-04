@@ -430,6 +430,7 @@ void OpComissVsWs(P) {
   m->flags = SetFlag(m->flags, FLAGS_CF, cf);
   m->flags = SetFlag(m->flags, FLAGS_SF, false);
   m->flags = SetFlag(m->flags, FLAGS_OF, false);
+  m->flags = SetFlag(m->flags, FLAGS_AF, false);  // walios: x86 clears AF as well
   if (!isucomiss) {
     m->mxcsr &= ~kMxcsrIe;
     if (ie) {

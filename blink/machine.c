@@ -2153,9 +2153,10 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   b->hits = 0;
   b->pc = -1;
   for (n = 0, p = pc; n < BLINK_BLOCK_INSNS;) {
-    if (((p ^ pc) & -4096) || (p & 4095) + 15 > 4096) break;
+    if ((p ^ pc) & -4096) break;
     if (LoadInstruction2(m, p)) break;
     rde = m->xedd->op.rde;
+    if ((p & 4095) + Oplength(rde) > 4096) break;  // crosses into the next page
     memcpy(b->i[n].xedd, m->xedd, kInstructionBytes);
     b->i[n].op = GetOp(Mopcode(rde));
     ++n;

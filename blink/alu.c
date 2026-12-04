@@ -295,7 +295,7 @@ i64 Inc32(struct Machine *m, u64 x64, u64 y) {
   x = x64;
   z = x + 1;
   sf = z >> 31;
-  af = (z & 15) < (y & 15);
+  af = !(z & 15);  // walios: carry out of bit 3 (was (y & 15), with y = 0: always 0)
   of = ((z ^ x) & (z ^ 1)) >> 31;
   return BumpFlags(m, z, af, of, sf);
 }
@@ -305,7 +305,7 @@ i64 Inc64(struct Machine *m, u64 x, u64 y) {
   u32 of, sf, af;
   z = x + 1;
   sf = z >> 63;
-  af = (z & 15) < (y & 15);
+  af = !(z & 15);  // walios: carry out of bit 3 (was (y & 15), with y = 0: always 0)
   of = ((z ^ x) & (z ^ 1)) >> 63;
   return BumpFlags(m, z, af, of, sf);
 }
@@ -326,7 +326,7 @@ i64 Inc8(struct Machine *m, u64 x64, u64 y) {
   x = x64;
   z = x + 1;
   sf = z >> 7;
-  af = (z & 15) < (y & 15);
+  af = !(z & 15);  // walios: carry out of bit 3 (was (y & 15), with y = 0: always 0)
   of = ((z ^ x) & (z ^ 1)) >> 7;
   return BumpFlags(m, z, af, of, sf);
 }
@@ -686,7 +686,7 @@ i64 Inc16(struct Machine *m, u64 x64, u64 y) {
   x = x64;
   z = x + 1;
   sf = z >> 15;
-  af = (z & 15) < (y & 15);
+  af = !(z & 15);  // walios: carry out of bit 3 (was (y & 15), with y = 0: always 0)
   of = ((z ^ x) & (z ^ 1)) >> 15;
   return BumpFlags(m, z, af, of, sf);
 }
