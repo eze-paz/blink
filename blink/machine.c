@@ -2130,7 +2130,10 @@ nexgen32e_f GetOp(long op) {
 #define BLINK_BLOCKS 2048
 #endif
 #ifndef BLINK_JIT_HOT
-#define BLINK_JIT_HOT 8
+#define BLINK_JIT_HOT 32
+#endif
+#ifndef BLINK_JIT_ENTRIES
+#define BLINK_JIT_ENTRIES 8192  // generated functions kept per thread (power of 2)
 #endif
 struct BlockInsn {
   u64 xedd[kInstructionBytes / 8];
@@ -2141,18 +2144,28 @@ struct Block {
   u32 gen;
   u32 n;
 #ifdef BLINK_WASMJIT
-  i32 jit;  // table slot of the generated function; 0 none yet, -1 never
+  i32 jit;  // 0: may be compiled once hot; -1: never (precious op, or no walijit)
   u32 hits;
 #endif
   struct BlockInsn i[BLINK_BLOCK_INSNS];
 };
+#ifdef BLINK_WASMJIT
+// A generated function, keyed by pc apart from the block cache (whose slots get
+// rebuilt often) and owning the decoded instructions it points m->xedd at. Replacing
+// an entry reuses its table slot, so the table and the live instances stay bounded.
+struct JitEntry {
+  u64 pc;
+  u32 gen;
+  i32 slot;  // table slot, kept for reuse even when the entry is dead (pc == -1)
+  struct BlockInsn *ins;
+};
+#endif
 struct BlockCache {
   u32 gen;  // first member: ResetInstructionCache bumps it
-#ifdef BLINK_WASMJIT
-  u32 nfree;
-  i32 freeslots[64];  // table slots of dropped blocks, reused
-#endif
   struct Block b[BLINK_BLOCKS];
+#ifdef BLINK_WASMJIT
+  struct JitEntry jit[BLINK_JIT_ENTRIES];
+#endif
 };
 
 static bool EndsBlock(u64 rde) {
@@ -2256,12 +2269,20 @@ static const u8 kWasmHead[] = {
     0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
 };
 
-static i32 CompileBlock(struct BlockCache *bc, struct Block *b) {
+static bool CompileBlock(struct BlockCache *bc, struct Block *b,
+                         struct JitEntry *j) {
   static _Thread_local struct Wbuf mod, code;
   u64 rde, cum;
   unsigned i;
   int slot;
+  struct BlockInsn *ins;
   struct XedDecodedInst *x;
+  j->pc = -1;  // dead until the new function is in its slot
+  if (!(ins = (struct BlockInsn *)realloc(j->ins, b->n * sizeof(*ins)))) {
+    return false;
+  }
+  j->ins = ins;
+  memcpy(ins, b->i, b->n * sizeof(*ins));
   mod.n = code.n = 0;
   WBytes(&mod, kWasmHead, sizeof(kWasmHead));
   // body: one i64 local (1) = m->ip at entry
@@ -2270,7 +2291,7 @@ static i32 CompileBlock(struct BlockCache *bc, struct Block *b) {
   WMem(&code, 0x29, 3, kOffIp);
   WB(&code, 0x21), WB(&code, 1);
   for (cum = i = 0; i < b->n; ++i) {
-    x = (struct XedDecodedInst *)b->i[i].xedd;
+    x = (struct XedDecodedInst *)ins[i].xedd;
     rde = x->op.rde;
     cum += Oplength(rde);
     // m->xedd = x
@@ -2292,7 +2313,7 @@ static i32 CompileBlock(struct BlockCache *bc, struct Block *b) {
     WB(&code, 0x42), WSleb(&code, (i64)rde);
     WB(&code, 0x42), WSleb(&code, (i64)x->op.disp);
     WB(&code, 0x42), WSleb(&code, (i64)x->op.uimm0);
-    WB(&code, 0x41), WSleb(&code, (i32)(uintptr_t)b->i[i].op);
+    WB(&code, 0x41), WSleb(&code, (i32)(uintptr_t)ins[i].op);
     WB(&code, 0x11), WB(&code, 1), WB(&code, 0);
     // if (m->stashaddr) CommitStash(m)
     WB(&code, 0x20), WB(&code, 0);
@@ -2334,20 +2355,19 @@ static i32 CompileBlock(struct BlockCache *bc, struct Block *b) {
   WB(&mod, 1);
   WUleb(&mod, code.n);
   WBytes(&mod, code.p, code.n);
-  slot = WalijitCompile(mod.p, mod.n, bc->nfree ? bc->freeslots[--bc->nfree] : 0);
+  slot = WalijitCompile(mod.p, mod.n, j->slot);
   if (slot <= 0) {
     if (slot == -38) g_jitoff = true;  // this host has no walijit
-    return -1;
+    return false;
   }
-  return slot;
+  j->slot = slot;
+  j->gen = bc->gen;
+  j->pc = b->pc;
+  return true;
 }
 
-static void DropBlockJit(struct BlockCache *bc, struct Block *b) {
-  if (b->jit > 0 && bc->nfree < ARRAYLEN(bc->freeslots)) {
-    bc->freeslots[bc->nfree++] = b->jit;
-  }
-  b->jit = 0;
-  b->hits = 0;
+static inline struct JitEntry *JitEntryFor(struct BlockCache *bc, u64 pc) {
+  return bc->jit + ((pc ^ (pc >> 13)) & (BLINK_JIT_ENTRIES - 1));
 }
 
 // fork child: a new wasm instance, whose table has none of the generated functions
@@ -2355,8 +2375,10 @@ void ForgetWasmJit(struct Machine *m) {
   unsigned i;
   struct BlockCache *bc;
   if (!(bc = m->bcache)) return;
-  bc->nfree = 0;
-  ++bc->gen;
+  for (i = 0; i < BLINK_JIT_ENTRIES; ++i) {
+    bc->jit[i].pc = -1;
+    bc->jit[i].slot = 0;
+  }
   for (i = 0; i < BLINK_BLOCKS; ++i) {
     bc->b[i].jit = 0;
     bc->b[i].hits = 0;
@@ -2369,7 +2391,8 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   u64 p, rde;
   unsigned n;
 #ifdef BLINK_WASMJIT
-  DropBlockJit(bc, b);
+  b->jit = 0;
+  b->hits = 0;
 #endif
   b->pc = -1;
   for (n = 0, p = pc; n < BLINK_BLOCK_INSNS;) {
@@ -2395,6 +2418,9 @@ static dontinline void BlockDispatch(P) {
   struct Block *b;
   struct BlockInsn *e;
   struct BlockCache *bc;
+#ifdef BLINK_WASMJIT
+  struct JitEntry *j;
+#endif
   if (!(bc = m->bcache)) {
     if (!(bc = m->bcache = (struct BlockCache *)calloc(1, sizeof(*bc)))) {
       JitlessDispatch(A);
@@ -2406,6 +2432,13 @@ static dontinline void BlockDispatch(P) {
     atomic_store_explicit(&m->opcache->invalidated, false, memory_order_relaxed);
   }
   pc = GetPc(m);
+#ifdef BLINK_WASMJIT
+  j = JitEntryFor(bc, pc);
+  if (j->pc == pc && j->gen == bc->gen) {
+    ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
+    return;
+  }
+#endif
   b = bc->b + ((pc ^ (pc >> 12)) & (BLINK_BLOCKS - 1));
   if (b->pc != pc || b->gen != bc->gen) {
     if (!BuildBlock(m, bc, b, pc)) {
@@ -2414,12 +2447,9 @@ static dontinline void BlockDispatch(P) {
     }
   }
 #ifdef BLINK_WASMJIT
-  if (b->jit > 0) {
-    ((void (*)(struct Machine *))(uintptr_t)b->jit)(m);
-    return;
-  }
   if (!b->jit && ++b->hits >= BLINK_JIT_HOT) {
-    b->jit = (!g_jitoff && IsJittable(b)) ? CompileBlock(bc, b) : -1;
+    b->hits = 0;  // compiled or not, count afresh (an evicted entry gets recompiled)
+    if (g_jitoff || !IsJittable(b) || !CompileBlock(bc, b, j)) b->jit = -1;
   }
 #endif
   for (i = 0, e = b->i; i < b->n; ++i, ++e) {
