@@ -277,7 +277,9 @@ static ssize_t OverlaysGeneric(int dirfd, const char *path, void *args,
       if (err == -1) {
         err = errno;
       }
-      if (err != ENOENT && err != ENOTDIR) {
+      // test THIS layer's error, not the first layer's: mkdir of a directory
+      // that exists in the root but not in an earlier overlay must say EEXIST
+      if (errno != ENOENT && errno != ENOTDIR) {
         return -1;
       }
     } else {
