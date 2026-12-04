@@ -203,16 +203,18 @@ static void CallOp(struct Em *e, void *fn) {  // args (m rde disp uimm0) already
   Call(e, F_OP);
 }
 // -DBLINK_JITSTATS: ++bc->st[k] from generated code
+#ifndef BLINK_JITSTATS
+#define Stat(e, k) ((void)0)
+#else
 static void Stat(struct Em *e, int k) {
-#ifdef BLINK_JITSTATS
   I32(e, (i32)(uintptr_t)&e->bc->st[k]);
   I32(e, (i32)(uintptr_t)&e->bc->st[k]);
   Mem(e, 0x29, 3, 0);
   I64(e, 1);
   Op(e, 0x7c);
   Mem(e, 0x37, 3, 0);
-#endif
 }
+#endif
 static void If(struct Em *e, u8 blocktype) {
   WB(e->c, 0x04), WB(e->c, blocktype);
   ++e->depth;
