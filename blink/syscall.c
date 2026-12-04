@@ -5736,6 +5736,23 @@ void OpSyscall(P) {
       if (!m->system->iscosmo) goto DefaultCase;
       ax = enosys();
       break;
+    case 0x0BC:  // setxattr
+    case 0x0BD:  // lsetxattr
+    case 0x0BE:  // fsetxattr
+    case 0x0BF:  // getxattr
+    case 0x0C0:  // lgetxattr
+    case 0x0C1:  // fgetxattr
+    case 0x0C2:  // listxattr
+    case 0x0C3:  // llistxattr
+    case 0x0C4:  // flistxattr
+    case 0x0C5:  // removexattr
+    case 0x0C6:  // lremovexattr
+    case 0x0C7:  // fremovexattr
+      // No extended attributes: answer as a filesystem mounted without them. ENOSYS breaks
+      // Python's shutil.copy2/copystat (it ignores ENOTSUP, not ENOSYS), so pip --target
+      // failed when /tmp and the target were different filesystems (walios).
+      ax = eopnotsupp();
+      break;
     case 0x0C9:
       // time() is also noisy in some environments.
       ax = SysTime(m, di);
