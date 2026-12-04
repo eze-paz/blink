@@ -272,6 +272,9 @@ static void FreeMachineUnlocked(struct Machine *m) {
   CollectGarbage(m, 0);
   free(m->pagelocks.p);
   free(m->freelist.p);
+#ifdef BLINK_BLOCKCACHE
+  free(m->bcache);
+#endif
   free(m);
   if (g_machine == m) {
     g_machine = 0;
@@ -388,6 +391,9 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
     memset(&m->path, 0, sizeof(m->path));
     memset(&m->freelist, 0, sizeof(m->freelist));
     memset(&m->pagelocks, 0, sizeof(m->pagelocks));
+#ifdef BLINK_BLOCKCACHE
+    m->bcache = 0;  // per thread, built lazily
+#endif
     ResetInstructionCache(m);
     m->insyscall = false;
     m->nofault = false;

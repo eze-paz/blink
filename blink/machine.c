@@ -2107,6 +2107,111 @@ nexgen32e_f GetOp(long op) {
   }
 }
 
+#ifdef BLINK_BLOCKCACHE
+// Block cache (walios, no JIT): a run of straight-line instructions is decoded once and
+// its handlers replayed without LoadInstruction's per-instruction lookup and byte compare.
+// A block is left as soon as an instruction moves ip anywhere but the next instruction
+// (taken branch, fault, signal), so conditional branches don't end a block. Blocks stay
+// within one code page and are dropped whenever the instruction cache is reset (exec, or
+// executable code unmapped/made non-executable). Unlike the per-instruction cache, a
+// store into an executable page is not noticed (self-modifying code): spike only.
+#ifndef BLINK_BLOCK_INSNS
+#define BLINK_BLOCK_INSNS 32
+#endif
+#ifndef BLINK_BLOCKS
+#define BLINK_BLOCKS 2048
+#endif
+struct BlockInsn {
+  u64 xedd[kInstructionBytes / 8];
+  nexgen32e_f op;
+};
+struct Block {
+  u64 pc;
+  u32 gen;
+  u32 n;
+  struct BlockInsn i[BLINK_BLOCK_INSNS];
+};
+struct BlockCache {
+  u32 gen;  // first member: ResetInstructionCache bumps it
+  struct Block b[BLINK_BLOCKS];
+};
+
+static bool EndsBlock(u64 rde) {
+  switch (Mopcode(rde)) {
+    case 0x070 ... 0x07F:  // jcc: fall-through stays in the block
+    case 0x180 ... 0x18F:
+      return false;
+    default:
+      return ClassifyOp(rde) != kOpNormal;
+  }
+}
+
+static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b,
+                       u64 pc) {
+  u64 p, rde;
+  unsigned n;
+  b->pc = -1;
+  for (n = 0, p = pc; n < BLINK_BLOCK_INSNS;) {
+    if (((p ^ pc) & -4096) || (p & 4095) + 15 > 4096) break;
+    if (LoadInstruction2(m, p)) break;
+    rde = m->xedd->op.rde;
+    memcpy(b->i[n].xedd, m->xedd, kInstructionBytes);
+    b->i[n].op = GetOp(Mopcode(rde));
+    ++n;
+    p += Oplength(rde);
+    if (EndsBlock(rde)) break;
+  }
+  if (!n) return false;
+  b->n = n;
+  b->gen = bc->gen;
+  b->pc = pc;
+  return true;
+}
+
+static dontinline void BlockDispatch(P) {
+  u64 pc, next;
+  unsigned i;
+  struct Block *b;
+  struct BlockInsn *e;
+  struct BlockCache *bc;
+  if (!(bc = m->bcache)) {
+    if (!(bc = m->bcache = (struct BlockCache *)calloc(1, sizeof(*bc)))) {
+      JitlessDispatch(A);
+      return;
+    }
+  }
+  if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
+    ResetInstructionCache(m);
+    atomic_store_explicit(&m->opcache->invalidated, false, memory_order_relaxed);
+  }
+  pc = GetPc(m);
+  b = bc->b + ((pc ^ (pc >> 12)) & (BLINK_BLOCKS - 1));
+  if (b->pc != pc || b->gen != bc->gen) {
+    if (!BuildBlock(m, bc, b, pc)) {
+      JitlessDispatch(A);  // fault or page-crossing instruction: the slow path
+      return;
+    }
+  }
+  for (i = 0, e = b->i; i < b->n; ++i, ++e) {
+    m->xedd = (struct XedDecodedInst *)e->xedd;
+    rde = m->xedd->op.rde;
+    disp = m->xedd->op.disp;
+    uimm0 = m->xedd->op.uimm0;
+    m->oplen = Oplength(rde);
+    next = m->ip += Oplength(rde);
+    e->op(A);
+    if (m->stashaddr) CommitStash(m);
+    m->oplen = 0;
+    if (m->ip != next ||
+        atomic_load_explicit(&m->attention, memory_order_acquire) ||
+        atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire) ||
+        b->gen != bc->gen || b->pc != pc) {
+      return;
+    }
+  }
+}
+#endif
+
 static bool CanJit(struct Machine *m) {
   return !IsJitDisabled(&m->system->jit);
 }
@@ -2242,6 +2347,8 @@ void ExecuteInstruction(struct Machine *m) {
   } else {
     JitlessDispatch(DISPATCH_NOTHING);
   }
+#elif defined(BLINK_BLOCKCACHE)
+  BlockDispatch(DISPATCH_NOTHING);
 #else
   JitlessDispatch(DISPATCH_NOTHING);
 #endif

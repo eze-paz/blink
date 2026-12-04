@@ -454,6 +454,9 @@ struct Machine {               //
   struct Dll elem;                       //
   struct SmcQueue smcqueue;              //
   struct OpCache opcache[1];             //
+#ifdef BLINK_BLOCKCACHE
+  struct BlockCache *bcache;             // decoded straight-line runs (walios)
+#endif
 };  //
 
 extern struct HostPages g_hostpages;

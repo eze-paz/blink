@@ -114,4 +114,7 @@ void ResetInstructionCache(struct Machine *m) {
   memset(m->opcache->icache, 0, sizeof(m->opcache->icache));
   m->opcache->codevirt = 0;
   m->opcache->codehost = 0;
+#ifdef BLINK_BLOCKCACHE
+  if (m->bcache) ++*(u32 *)m->bcache;  // generation: drops every cached block
+#endif
 }
