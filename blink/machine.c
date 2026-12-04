@@ -2199,13 +2199,27 @@ static dontinline void BlockDispatch(P) {
 #ifdef BLINK_WASMJIT
   j = JitEntryFor(bc, pc);
   if (j->pc == pc && j->slot > 0 && j->gen == bc->gen && j->jgen == bc->jgen) {
-    if (atomic_load_explicit(&m->invalidated, memory_order_acquire)) {
-      ResetTlb(m);  // generated code trusts bc->tlb: drop it too
-      atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
+    // run translated blocks back to back while the next one is translated too,
+    // rather than a trip through Actor/ExecuteInstruction per block
+    for (i = 0;;) {
+      if (atomic_load_explicit(&m->invalidated, memory_order_acquire)) {
+        ResetTlb(m);  // generated code trusts bc->tlb: drop it too
+        atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
+      }
+      JITSTAT(bc, JS_JITRUN, 1);
+      ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
+      if (++i == 1024 ||
+          atomic_load_explicit(&m->attention, memory_order_acquire) ||
+          atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
+        return;
+      }
+      pc = GetPc(m);
+      j = JitEntryFor(bc, pc);
+      if (!(j->pc == pc && j->slot > 0 && j->gen == bc->gen &&
+            j->jgen == bc->jgen)) {
+        return;
+      }
     }
-    JITSTAT(bc, JS_JITRUN, 1);
-    ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
-    return;
   }
 #endif
   b = bc->b + ((pc ^ (pc >> 12)) & (BLINK_BLOCKS - 1));
