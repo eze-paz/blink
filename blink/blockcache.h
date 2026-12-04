@@ -24,7 +24,7 @@
 #define BLINK_JIT_BATCH 32  // blocks per generated module
 #endif
 #ifndef BLINK_REGION
-#define BLINK_REGION 32  // blocks translated together (entry + successors)
+#define BLINK_REGION 1  // blocks translated together (entry + successors)
 #endif
 #ifndef BLINK_REGION_INSNS
 #define BLINK_REGION_INSNS 512
@@ -83,6 +83,9 @@ struct BlockCache {
   u32 slotused;
   u32 nqueue;
   u32 fails;
+  u32 ntrans;    // translations so far (relink trigger)
+  u32 nextlink;  // relink everything live into one module when ntrans reaches this
+  u32 jdepth;    // direct guest calls nested in generated code (wasm stack guard)
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
   struct JitEntry jit[BLINK_JIT_ENTRIES];
@@ -107,6 +110,8 @@ enum JitStat {
   JS_XFB,     // after a handler (it moved ip, needs attention, or ended the region)
   JS_XIN,     // (not an exit) jumps between blocks of the region
   JS_XATTN,   // in-region jump abandoned: attention/invalidation
+  JS_XLINK,   // (not an exit) tail calls to another function of the module
+  JS_XCALL,   // (not an exit) guest calls made as direct wasm calls
   JS_N
 };
 void JitStatFlush(struct BlockCache *);

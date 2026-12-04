@@ -171,6 +171,51 @@ struct Em {
   struct JitRegion *rg;
 };
 
+// the module being built: pc -> its function, so exits to it are direct calls
+struct JitLink {
+  u32 mask;
+  u64 *pc;
+  i32 *ix;
+};
+static _Thread_local struct JitLink g_link;
+static u32 LinkHash(u64 pc) {
+  return (u32)((pc * 0x9E3779B97F4A7C15ull) >> 32);
+}
+static bool LinkBuild(struct JitEntry **q, unsigned n) {
+  u32 cap = 64, h;
+  unsigned i;
+  while (cap < 2 * n) cap <<= 1;
+  if (cap > g_link.mask + 1 || !g_link.pc) {
+    free(g_link.pc), free(g_link.ix);
+    g_link.pc = (u64 *)malloc(cap * sizeof(u64));
+    g_link.ix = (i32 *)malloc(cap * sizeof(i32));
+    if (!g_link.pc || !g_link.ix) {
+      free(g_link.pc), free(g_link.ix);
+      g_link.pc = 0, g_link.ix = 0, g_link.mask = 0;
+      return false;
+    }
+    g_link.mask = cap - 1;
+  }
+  for (h = 0; h <= g_link.mask; ++h) g_link.pc[h] = (u64)-1;
+  for (i = 0; i < n; ++i) {
+    for (h = LinkHash(q[i]->pc) & g_link.mask; g_link.pc[h] != (u64)-1;
+         h = (h + 1) & g_link.mask) {
+    }
+    g_link.pc[h] = q[i]->pc;
+    g_link.ix[h] = i;
+  }
+  return true;
+}
+static int LinkIndex(u64 pc) {
+  u32 h;
+  if (!g_link.pc) return -1;
+  for (h = LinkHash(pc) & g_link.mask; g_link.pc[h] != (u64)-1;
+       h = (h + 1) & g_link.mask) {
+    if (g_link.pc[h] == pc) return g_link.ix[h];
+  }
+  return -1;
+}
+
 static void Op(struct Em *e, u8 x) {
   WB(e->c, x);
 }
@@ -563,6 +608,13 @@ static unsigned Lg(u64 rde) {
   return Rexw(rde) ? 3 : 2;
 }
 
+// i32: something needs the dispatcher (signal, code or page-table change)
+static void AttnCond(struct Em *e) {
+  Get(e, L_M), Mem(e, 0x2d, 0, kOffAttn);
+  Get(e, L_M), Mem(e, 0x2d, 0, kOffInval), Op(e, 0x72);
+  Get(e, L_M), Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated)), Op(e, 0x72);
+}
+
 static int RegionIndex(struct Em *e, u64 pc) {
   unsigned i;
   for (i = 0; i < e->rg->nb; ++i) {
@@ -580,10 +632,20 @@ static void Exit(struct Em *e, i64 rel) {
     WB(e->c, 0x0c), WUleb(e->c, e->depth - (e->loopdepth + (int)e->rg->nb - t));
     return;
   }
+  if (t < 0 && (t = LinkIndex(e->j->pc + rel)) >= 0) {  // tail call: no dispatcher
+    AttnCond(e);
+    If(e, 0x40);
+    StoreIpRel(e, rel);
+    Op(e, 0x0f);
+    End(e);
+    Stat(e, JS_XLINK);
+    StoreIpRel(e, rel);  // its IP0
+    Get(e, L_M);
+    WB(e->c, 0x12), WUleb(e->c, F_IMPORTS + t);  // return_call
+    return;
+  }
   if (t >= 0) {
-    Get(e, L_M), Mem(e, 0x2d, 0, kOffAttn);
-    Get(e, L_M), Mem(e, 0x2d, 0, kOffInval), Op(e, 0x72);
-    Get(e, L_M), Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated)), Op(e, 0x72);
+    AttnCond(e);
     If(e, 0x40);
     Stat(e, JS_XATTN);
     StoreIpRel(e, rel);
@@ -623,6 +685,38 @@ static void RetInRegion(struct Em *e) {
     Exit(e, p - rg->pc[0]);
     End(e);
   }
+}
+
+// call rel32 as a wasm call of the target's function (return address already pushed):
+// its ret returns here; go on at the return address if that's where the guest went,
+// else back to the dispatcher (longjmp, signal, ...). Depth-limited.
+#define BLINK_JIT_DEPTH 256
+static bool DirectCall(struct Em *e, i64 rel) {
+  int f;
+  u32 d = (u32)(uintptr_t)&e->bc->jdepth;
+  if (RegionIndex(e, e->j->pc + rel) >= 0 || (f = LinkIndex(e->j->pc + rel)) < 0) {
+    return false;
+  }
+  I32(e, d), Mem(e, 0x28, 2, 0), I32(e, BLINK_JIT_DEPTH), Op(e, 0x49);  // i32.lt_u
+  AttnCond(e), Op(e, 0x45), Op(e, 0x71);
+  If(e, 0x40);
+  Stat(e, JS_XCALL);
+  I32(e, d), I32(e, d), Mem(e, 0x28, 2, 0), I32(e, 1), Op(e, 0x6a), Mem(e, 0x36, 2, 0);
+  StoreIpRel(e, rel);
+  Get(e, L_M);
+  Call(e, F_IMPORTS + f);
+  I32(e, d), I32(e, d), Mem(e, 0x28, 2, 0), I32(e, 1), Op(e, 0x6b), Mem(e, 0x36, 2, 0);
+  Get(e, L_M), Mem(e, 0x29, 3, kOffIp);
+  Get(e, L_IP0), I64(e, e->next), Op(e, 0x7c);
+  Op(e, 0x51);
+  If(e, 0x40);
+  Exit(e, e->next);
+  End(e);
+  Op(e, 0x0f);  // somewhere else: m->ip is set
+  Else(e);
+  Exit(e, rel);
+  End(e);
+  return true;
 }
 
 static void EmPush(struct Em *e, u8 val) {
@@ -1454,7 +1548,7 @@ static bool Native(struct Em *e, bool *ends) {
       Op(e, 0x7c);
       Set(e, L_Z);
       EmPush(e, L_Z);
-      Exit(e, (i64)e->next + e->disp);
+      if (!DirectCall(e, (i64)e->next + e->disp)) Exit(e, (i64)e->next + e->disp);
       *ends = true;
       return true;
     case 0x0C3:  // ret
@@ -1906,33 +2000,13 @@ static bool IsLiveQueued(struct BlockCache *bc, struct JitEntry *j) {
   return j->queued && j->gen == bc->gen && j->pc != (u64)-1;
 }
 
-void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
+// compile q[0..n) as one module into table slots base..base+n; 0 on success
+static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry **q,
+                       unsigned n, int base) {
   static _Thread_local struct Wbuf mod, sec, code, body;
-  unsigned i, k, n;
-  int base, rc;
+  unsigned i, k;
   char name[12];
-  struct JitEntry *q[BLINK_JIT_BATCH];
-  for (n = i = 0; i < bc->nqueue; ++i) {
-    if (IsLiveQueued(bc, bc->queue[i])) {
-      q[n++] = bc->queue[i];
-    } else {
-      bc->queue[i]->queued = false;
-    }
-  }
-  bc->nqueue = 0;
-  if (!n) return;
-  if (!bc->slotbase) {
-    if ((bc->slotbase = WalijitReserve(BLINK_JIT_SLOTS)) <= 0) {
-      bc->slotbase = 0;
-      g_jitoff = true;
-      for (i = 0; i < n; ++i) q[i]->queued = false, q[i]->pc = -1;
-      return;
-    }
-  }
-  if (bc->slotused + n > BLINK_JIT_SLOTS) {  // recycle every slot
-    ++bc->jgen;
-    bc->slotused = 0;
-  }
+  if (!LinkBuild(q, n)) return -1;
   mod.n = sec.n = code.n = 0;
   WBytes(&mod, kModHead, sizeof(kModHead));
   WUleb(&sec, n);  // functions
@@ -1955,8 +2029,70 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
     WBytes(&code, body.p, body.n);
   }
   Section(&mod, 10, &code);
+  for (i = 0; i <= g_link.mask; ++i) g_link.pc[i] = (u64)-1;  // no links outside a build
+  return WalijitCompile(mod.p, mod.n, n, base);
+}
+
+static bool EnsureSlots(struct Machine *m, struct BlockCache *bc, unsigned n) {
+  if (!bc->slotbase) {
+    if ((bc->slotbase = WalijitReserve(BLINK_JIT_SLOTS)) <= 0) {
+      bc->slotbase = 0;
+      g_jitoff = true;
+      return false;
+    }
+  }
+  if (bc->slotused + n > BLINK_JIT_SLOTS) {  // recycle every slot
+    ++bc->jgen;
+    bc->slotused = 0;
+  }
+  return true;
+}
+
+// everything live, again, as one module: exits between them become direct calls
+static void Relink(struct Machine *m, struct BlockCache *bc) {
+  unsigned i, n = 0;
+  int base, rc;
+  struct JitEntry *j, **q;
+  if (!(q = (struct JitEntry **)malloc(BLINK_JIT_ENTRIES * sizeof(*q)))) return;
+  for (i = 0; i < BLINK_JIT_ENTRIES; ++i) {
+    j = bc->jit + i;
+    if (j->slot > 0 && j->rg && !j->queued && j->pc != (u64)-1 && j->gen == bc->gen &&
+        j->jgen == bc->jgen) {
+      q[n++] = j;
+    }
+  }
+  bc->nextlink = bc->ntrans + (n > 256 ? n : 256);
+  if (n >= 64 && n <= BLINK_JIT_SLOTS && EnsureSlots(m, bc, n)) {
+    base = bc->slotbase + bc->slotused;
+    if (!(rc = BuildModule(m, bc, q, n, base))) {
+      for (i = 0; i < n; ++i) q[i]->slot = base + i, q[i]->jgen = bc->jgen;
+      bc->slotused += n;
+    } else {
+      for (i = 0; i < n; ++i) q[i]->pc = -1;  // their slots may have been recycled
+    }
+  }
+  free(q);
+}
+
+void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
+  unsigned i, n;
+  int base, rc;
+  struct JitEntry *q[BLINK_JIT_BATCH];
+  for (n = i = 0; i < bc->nqueue; ++i) {
+    if (IsLiveQueued(bc, bc->queue[i])) {
+      q[n++] = bc->queue[i];
+    } else {
+      bc->queue[i]->queued = false;
+    }
+  }
+  bc->nqueue = 0;
+  if (!n) return;
+  if (!EnsureSlots(m, bc, n)) {
+    for (i = 0; i < n; ++i) q[i]->queued = false, q[i]->pc = -1;
+    return;
+  }
   base = bc->slotbase + bc->slotused;
-  rc = WalijitCompile(mod.p, mod.n, n, base);
+  rc = BuildModule(m, bc, q, n, base);
   for (i = 0; i < n; ++i) {
     q[i]->queued = false;
     if (!rc) {
@@ -1968,6 +2104,9 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
   }
   if (!rc) {
     bc->slotused += n;
+    bc->ntrans += n;
+    if (!bc->nextlink) bc->nextlink = 256;
+    if (bc->ntrans >= bc->nextlink) Relink(m, bc);
   } else if (++bc->fails >= 3) {
     g_jitoff = true;
   }

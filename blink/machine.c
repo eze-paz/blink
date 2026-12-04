@@ -2218,6 +2218,7 @@ static dontinline void BlockDispatch(P) {
         atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
       }
       JITSTAT(bc, JS_JITRUN, 1);
+      bc->jdepth = 0;  // (a handler may have longjmp'd out of nested calls)
       ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
       if (++i == 1024 ||
           atomic_load_explicit(&m->attention, memory_order_acquire) ||
