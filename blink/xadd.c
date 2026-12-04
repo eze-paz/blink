@@ -58,7 +58,7 @@ void OpXaddEvqpGvqp(P) {
   p = GetModrmRegisterWordPointerWriteOszRexw(A);
   if (Rexw(rde)) {
     u64 x, y, z;
-#if CAN_64BIT
+#if CAN_ATOMIC64
     if (Lock(rde) && !((uintptr_t)p & 7)) {
       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
       y = atomic_load_explicit((_Atomic(u64) *)q, memory_order_relaxed);

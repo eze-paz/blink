@@ -140,7 +140,7 @@
 
 #define HasLinearMapping() (CanHaveLinearMemory() && !FLAG_nolinear)
 
-#if CAN_64BIT
+#if CAN_ATOMIC64
 #define _Atomicish(t) _Atomic(t)
 #else
 #define _Atomicish(t) t

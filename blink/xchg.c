@@ -49,7 +49,7 @@ void OpXchgGvqpEvqp(P) {
   u8 *q = RegRexrReg(m, rde);
   u8 *p = GetModrmRegisterWordPointerWriteOszRexw(A);
   if (Rexw(rde)) {
-#if CAN_64BIT
+#if CAN_ATOMIC64
     if (!IsModrmRegister(rde) && !((uintptr_t)p & 7)) {
       atomic_store_explicit(
           (_Atomic(u64) *)q,

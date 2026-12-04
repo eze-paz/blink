@@ -73,7 +73,7 @@ bool CasPte32_(u8 *, u64, u64);
 void StorePte32_(u8 *, u64);
 
 nosideeffect static inline u64 LoadPte(const u8 *pte) {
-#if CAN_64BIT
+#if CAN_ATOMIC64
   return Little64(
       atomic_load_explicit((_Atomic(u64) *)pte, memory_order_acquire));
 #else
@@ -82,7 +82,7 @@ nosideeffect static inline u64 LoadPte(const u8 *pte) {
 }
 
 static inline void StorePte(u8 *pte, u64 val) {
-#if CAN_64BIT
+#if CAN_ATOMIC64
   atomic_store_explicit((_Atomic(u64) *)pte, Little64(val),
                         memory_order_release);
 #else
@@ -91,7 +91,7 @@ static inline void StorePte(u8 *pte, u64 val) {
 }
 
 static inline bool CasPte(u8 *pte, u64 oldval, u64 newval) {
-#if CAN_64BIT
+#if CAN_ATOMIC64
   oldval = Little64(oldval);
   return atomic_compare_exchange_strong_explicit(
       (_Atomic(u64) *)pte, &oldval, Little64(newval),  //

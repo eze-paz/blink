@@ -244,6 +244,14 @@
 #define CAN_64BIT 0
 #endif
 
+// 64-bit atomics (lock-free): every 64-bit host has them, and so does wasm32 (walios),
+// where Blink otherwise takes a mutex for each 64-bit guest load/store and PTE read.
+#if (CAN_64BIT || defined(__wasm__)) && !defined(BLINK_NO_ATOMIC64)
+#define CAN_ATOMIC64 1
+#else
+#define CAN_ATOMIC64 0
+#endif
+
 #if CAN_64BIT && !defined(__STRICT_ANSI__) && \
     ((__GNUC__ + 0) * 100 + (__GNUC_MINOR__ + 0) >= 406 || defined(__llvm__))
 #define HAVE_INT128

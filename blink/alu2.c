@@ -96,7 +96,7 @@ void OpAluw(P) {
   f = kAlu[t][RegLog2(rde)];
   if (Rexw(rde)) {
     p = GetModrmRegisterWordPointerWrite8(A);
-#if CAN_64BIT
+#if CAN_ATOMIC64
     if (Lock(rde) && !((uintptr_t)p & 7)) {
       u64 x, y, z;
       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);

@@ -71,7 +71,7 @@ static void AluEvqp(P, const aluop_f ops[4]) {
   f = ops[WordLog2(rde)];
   if (Rexw(rde)) {
     p = GetModrmRegisterWordPointerWrite8(A);
-#if CAN_64BIT
+#if CAN_ATOMIC64
     if (Lock(rde) && !((uintptr_t)p & 7)) {
       u64 x, z;
       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);

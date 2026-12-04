@@ -74,7 +74,7 @@ static void Cmpxchg(struct Machine *m, u64 rde, u8 *p) {
   q = RegRexrReg(m, rde);
   if (Rexw(rde)) {
     u64 x;
-#if CAN_64BIT
+#if CAN_ATOMIC64
     if (Lock(rde) && !((uintptr_t)p & 7)) {
       x = atomic_load_explicit((_Atomic(u64) *)m->ax, memory_order_relaxed);
       atomic_compare_exchange_strong_explicit(
