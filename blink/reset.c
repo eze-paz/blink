@@ -113,6 +113,9 @@ void ResetTlb(struct Machine *m) {
 #if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
   if (m->bcache) JitResetTlb(m->bcache);  // the translator's page table too
 #endif
+#ifdef BLINK_BLOCKCACHE
+  if (m->bcache) JITSTAT(m->bcache, JS_TLB, 1);
+#endif
 }
 
 void ResetInstructionCache(struct Machine *m) {
@@ -121,6 +124,9 @@ void ResetInstructionCache(struct Machine *m) {
   m->opcache->codevirt = 0;
   m->opcache->codehost = 0;
 #ifdef BLINK_BLOCKCACHE
-  if (m->bcache) ++*(u32 *)m->bcache;  // generation: drops every cached block
+  if (m->bcache) {
+    ++*(u32 *)m->bcache;  // generation: drops every cached block
+    JITSTAT(m->bcache, JS_ICACHE, 1);
+  }
 #endif
 }

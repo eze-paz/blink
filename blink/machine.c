@@ -2193,6 +2193,9 @@ static dontinline void BlockDispatch(P) {
     atomic_store_explicit(&m->opcache->invalidated, false, memory_order_relaxed);
   }
   pc = GetPc(m);
+#ifdef BLINK_JITSTATS
+  if (!(++bc->st[JS_DISPATCH] & ((1 << 20) - 1))) JitStatFlush(bc);
+#endif
 #ifdef BLINK_WASMJIT
   j = JitEntryFor(bc, pc);
   if (j->pc == pc && j->slot > 0 && j->gen == bc->gen && j->jgen == bc->jgen) {
@@ -2200,12 +2203,14 @@ static dontinline void BlockDispatch(P) {
       ResetTlb(m);  // generated code trusts bc->tlb: drop it too
       atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
     }
+    JITSTAT(bc, JS_JITRUN, 1);
     ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
     return;
   }
 #endif
   b = bc->b + ((pc ^ (pc >> 12)) & (BLINK_BLOCKS - 1));
   if (b->pc != pc || b->gen != bc->gen) {
+    JITSTAT(bc, JS_BUILD, 1);
     if (!BuildBlock(m, bc, b, pc)) {
       JitlessDispatch(A);  // fault or page-crossing instruction: the slow path
       return;
@@ -2223,9 +2228,13 @@ static dontinline void BlockDispatch(P) {
     }
   }
 #endif
+  JITSTAT(bc, JS_BLOCKRUN, 1);
   for (i = 0, e = b->i; i < b->n; ++i, ++e) {
     m->xedd = (struct XedDecodedInst *)e->xedd;
     rde = m->xedd->op.rde;
+#ifdef BLINK_JITSTATS
+    ++bc->st[JS_INSNS], ++bc->sop[Mopcode(rde) & 1023];
+#endif
     disp = m->xedd->op.disp;
     uimm0 = m->xedd->op.uimm0;
     m->oplen = Oplength(rde);

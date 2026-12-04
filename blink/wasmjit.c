@@ -55,6 +55,21 @@ WalijitReserve(int);
 __attribute__((import_module("walijit"), import_name("compile"))) int
 WalijitCompile(const u8 *, u32, int, int);
 
+#ifdef BLINK_JITSTATS
+__attribute__((import_module("walijit"), import_name("stat"))) void WalijitStat(int,
+                                                                               i64);
+void JitStatFlush(struct BlockCache *bc) {  // kinds: JitStat, 0x1000+op, 0x2000+op
+  unsigned i;
+  for (i = 0; i < JS_N; ++i) {
+    if (bc->st[i]) WalijitStat(i, bc->st[i]), bc->st[i] = 0;
+  }
+  for (i = 0; i < 1024; ++i) {
+    if (bc->sop[i]) WalijitStat(0x1000 + i, bc->sop[i]), bc->sop[i] = 0;
+    if (bc->sfop[i]) WalijitStat(0x2000 + i, bc->sfop[i]), bc->sfop[i] = 0;
+  }
+}
+#endif
+
 bool g_jitoff;  // the host has no translator support: stop asking
 
 // ---- byte emitter ----
@@ -229,6 +244,9 @@ u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 
 __attribute__((export_name("walijit_op"))) void WalijitOp(P, nexgen32e_f f) {
+#ifdef BLINK_JITSTATS
+  ++m->bcache->sfop[Mopcode(rde) & 1023];
+#endif
   f(A);
 }
 __attribute__((export_name("walijit_stash"))) void WalijitStash(struct Machine *m) {

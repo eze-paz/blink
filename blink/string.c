@@ -202,6 +202,66 @@ static void StringOp(P, int op) {
   IGNORE_RACES_END();
 }
 
+// walios: rep movs/stos of 2/4/8-byte elements (gcc's inline struct copy/zero, rep
+// stosq...) a page run at a time, instead of a Load/BeginStore per element. Long
+// mode, DF clear, and both pages mapped with the needed access only; otherwise (or
+// for an element that straddles a page) one element goes the normal way, which
+// raises any fault exactly as before.
+static bool RepFast(P, int op) {
+  u8 *d, *q;
+  u64 cx, di, si = 0, k, b, i;
+  unsigned n = 1 << RegLog2(rde);
+  if (Eamode(rde) != XED_MODE_LONG || GetFlag(m->flags, FLAGS_DF)) return false;
+  IGNORE_RACES_START();
+  atomic_thread_fence(memory_order_acquire);
+  while ((cx = ReadCx(A))) {
+    di = AddressDi(A);
+    k = (4096 - (di & 4095)) / n;
+    if (op == STRING_MOVS) {
+      si = AddressSi(A);
+      k = MIN(k, (4096 - (si & 4095)) / n);
+    }
+    k = MIN(k, cx);
+    d = k ? LookupAddress2(m, di, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW) : 0;
+    q = d && op == STRING_MOVS ? LookupAddress2(m, si, PAGE_U, PAGE_U) : d;
+    if (!d || !q || IsRomAddress(m, d)) {  // one element the normal way
+      u8 sb[2][8];
+      void *p[2];
+      SetWriteAddr(m, di, n);
+      memmove(BeginStore(m, di, n, p, sb[0]),
+              op == STRING_MOVS ? Load(m, (si = AddressSi(A)), n, sb[1]) : m->ax,
+              n);
+      EndStore(m, di, n, p, sb[0]);
+      AddDi(A, n);
+      if (op == STRING_MOVS) AddSi(A, n);
+      SubtractCx(A, 1);
+      continue;
+    }
+    b = k * n;
+    SetWriteAddr(m, di, b);
+    if (op == STRING_STOS) {
+      if (n == 1) {
+        memset(d, m->al, b);
+      } else {
+        for (i = 0; i < b; i += n) memcpy(d + i, m->ax, n);
+      }
+    } else {
+      SetReadAddr(m, si, b);
+      if (d + b <= q || q + b <= d) {
+        memcpy(d, q, b);
+      } else {
+        for (i = 0; i < b; i += n) memmove(d + i, q + i, n);  // element order
+      }
+      AddSi(A, b);
+    }
+    AddDi(A, b);
+    SubtractCx(A, k);
+  }
+  atomic_thread_fence(memory_order_release);
+  IGNORE_RACES_END();
+  return true;
+}
+
 static void RepMovsbEnhanced(P) {
   u8 *direal, *sireal;
   u64 diactual, siactual, cx;
@@ -290,6 +350,7 @@ static void RepStosbEnhanced(P) {
 }
 
 void OpMovs(P) {
+  if (Rep(rde) && RepFast(A, STRING_MOVS)) return;
   StringOp(A, STRING_MOVS);
 }
 
@@ -298,6 +359,7 @@ void OpCmps(P) {
 }
 
 void OpStos(P) {
+  if (Rep(rde) && RepFast(A, STRING_STOS)) return;
   StringOp(A, STRING_STOS);
 }
 

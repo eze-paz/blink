@@ -72,7 +72,23 @@ struct BlockCache {
   struct JitTlb tlb[BLINK_JIT_TLB];
   struct JitEntry jit[BLINK_JIT_ENTRIES];
 #endif
+#ifdef BLINK_JITSTATS
+  // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
+  u64 st[8];        // see enum JitStat
+  u32 sop[1024];    // interpreted instructions by Mopcode
+  u32 sfop[1024];   // handler calls from generated code by Mopcode
+#endif
 };
+
+#ifdef BLINK_JITSTATS
+enum JitStat {
+  JS_DISPATCH, JS_JITRUN, JS_BLOCKRUN, JS_INSNS, JS_ICACHE, JS_TLB, JS_BUILD, JS_N
+};
+void JitStatFlush(struct BlockCache *);
+#define JITSTAT(bc, k, v) ((bc)->st[k] += (v))
+#else
+#define JITSTAT(bc, k, v) ((void)0)
+#endif
 
 #ifdef BLINK_WASMJIT
 extern bool g_jitoff;
