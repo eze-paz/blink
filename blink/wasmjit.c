@@ -493,7 +493,7 @@ static void Exit(struct Em *e, i64 rel) {  // m->ip = IP0 + rel; return
   Op(e, 0x0f);
 }
 
-static void Push(struct Em *e, u8 val) {
+static void EmPush(struct Em *e, u8 val) {
   Get(e, L_M);
   Mem(e, 0x29, 3, kOffSp);
   I64(e, 8);
@@ -503,7 +503,7 @@ static void Push(struct Em *e, u8 val) {
   StoreRegFrom(e, 4, L_VA);
 }
 
-static void Pop(struct Em *e) {  // -> L_T
+static void EmPop(struct Em *e) {  // -> L_T
   Get(e, L_M);
   Mem(e, 0x29, 3, kOffSp);
   Set(e, L_VA);
@@ -671,11 +671,11 @@ static bool Native(struct Em *e, bool *ends) {
       if (!IsPlain(rde)) return false;
       LoadReg(e, RexbSrm(rde));
       Set(e, L_Z);
-      Push(e, L_Z);
+      EmPush(e, L_Z);
       return true;
     case 0x058 ... 0x05F:  // pop r64
       if (!IsPlain(rde)) return false;
-      Pop(e);
+      EmPop(e);
       StoreRegFrom(e, RexbSrm(rde), L_T);
       return true;
     case 0x070 ... 0x07F:  // jcc rel8
@@ -698,13 +698,13 @@ static bool Native(struct Em *e, bool *ends) {
       I64(e, e->next);
       Op(e, 0x7c);
       Set(e, L_Z);
-      Push(e, L_Z);
+      EmPush(e, L_Z);
       Exit(e, (i64)e->next + e->disp);
       *ends = true;
       return true;
     case 0x0C3:  // ret
       if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
-      Pop(e);
+      EmPop(e);
       Get(e, L_M);
       Get(e, L_T);
       Mem(e, 0x37, 3, kOffIp);
