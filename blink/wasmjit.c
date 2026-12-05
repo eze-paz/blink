@@ -643,6 +643,18 @@ static bool IsPlain(u64 rde) {  // 64-bit mode, 32/64-bit operands, no prefixes 
          !Osz(rde) && !Lock(rde);
 }
 
+#ifdef BLINK_OLDOPS  // A/B: without the SIMD, bsf/bsr, 8/16-bit forms of 12-05
+#define NEWOPS 0
+#else
+#define NEWOPS 1
+#endif
+
+// 64-bit mode, 16-bit operand (66 prefix, no rex.w)
+static bool IsPlain16(u64 rde) {
+  return NEWOPS && Mode(rde) == XED_MODE_LONG && Eamode(rde) == XED_MODE_LONG &&
+         Osz(rde) && !Rexw(rde) && !Lock(rde) && !Rep(rde);
+}
+
 static unsigned Lg(u64 rde) {
   return Rexw(rde) ? 3 : 2;
 }
@@ -813,6 +825,27 @@ static void StoreByteReg(struct Em *e, unsigned r, u8 val) {  // low byte only
   Op(e, 0x84);  // i64.or
   Mem(e, 0x37, 3, kOffRegs + 8 * r);
 }
+static void StoreWordReg(struct Em *e, unsigned r, u8 val) {  // low 16 bits only
+  Get(e, L_M);
+  LoadReg(e, r);
+  I64(e, ~(i64)0xffff);
+  Op(e, 0x83);
+  Get(e, val);
+  I64(e, 0xffff);
+  Op(e, 0x83);
+  Op(e, 0x84);
+  Mem(e, 0x37, 3, kOffRegs + 8 * r);
+}
+static void ReadEw(struct Em *e) {
+  if (IsModrmRegister(e->rde)) {
+    LoadReg(e, RexbRm(e->rde));
+    I64(e, 0xffff);
+    Op(e, 0x83);
+  } else {
+    EmitEa(e, true);
+    EmitLoad(e, 1);
+  }
+}
 static void ReadEb(struct Em *e) {
   if (IsModrmRegister(e->rde)) {
     LoadReg(e, RexbRm(e->rde));
@@ -967,13 +1000,218 @@ static void PushF(struct Em *e, u8 local, unsigned k) {
   }
 }
 
+// wasm SIMD (0xfd prefix)
+static void VOp(struct Em *e, u32 sub) {
+  WB(e->c, 0xfd);
+  WUleb(e->c, sub);
+}
+static void VMem(struct Em *e, u32 sub, u32 off) {  // v128.load 0x00 / v128.store 0x0b
+  VOp(e, sub);
+  WUleb(e->c, 0);
+  WUleb(e->c, off);
+}
+static void VShuffle(struct Em *e, const u8 lanes[16]) {  // i8x16.shuffle
+  VOp(e, 0x0d);
+  WBytes(e->c, lanes, 16);
+}
+static void VZero(struct Em *e) {  // v128.const 0
+  static const u8 z[16];
+  VOp(e, 0x0c);
+  WBytes(e->c, z, 16);
+}
+
+// SSE2 integer ops with a 66 prefix: x86 op -> wasm SIMD binary op (same lane semantics)
+static u32 VBinary(unsigned op) {
+  switch (op) {
+    case 0x174: return 0x23;  // pcmpeqb  i8x16.eq
+    case 0x175: return 0x2d;  // pcmpeqw  i16x8.eq
+    case 0x176: return 0x37;  // pcmpeqd  i32x4.eq
+    case 0x164: return 0x27;  // pcmpgtb  i8x16.gt_s
+    case 0x165: return 0x31;  // pcmpgtw  i16x8.gt_s
+    case 0x166: return 0x3b;  // pcmpgtd  i32x4.gt_s
+    case 0x1DA: return 0x77;  // pminub   i8x16.min_u
+    case 0x1DE: return 0x79;  // pmaxub   i8x16.max_u
+    case 0x1EA: return 0x96;  // pminsw   i16x8.min_s
+    case 0x1EE: return 0x98;  // pmaxsw   i16x8.max_s
+    case 0x1FC: return 0x6e;  // paddb
+    case 0x1FD: return 0x8e;  // paddw
+    case 0x1FE: return 0xae;  // paddd
+    case 0x1D4: return 0xce;  // paddq
+    case 0x1F8: return 0x71;  // psubb
+    case 0x1F9: return 0x91;  // psubw
+    case 0x1FA: return 0xb1;  // psubd
+    case 0x1FB: return 0xd1;  // psubq
+    case 0x1DC: return 0x70;  // paddusb  i8x16.add_sat_u
+    case 0x1DD: return 0x90;  // paddusw
+    case 0x1D8: return 0x73;  // psubusb  i8x16.sub_sat_u
+    case 0x1D9: return 0x93;  // psubusw
+    case 0x1EC: return 0x6f;  // paddsb   i8x16.add_sat_s
+    case 0x1ED: return 0x8f;  // paddsw
+    case 0x1E8: return 0x72;  // psubsb   i8x16.sub_sat_s
+    case 0x1E9: return 0x92;  // psubsw
+    case 0x1E0: return 0x7b;  // pavgb    i8x16.avgr_u
+    case 0x1E3: return 0x9b;  // pavgw
+    case 0x1D5: return 0x95;  // pmullw   i16x8.mul
+    default: return 0;
+  }
+}
+
+// -1: not one of these, else Sse's result
+static int SseV(struct Em *e, unsigned op) {
+  u64 rde = e->rde;
+  unsigned r = RexrReg(rde), x = RexbRm(rde), i, t, es, n, src;
+  u32 a, b, sub;
+  u8 lanes[16];
+  bool mem = !IsModrmRegister(rde), hi;
+  if (!NEWOPS) return -1;
+  if ((sub = VBinary(op))) {  // dst = dst op src
+    if (!Osz(rde) || Rep(rde)) return 0;  // mmx forms
+    Guard(e, 16, false, true, false);
+    XmmReg(e, r, &a);
+    XmmReg(e, r, &a), VMem(e, 0x00, a);
+    XmmRm(e, &b, false), VMem(e, 0x00, b);
+    VOp(e, sub);
+    VMem(e, 0x0b, a);
+    GuardElse(e, false);
+    return 1;
+  }
+  switch (op) {
+    case 0x160: case 0x161: case 0x162: case 0x16C:  // punpckl{bw,wd,dq,qdq}
+    case 0x168: case 0x169: case 0x16A: case 0x16D:  // punpckh...
+      if (!Osz(rde) || Rep(rde)) return 0;
+      es = (op & 3) == 0 ? 1 : (op & 3) == 1 ? 2 : (op & 3) == 2 ? 4 : 8;
+      if (op == 0x16C || op == 0x16D) es = 8;
+      hi = op == 0x16D || (op >= 0x168 && op <= 0x16A);
+      for (t = 0; t < 16 / es; ++t) {
+        src = t & 1 ? 16 : 0;
+        for (i = 0; i < es; ++i) {
+          lanes[t * es + i] = src + ((t >> 1) + (hi ? 8 / es : 0)) * es + i;
+        }
+      }
+      Guard(e, 16, false, true, false);
+      XmmReg(e, r, &a);
+      XmmReg(e, r, &a), VMem(e, 0x00, a);
+      XmmRm(e, &b, false), VMem(e, 0x00, b);
+      VShuffle(e, lanes);
+      VMem(e, 0x0b, a);
+      GuardElse(e, false);
+      return 1;
+    case 0x170:  // pshufd (66) / pshufhw (f3) / pshuflw (f2) V, W, imm8
+      if (Osz(rde) == !!Rep(rde)) return 0;  // pshufw (mmx), or two prefixes
+      for (i = 0; i < 16; ++i) lanes[i] = i;
+      if (Osz(rde)) {
+        for (t = 0; t < 4; ++t) {
+          for (i = 0; i < 4; ++i) lanes[t * 4 + i] = ((e->uimm0 >> (2 * t)) & 3) * 4 + i;
+        }
+      } else {
+        n = Rep(rde) == 3 ? 4 : 0;  // f3: high words, f2: low words
+        for (t = 0; t < 4; ++t) {
+          for (i = 0; i < 2; ++i) {
+            lanes[(n + t) * 2 + i] = (n + ((e->uimm0 >> (2 * t)) & 3)) * 2 + i;
+          }
+        }
+      }
+      Guard(e, 16, false, true, false);
+      XmmReg(e, r, &a);
+      XmmRm(e, &b, false), VMem(e, 0x00, b);
+      XmmRm(e, &b, false), VMem(e, 0x00, b);
+      VShuffle(e, lanes);
+      VMem(e, 0x0b, a);
+      GuardElse(e, false);
+      return 1;
+    case 0x171: case 0x172: case 0x173:  // shifts by imm8 (66, register only)
+      if (!Osz(rde) || Rep(rde) || mem) return 0;
+      n = e->uimm0 & 255;
+      t = ModrmReg(rde);
+      if (!(t == 2 || t == 6 || (t == 4 && op != 0x173) ||
+            (op == 0x173 && (t == 3 || t == 7)))) {
+        return 0;
+      }
+      Get(e, L_M);
+      if (op == 0x173 && (t == 3 || t == 7)) {  // psrldq / pslldq: bytes
+        for (i = 0; i < 16; ++i) {
+          if (t == 3) {
+            lanes[i] = i + n < 16 ? i + n : 16;
+          } else {
+            lanes[i] = i >= n ? i - n : 16;
+          }
+        }
+        Get(e, L_M), VMem(e, 0x00, kOffXmm(x));
+        VZero(e);
+        VShuffle(e, lanes);
+        VMem(e, 0x0b, kOffXmm(x));
+        return 1;
+      }
+      es = op == 0x171 ? 16 : op == 0x172 ? 32 : 64;
+      if (t == 2) {
+        sub = op == 0x171 ? 0x8d : op == 0x172 ? 0xad : 0xcd;  // shr_u
+      } else if (t == 4 && op != 0x173) {
+        sub = op == 0x171 ? 0x8c : 0xac;  // shr_s
+        if (n >= es) n = es - 1;
+      } else if (t == 6) {
+        sub = op == 0x171 ? 0x8b : op == 0x172 ? 0xab : 0xcb;  // shl
+      } else {
+        __builtin_unreachable();
+      }
+      if (n >= es) {  // everything shifted out
+        VZero(e);
+      } else {
+        Get(e, L_M), VMem(e, 0x00, kOffXmm(x));
+        I32(e, n);
+        VOp(e, sub);
+      }
+      VMem(e, 0x0b, kOffXmm(x));
+      return 1;
+    case 0x1D7:  // pmovmskb Gd, Ux
+      if (!Osz(rde) || Rep(rde) || mem) return 0;
+      Get(e, L_M), VMem(e, 0x00, kOffXmm(x));
+      VOp(e, 0x64);  // i8x16.bitmask
+      Op(e, 0xad);   // i64.extend_i32_u
+      Set(e, L_Z);
+      StoreRegFrom(e, r, L_Z);
+      return 1;
+    case 0x150:  // movmskps (none) / movmskpd (66) Gd, Ux
+      if (Rep(rde) || mem) return 0;
+      Get(e, L_M), VMem(e, 0x00, kOffXmm(x));
+      VOp(e, Osz(rde) ? 0xc4 : 0xa4);  // i64x2 / i32x4 .bitmask
+      Op(e, 0xad);
+      Set(e, L_Z);
+      StoreRegFrom(e, r, L_Z);
+      return 1;
+    case 0x116:  // movhps/movhpd V, M64; movlhps V, U (no prefix): dst.hi = src.lo
+    case 0x112:  // movlps/movlpd V, M64; movhlps V, U (no prefix): dst.lo = src.hi
+      if (Rep(rde) || (!mem && Osz(rde))) return 0;
+      Guard(e, 8, false, false, false);
+      XmmReg(e, r, &a);
+      XmmRm(e, &b, false);
+      Mem(e, 0x29, 0, b + (op == 0x112 && !mem ? 8 : 0));
+      Mem(e, 0x37, 0, a + (op == 0x116 ? 8 : 0));
+      GuardElse(e, false);
+      return 1;
+    case 0x117:  // movhps/movhpd M64, V
+    case 0x113:  // movlps/movlpd M64, V
+      if (Rep(rde) || !mem) return 0;
+      Guard(e, 8, true, false, false);
+      XmmRm(e, &b, true);
+      XmmReg(e, r, &a);
+      Mem(e, 0x29, 0, a + (op == 0x117 ? 8 : 0));
+      Mem(e, 0x37, 0, b);
+      GuardElse(e, true);
+      return 1;
+    default:
+      return -1;
+  }
+}
+
 static bool Sse(struct Em *e, unsigned op) {
   u64 rde = e->rde;
   unsigned r = RexrReg(rde), sel = Rep(rde) | Osz(rde), k;
   u32 a, b;
   unsigned lanes, j;
   bool mem = !IsModrmRegister(rde);
+  int v;
   if (!IsSse(rde)) return false;
+  if ((v = SseV(e, op)) >= 0) return v;
   switch (op) {
     case 0x110:  // movups/movupd/movsd/movss V, W
     case 0x111:  // ... W, V
@@ -1493,7 +1731,65 @@ static bool Native(struct Em *e, bool *ends) {
       Set(e, L_Y);
       Alu(e, alu, lg, DST_EV);
       return true;
+    case 0x000: case 0x008: case 0x020: case 0x028: case 0x030: case 0x038:
+      // alu Eb, Gb
+      if (!NEWOPS || !IsPlain(rde) || !ByteRegOk(rde, RexrReg(rde)) ||
+          (IsModrmRegister(rde) && !ByteRegOk(rde, RexbRm(rde)))) {
+        return false;
+      }
+      alu = (Opcode(rde) & 070) >> 3;
+      ReadEb(e);
+      Set(e, L_X);
+      LoadReg(e, RexrReg(rde));
+      MaskLg(e, 0);
+      Set(e, L_Y);
+      Alu(e, alu, 0, DST_EV);
+      return true;
+    case 0x002: case 0x00A: case 0x022: case 0x02A: case 0x032: case 0x03A:
+      // alu Gb, Eb
+      if (!NEWOPS || !IsPlain(rde) || !ByteRegOk(rde, RexrReg(rde)) ||
+          (IsModrmRegister(rde) && !ByteRegOk(rde, RexbRm(rde)))) {
+        return false;
+      }
+      alu = (Opcode(rde) & 070) >> 3;
+      ReadEb(e);
+      Set(e, L_Y);
+      LoadReg(e, RexrReg(rde));
+      MaskLg(e, 0);
+      Set(e, L_X);
+      Alu(e, alu, 0, RexrReg(rde));
+      return true;
+    case 0x1BC:  // bsf Gv, Ev (as Blink: ZF = !src, dst = src ? index : 0)
+    case 0x1BD:  // bsr
+      if (!NEWOPS || !IsPlain(rde) || Rep(rde)) return false;  // f3: tzcnt/lzcnt
+      ReadEv(e, lg);
+      Set(e, L_X);
+      Get(e, L_M);
+      Get(e, L_M), Mem(e, 0x28, 2, kOffFlags);
+      I32(e, ~ZF), Op(e, 0x71);
+      Get(e, L_X), Op(e, 0x50), I32(e, FLAGS_ZF), Op(e, 0x74), Op(e, 0x72);
+      Mem(e, 0x36, 2, kOffFlags);
+      if (op == 0x1BC) {
+        Get(e, L_X), Op(e, 0x7a);  // i64.ctz
+      } else {
+        I64(e, 63), Get(e, L_X), Op(e, 0x79), Op(e, 0x7d);  // 63 - i64.clz
+      }
+      I64(e, 0);
+      Get(e, L_X), Op(e, 0x50), Op(e, 0x45);  // src != 0
+      Op(e, 0x1b);                            // select
+      Set(e, L_Z);
+      StoreRegFrom(e, RexrReg(rde), L_Z);
+      return true;
     case 0x085:  // test Ev, Gv
+      if (IsPlain16(rde)) {
+        ReadEw(e);
+        Set(e, L_X);
+        LoadReg(e, RexrReg(rde));
+        MaskLg(e, 1);
+        Set(e, L_Y);
+        Alu(e, 8, 1, DST_EV);
+        return true;
+      }
       if (!IsPlain(rde)) return false;
       ReadEv(e, lg);
       Set(e, L_X);
@@ -1503,6 +1799,17 @@ static bool Native(struct Em *e, bool *ends) {
       Alu(e, 8, lg, DST_EV);
       return true;
     case 0x089:  // mov Ev, Gv
+      if (IsPlain16(rde)) {
+        LoadReg(e, RexrReg(rde));
+        Set(e, L_Z);
+        if (IsModrmRegister(rde)) {
+          StoreWordReg(e, RexbRm(rde), L_Z);
+        } else {
+          EmitEa(e, true);
+          EmitStore(e, 1, L_Z);
+        }
+        return true;
+      }
       if (!IsPlain(rde)) return false;
       LoadReg(e, RexrReg(rde));
       if (lg == 2) Mask32(e);
@@ -1511,6 +1818,12 @@ static bool Native(struct Em *e, bool *ends) {
       WriteEv(e, lg, L_Z);
       return true;
     case 0x08B:  // mov Gv, Ev
+      if (IsPlain16(rde)) {
+        ReadEw(e);
+        Set(e, L_Z);
+        StoreWordReg(e, RexrReg(rde), L_Z);
+        return true;
+      }
       if (!IsPlain(rde)) return false;
       ReadEv(e, lg);
       Set(e, L_Z);
