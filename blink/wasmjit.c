@@ -1529,7 +1529,7 @@ static void OrZsp(struct Em *e, unsigned bits) {
 // flags of shl (4), shr (5), sar (7) as Blink's Shl/Shr/Sar set them: X = operand (masked),
 // Y = count (masked, nonzero), Z = result (masked); CF = last bit out, AF = 0,
 // OF = msb(z)^cf (shl), bit(bits-1)^bit(bits-2) of z (shr), 0 (sar)
-static void EmitShiftFlags(struct Em *e, unsigned alu, unsigned bits) {
+static void EmitShiftFlags(struct Em *e, unsigned alu, unsigned bits, bool dbl) {
   Get(e, L_X);
   if (alu == 4) {
     I64(e, bits), Get(e, L_Y), Op(e, 0x7d), Op(e, 0x88);
@@ -1543,7 +1543,10 @@ static void EmitShiftFlags(struct Em *e, unsigned alu, unsigned bits) {
   I32(e, ~(CF | ZF | SF | OF | AF | 0xFF000000u)), Op(e, 0x71);
   Get(e, L_T), Op(e, 0xa7), Op(e, 0x72);
   OrZsp(e, bits);
-  if (alu == 4) {
+  if (dbl) {  // shld/shrd: of = count == 1 && msb(z) != msb(x)
+    Get(e, L_Z), Get(e, L_X), Op(e, 0x85), I64(e, bits - 1), Op(e, 0x88), I64(e, 1), Op(e, 0x83);
+    Get(e, L_Y), I64(e, 1), Op(e, 0x51), Op(e, 0xad), Op(e, 0x83);
+  } else if (alu == 4) {
     Get(e, L_Z), I64(e, bits - 1), Op(e, 0x88), Get(e, L_T), Op(e, 0x85);
   } else if (alu == 5) {
     Get(e, L_Z), I64(e, 1), Op(e, 0x86), Get(e, L_Z), Op(e, 0x85);
@@ -1765,6 +1768,7 @@ static bool StringOp(struct Em *e, unsigned op) {
 static bool Native(struct Em *e, bool *ends) {
   u64 rde = e->rde;
   unsigned lg = Lg(rde), op = Mopcode(rde), alu;
+  u64 cnt;
   *ends = false;
   switch (op) {
     case 0x001: case 0x009: case 0x021: case 0x029: case 0x031: case 0x039:
@@ -1805,6 +1809,15 @@ static bool Native(struct Em *e, bool *ends) {
       }
       return true;
     case 0x081: case 0x083:  // alu Ev, imm
+      if (NEWOPS && IsPlain(rde) && (ModrmReg(rde) == 2 || ModrmReg(rde) == 3)) {  // adc, sbb
+        ReadEv(e, lg);
+        Set(e, L_X);
+        I64(e, lg == 2 ? (i64)(u32)e->uimm0 : (i64)e->uimm0);
+        Set(e, L_Y);
+        AdcSbb(e, ModrmReg(rde) == 3, lg);
+        WriteEv(e, lg, L_Z);
+        return true;
+      }
       if (!IsPlain(rde) || !IsAluOk(alu = ModrmReg(rde))) return false;
       ReadEv(e, lg);
       Set(e, L_X);
@@ -1839,6 +1852,68 @@ static bool Native(struct Em *e, bool *ends) {
       MaskLg(e, 0);
       Set(e, L_X);
       Alu(e, alu, 0, RexrReg(rde));
+      return true;
+    case 0x1A4: case 0x1A5:  // shld Ev, Gv, imm8 / cl
+    case 0x1AC: case 0x1AD:  // shrd
+      if (!NEWOPS || !IsPlain(rde)) return false;
+      if (op & 1) {
+        LoadReg(e, 1), I64(e, lg == 3 ? 63 : 31), Op(e, 0x83), Set(e, L_Y);
+        Get(e, L_Y), Op(e, 0x50);  // count 0: the handler (nothing changes)
+        If(e, 0x40);
+        Fallback(e, false);
+        Else(e);
+      } else {
+        if (!(e->uimm0 & (lg == 3 ? 63 : 31))) return false;
+        I64(e, e->uimm0 & (lg == 3 ? 63 : 31)), Set(e, L_Y);
+      }
+      ReadEv(e, lg);
+      Set(e, L_X);
+      LoadReg(e, RexrReg(rde));
+      if (lg == 2) Mask32(e);
+      Set(e, L_A);
+      if (lg == 2) {
+        if (op & 8) {  // ((y << 32 | x) >> c) & mask
+          Get(e, L_A), I64(e, 32), Op(e, 0x86), Get(e, L_X), Op(e, 0x84);
+          Get(e, L_Y), Op(e, 0x88), Mask32(e);
+        } else {       // (x << 32 | y) << c >> 32
+          Get(e, L_X), I64(e, 32), Op(e, 0x86), Get(e, L_A), Op(e, 0x84);
+          Get(e, L_Y), Op(e, 0x86), I64(e, 32), Op(e, 0x88);
+        }
+      } else if (op & 8) {  // x >> c | y << (64 - c)
+        Get(e, L_X), Get(e, L_Y), Op(e, 0x88);
+        Get(e, L_A), I64(e, 64), Get(e, L_Y), Op(e, 0x7d), Op(e, 0x86), Op(e, 0x84);
+      } else {              // x << c | y >> (64 - c)
+        Get(e, L_X), Get(e, L_Y), Op(e, 0x86);
+        Get(e, L_A), I64(e, 64), Get(e, L_Y), Op(e, 0x7d), Op(e, 0x88), Op(e, 0x84);
+      }
+      Set(e, L_Z);
+      if (NeedFlags(e)) EmitShiftFlags(e, (op & 8) ? 5 : 4, 8 << lg, true);
+      WriteEv(e, lg, L_Z);
+      if (op & 1) End(e);
+      return true;
+    case 0x1A3: case 0x1AB: case 0x1B3: case 0x1BB:  // bt/bts/btr/btc Ev, Gv (register Ev)
+    case 0x1BA:                                      // bt/bts/btr/btc Ev, imm8
+      if (!NEWOPS || !IsPlain(rde)) return false;
+      alu = op == 0x1BA ? ModrmReg(rde) : (Opcode(rde) & 070) >> 3;
+      if (alu < 4 || (op != 0x1BA && !IsModrmRegister(rde))) return false;
+      if (op == 0x1BA) {
+        I64(e, e->uimm0 & (lg == 3 ? 63 : 31));
+      } else {
+        LoadReg(e, RexrReg(rde)), I64(e, lg == 3 ? 63 : 31), Op(e, 0x83);
+      }
+      Set(e, L_Y);
+      ReadEv(e, lg);
+      Set(e, L_X);
+      Get(e, L_M);  // CF = the bit; the rest of the flags stay
+      Get(e, L_M), Mem(e, 0x28, 2, kOffFlags), I32(e, ~CF), Op(e, 0x71);
+      Get(e, L_X), Get(e, L_Y), Op(e, 0x88), Op(e, 0xa7), I32(e, 1), Op(e, 0x71), Op(e, 0x72);
+      Mem(e, 0x36, 2, kOffFlags);
+      if (alu == 4) return true;
+      Get(e, L_X), I64(e, 1), Get(e, L_Y), Op(e, 0x86);
+      if (alu == 6) I64(e, -1), Op(e, 0x85);
+      Op(e, alu == 5 ? 0x84 : alu == 6 ? 0x83 : 0x85);
+      Set(e, L_Z);
+      WriteEv(e, lg, L_Z);
       return true;
     case 0x1BC:  // bsf Gv, Ev (as Blink: ZF = !src, dst = src ? index : 0)
     case 0x1BD:  // bsr
@@ -2148,13 +2223,15 @@ static bool Native(struct Em *e, bool *ends) {
       Set(e, L_Z);
       StoreRegFrom(e, RexrReg(rde), L_Z);
       return true;
+    case 0x0D1:  // shl/shr/sar/rol/ror Ev, 1
     case 0x0C1:  // shl/shr/sar/rol/ror Ev, imm8 (rotate flags left to the handler)
-      if (!IsPlain(rde)) return false;
+      if (!IsPlain(rde) || (op == 0x0D1 && !NEWOPS)) return false;
       alu = ModrmReg(rde);
+      cnt = op == 0x0D1 ? 1 : e->uimm0;
       if (NeedFlags(e) && (!NEWOPS || alu <= 1)) return false;
       if (alu <= 1) {
-        if (!(e->uimm0 & (lg == 3 ? 63 : 31))) return false;
-        I64(e, e->uimm0 & (lg == 3 ? 63 : 31));
+        if (!(cnt & (lg == 3 ? 63 : 31))) return false;
+        I64(e, cnt & (lg == 3 ? 63 : 31));
         Set(e, L_Y);
         ReadEv(e, lg);
         Rotate(e, lg, alu, L_Y);
@@ -2162,18 +2239,18 @@ static bool Native(struct Em *e, bool *ends) {
         return true;
       }
       if (alu != 4 && alu != 5 && alu != 7) return false;
-      if (!(e->uimm0 & (lg == 3 ? 63 : 31))) return false;
+      if (!(cnt & (lg == 3 ? 63 : 31))) return false;
       ReadEv(e, lg);
       Set(e, L_X);
       Get(e, L_X);
       if (alu == 7 && lg == 2) Op(e, 0xa7), Op(e, 0xac);  // sar: sign-extend first
-      I64(e, e->uimm0 & (lg == 3 ? 63 : 31));
+      I64(e, cnt & (lg == 3 ? 63 : 31));
       Op(e, alu == 4 ? 0x86 : alu == 5 ? 0x88 : 0x87);
       if (lg == 2) Mask32(e);
       Set(e, L_Z);
       if (NeedFlags(e)) {
-        I64(e, e->uimm0 & (lg == 3 ? 63 : 31)), Set(e, L_Y);
-        EmitShiftFlags(e, alu, 8 << lg);
+        I64(e, cnt & (lg == 3 ? 63 : 31)), Set(e, L_Y);
+        EmitShiftFlags(e, alu, 8 << lg, false);
       }
       WriteEv(e, lg, L_Z);
       return true;
@@ -2293,7 +2370,7 @@ static bool Native(struct Em *e, bool *ends) {
         Op(e, alu == 4 ? 0x86 : alu == 5 ? 0x88 : 0x87);
         if (lg == 2) Mask32(e);
         Set(e, L_Z);
-        if (NeedFlags(e)) EmitShiftFlags(e, alu, 8 << lg);
+        if (NeedFlags(e)) EmitShiftFlags(e, alu, 8 << lg, false);
       }
       WriteEv(e, lg, L_Z);
       End(e);
