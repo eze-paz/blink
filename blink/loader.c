@@ -689,6 +689,9 @@ static bool IsApeBinary(const char *path) {
          !memcmp(buf, "jartsr='", 8);
 }
 
+char *g_guest_cmdline;
+size_t g_guest_cmdline_len;
+
 void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
                  char **vars, const char *biosprog) {
   int fd;
@@ -813,6 +816,20 @@ error: unsupported executable; we need:\n\
     }
     m->system->loaded = true;  // in case rwx stack is smc write-protected :'(
     LoadArgv(m, execfn, prog, args, vars, elf->rng);
+    {
+      size_t i, n = 0;
+      char *p;
+      for (i = 0; args && args[i]; ++i) n += strlen(args[i]) + 1;
+      if ((p = (char *)malloc(n + 1))) {
+        for (n = 0, i = 0; args && args[i]; ++i) {
+          memcpy(p + n, args[i], strlen(args[i]) + 1);
+          n += strlen(args[i]) + 1;
+        }
+        free(g_guest_cmdline);
+        g_guest_cmdline = p;
+        g_guest_cmdline_len = n;
+      }
+    }
   }
   pagesize = FLAG_pagesize;
   pagesize = MAX(4096, pagesize);

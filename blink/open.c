@@ -131,12 +131,18 @@ static bool IsOwnProcFile(const char *path, const char *name) {
   return !strcmp(path, pp);
 }
 
-static int OpenProcMaps(struct Machine *m, int sysflags, int lim) {
+static int OpenProcMaps(struct Machine *m, int sysflags, int lim, bool cmdline) {
   int fildes;
   size_t len, i;
   ssize_t k;
   char *data, tmpl[] = "/tmp/.blink-maps-XXXXXX";
-  if (!(data = FormatProcMaps(m, &len))) return enomem();
+  if (cmdline) {
+    len = g_guest_cmdline_len;
+    if (!(data = (char *)malloc(len + 1))) return enomem();
+    if (len) memcpy(data, g_guest_cmdline, len);
+  } else if (!(data = FormatProcMaps(m, &len))) {
+    return enomem();
+  }
   if ((fildes = mkstemp(tmpl)) == -1) {
     free(data);
     return -1;
@@ -180,7 +186,8 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
     const char *ep = eb ? GuestExePath(m, path, eb, PATH_MAX) : 0;
     if (ep) path = ep;
   }
-  if (IsOwnProcFile(path, "maps")) return OpenProcMaps(m, sysflags, lim);
+  if (IsOwnProcFile(path, "maps")) return OpenProcMaps(m, sysflags, lim, false);
+  if (g_guest_cmdline && IsOwnProcFile(path, "cmdline")) return OpenProcMaps(m, sysflags, lim, true);
   RESTARTABLE(fildes = VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));
   if (fildes != -1) {
     if (fildes >= lim) {

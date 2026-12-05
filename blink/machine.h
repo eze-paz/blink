@@ -498,6 +498,8 @@ bool CheckMemoryInvariants(struct System *) nosideeffect dontdiscard;
 i64 ReserveVirtual(struct System *, i64, i64, u64, int, i64, bool, bool);
 char *FormatPml4t(struct Machine *);
 char *FormatProcMaps(struct Machine *, size_t *);
+extern char *g_guest_cmdline;
+extern size_t g_guest_cmdline_len;
 i64 FindVirtual(struct System *, i64, i64);
 int FreeVirtual(struct System *, i64, i64);
 void CleanseMemory(struct System *, size_t);
