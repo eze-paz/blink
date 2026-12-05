@@ -292,6 +292,14 @@ int OverlaysOpen(int dirfd, const char *path, int flags, int mode) {
     }
   }
   unassert(err != -1);
+  if (err == ENOENT && !strncmp(path, "/proc/self/fd/", 14) && path[14] >= '0' &&
+      path[14] <= '9') {
+    // no /proc/self/fd here (walios): reopening an fd by that path = a dup of it
+    // (fexecve of a memfd: lxc re-executes itself that way)
+    if ((fd = fcntl(atoi(path + 14), (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 0)) != -1) {
+      return fd;
+    }
+  }
   errno = err;
   return -1;
 }

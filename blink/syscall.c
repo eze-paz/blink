@@ -396,7 +396,10 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
       m->system->exitcode = rc;
       HaltMachine(m, kMachineExitTrap);
     }
-    FreeMachine(m);
+    // the process is ending: freeing its memory only matters for leak checkers, and when a
+    // thread could not be stopped (walios: no per-thread signals) it still holds page locks
+    // and FreeVirtual's WaitForPageToNotBeLocked asserted -- an abort (wasm trap) at exit
+    if (!m->system->machines || !dll_next(m->system->machines, dll_first(m->system->machines))) FreeMachine(m);
 #ifdef HAVE_JIT
     ShutdownJit();
 #endif
