@@ -39,6 +39,7 @@
 #include <string.h>
 
 #include "blink/assert.h"
+#include "blink/atomic.h"
 #include "blink/blockcache.h"
 #include "blink/endian.h"
 #include "blink/flags.h"
@@ -237,7 +238,7 @@ static void Mem(struct Em *e, u8 op, u32 align, u32 off) {
 // Generated modules import these four blink.wasm functions (func indices 0-3) rather
 // than blink.wasm's table: V8 keeps every instance that imports a table alive for as
 // long as the table lives, so table-importing modules could never be freed.
-enum { F_OP, F_LOAD, F_STORE, F_STASH, F_TOUCH, F_IMPORTS };
+enum { F_OP, F_LOAD, F_STORE, F_STASH, F_TOUCH, F_NEXT, F_IMPORTS };
 static void Call(struct Em *e, u32 f) {
   WB(e->c, 0x10), WUleb(e->c, f);
 }
@@ -652,6 +653,17 @@ static void AttnCond(struct Em *e) {
   Get(e, L_M), Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated)), Op(e, 0x72);
 }
 
+// leave with m->ip set: tail-call walijit_next, which goes straight on to the
+// translated block at m->ip when there is one (else back to the dispatcher)
+static void Chain(struct Em *e) {
+#ifdef BLINK_JITCHAIN
+  Get(e, L_M);
+  WB(e->c, 0x12), WUleb(e->c, F_NEXT);  // return_call
+#else
+  Op(e, 0x0f);
+#endif
+}
+
 static int RegionIndex(struct Em *e, u64 pc) {
   unsigned i;
   for (i = 0; i < e->rg->nb; ++i) {
@@ -696,7 +708,7 @@ static void Exit(struct Em *e, i64 rel) {
   }
   Stat(e, ((e->j->pc + rel) ^ e->j->pc) & -4096 ? JS_XPAGE : JS_XSAME);
   StoreIpRel(e, rel);
-  Op(e, 0x0f);
+  Chain(e);
 }
 
 // ret: if L_T is the return site of a call made in this region, jump there
@@ -1595,7 +1607,13 @@ static bool Native(struct Em *e, bool *ends) {
       Get(e, L_M);
       Get(e, L_T);
       Mem(e, 0x37, 3, kOffIp);
-      Op(e, 0x0f);
+#ifdef BLINK_JITCHAIN
+      I32(e, (i32)(uintptr_t)&e->bc->jdepth), Mem(e, 0x28, 2, 0);
+      If(e, 0x40);
+      Op(e, 0x0f);  // inside a direct call: back to the caller
+      End(e);
+#endif
+      Chain(e);
       *ends = true;
       return true;
     case 0x005: case 0x00D: case 0x025: case 0x02D: case 0x035: case 0x03D:
@@ -1783,7 +1801,7 @@ static bool Native(struct Em *e, bool *ends) {
           Get(e, L_M);
           Get(e, L_Y);
           Mem(e, 0x37, 3, kOffIp);
-          Op(e, 0x0f);
+          Chain(e);
           *ends = true;
           return true;
         case 6:  // push Eq
@@ -2018,11 +2036,13 @@ static const u8 kModHead[] = {
     0x60, 0x03, 0x7f, 0x7e, 0x7f, 0x01, 0x7e,        //
     0x60, 0x04, 0x7f, 0x7e, 0x7f, 0x7e, 0x00,        //
     // imports: e.m shared memory (max 65536 pages); functions e.o (walijit_op),
-    // e.l (JitLoad), e.s (JitStore), e.c (walijit_stash), e.f (walijit_touch)
-    0x02, 0x29, 0x06, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
+    // e.l (JitLoad), e.s (JitStore), e.c (walijit_stash), e.f (walijit_touch),
+    // e.n (walijit_next)
+    0x02, 0x2f, 0x07, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
     0x04, 0x01, 0x65, 0x01, 0x6f, 0x00, 0x01, 0x01, 0x65, 0x01, 0x6c, 0x00,
     0x02, 0x01, 0x65, 0x01, 0x73, 0x00, 0x03, 0x01, 0x65, 0x01, 0x63, 0x00,
-    0x00, 0x01, 0x65, 0x01, 0x66, 0x00, 0x02,
+    0x00, 0x01, 0x65, 0x01, 0x66, 0x00, 0x02, 0x01, 0x65, 0x01, 0x6e, 0x00,
+    0x00,
 };
 
 static void Section(struct Wbuf *mod, u8 id, struct Wbuf *body) {
@@ -2150,6 +2170,24 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
 
 struct JitEntry *JitEntryFor(struct BlockCache *bc, u64 pc) {
   return bc->jit + ((pc ^ (pc >> 13)) & (BLINK_JIT_ENTRIES - 1));
+}
+
+// generated code leaves through here (Chain): run the translated block at m->ip as a
+// tail call, so translated code goes on without the dispatcher; return to it when
+// there is none or something needs it (signal, code or page-table change)
+__attribute__((export_name("walijit_next"))) void WalijitNext(struct Machine *m) {
+#if defined(BLINK_JITCHAIN) && defined(__wasm_tail_call__)
+  struct BlockCache *bc = m->bcache;
+  u64 pc = m->cs.base + m->ip;
+  struct JitEntry *j = JitEntryFor(bc, pc);
+  if (j->pc == pc && j->slot > 0 && j->gen == bc->gen && j->jgen == bc->jgen &&
+      !atomic_load_explicit(&m->attention, memory_order_relaxed) &&
+      !atomic_load_explicit(&m->opcache->invalidated, memory_order_relaxed) &&
+      !atomic_load_explicit(&m->invalidated, memory_order_relaxed)) {
+    JITSTAT(bc, JS_CHAIN, 1);
+    __attribute__((musttail)) return ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
+  }
+#endif
 }
 
 // static successors of a block: jcc/jmp/call targets and the fall-through
