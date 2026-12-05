@@ -238,7 +238,7 @@ static void Mem(struct Em *e, u8 op, u32 align, u32 off) {
 // Generated modules import these four blink.wasm functions (func indices 0-3) rather
 // than blink.wasm's table: V8 keeps every instance that imports a table alive for as
 // long as the table lives, so table-importing modules could never be freed.
-enum { F_OP, F_LOAD, F_STORE, F_STASH, F_TOUCH, F_IMPORTS };
+enum { F_OP, F_LOAD, F_STORE, F_STASH, F_TOUCH, F_JUMP, F_IMPORTS };
 static _Thread_local unsigned g_nfun;  // functions of the module being built (next = F_IMPORTS + g_nfun)
 static void Call(struct Em *e, u32 f) {
   WB(e->c, 0x10), WUleb(e->c, f);
@@ -2031,20 +2031,22 @@ static const u8 kModHead[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,  // magic, version
     // types: (i32)->(), (i32 i64 i64 i64 i32)->(), (i32 i64 i32)->i64,
     // (i32 i64 i32 i64)->()
-    0x01, 0x1b, 0x04,                                //
+    0x01, 0x20, 0x05,                                //
     0x60, 0x01, 0x7f, 0x00,                          //
     0x60, 0x05, 0x7f, 0x7e, 0x7e, 0x7e, 0x7f, 0x00,  //
     0x60, 0x03, 0x7f, 0x7e, 0x7f, 0x01, 0x7e,        //
     0x60, 0x04, 0x7f, 0x7e, 0x7f, 0x7e, 0x00,        //
+    0x60, 0x02, 0x7f, 0x7f, 0x00,                    // (i32 i32)->()
     // imports: e.m shared memory (max 65536 pages); functions e.o (walijit_op),
     // e.l (JitLoad), e.s (JitStore), e.c (walijit_stash), e.f (walijit_touch);
-    // e.t blink.wasm's function table (-DBLINK_JITCHAIN only, see kTableImport)
-    0x02, 0x29, 0x06, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
+    // e.j (m, slot): the host's one table-importing module, return_call_indirect slot
+    // (modules don't import the table: V8 then keeps them all, and instantiates slowly)
+    0x02, 0x2f, 0x07, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
     0x04, 0x01, 0x65, 0x01, 0x6f, 0x00, 0x01, 0x01, 0x65, 0x01, 0x6c, 0x00,
     0x02, 0x01, 0x65, 0x01, 0x73, 0x00, 0x03, 0x01, 0x65, 0x01, 0x63, 0x00,
-    0x00, 0x01, 0x65, 0x01, 0x66, 0x00, 0x02,
+    0x00, 0x01, 0x65, 0x01, 0x66, 0x00, 0x02, 0x01, 0x65, 0x01, 0x6a, 0x00,
+    0x04,
 };
-static const u8 kTableImport[] = {0x01, 0x65, 0x01, 0x74, 0x01, 0x70, 0x00, 0x00};
 
 static void Section(struct Wbuf *mod, u8 id, struct Wbuf *body) {
   WB(mod, id);
@@ -2077,7 +2079,7 @@ static void EmitNext(struct BlockCache *bc, struct Wbuf *c) {
   Stat(&e, JS_CHAIN);
   Get(&e, L_M);
   Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, slot));
-  WB(c, 0x13), WUleb(c, T_BLOCK), WB(c, 0);  // return_call_indirect
+  WB(c, 0x12), WUleb(c, F_JUMP);  // return_call e.j
   End(&e);
   End(&e);  // function
 }
@@ -2098,14 +2100,6 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry
   mod.n = sec.n = code.n = 0;
   WBytes(&mod, kModHead, sizeof(kModHead));
 #ifdef BLINK_JITCHAIN
-  {  // one more import: rewrite the import section's size and count
-    u32 at = sizeof(kModHead) - 0x29 - 1;  // the section's size byte
-    mod.n = at;
-    WB(&mod, 0x29 + sizeof(kTableImport));
-    WB(&mod, 7);
-    WBytes(&mod, kModHead + at + 2, 0x29 - 1);
-    WBytes(&mod, kTableImport, sizeof(kTableImport));
-  }
   WUleb(&sec, n + 1);  // functions (+ next)
   for (i = 0; i <= n; ++i) WB(&sec, T_BLOCK);
 #else
