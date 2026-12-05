@@ -5387,8 +5387,9 @@ static i32 SysMemfdCreate(struct Machine *m, i64 nameaddr, u32 flags) {
   if (flags & ~3u) { LOGF("unsupported %s flags: %#x", "memfd_create", flags); return einval(); }
   if (flags & 1) oflags |= O_CLOEXEC;   // MFD_CLOEXEC; MFD_ALLOW_SEALING (2): seals are not enforced
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
-  if ((fildes = mkostemp(tmpl, oflags)) != -1) {
+  if ((fildes = mkstemp(tmpl)) != -1) {
     unlink(tmpl);
+    if (oflags & O_CLOEXEC) fcntl(fildes, F_SETFD, FD_CLOEXEC);
     if (fildes >= lim) {
       close(fildes);
       fildes = emfile();
