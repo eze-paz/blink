@@ -111,6 +111,7 @@ static i32 SysMemfdCreate(struct Machine *m, i64 nameaddr, u32 flags) {
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   if ((fildes = mkstemp(tmpl)) != -1) {
     unlink(tmpl);
+    fchmod(fildes, 0777);  // a memfd is 0777 (fexecve of it needs the x bit)
     if (oflags & O_CLOEXEC) fcntl(fildes, F_SETFD, FD_CLOEXEC);
     if (fildes >= lim) {
       close(fildes);
@@ -399,7 +400,7 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
     // the process is ending: freeing its memory only matters for leak checkers, and when a
     // thread could not be stopped (walios: no per-thread signals) it still holds page locks
     // and FreeVirtual's WaitForPageToNotBeLocked asserted -- an abort (wasm trap) at exit
-    if (!m->system->machines || !dll_next(m->system->machines, dll_first(m->system->machines))) FreeMachine(m);
+    // (so: no FreeMachine here at all; exit() below ends the process)
 #ifdef HAVE_JIT
     ShutdownJit();
 #endif
