@@ -238,7 +238,8 @@ static void Mem(struct Em *e, u8 op, u32 align, u32 off) {
 // Generated modules import these four blink.wasm functions (func indices 0-3) rather
 // than blink.wasm's table: V8 keeps every instance that imports a table alive for as
 // long as the table lives, so table-importing modules could never be freed.
-enum { F_OP, F_LOAD, F_STORE, F_STASH, F_TOUCH, F_NEXT, F_IMPORTS };
+enum { F_OP, F_LOAD, F_STORE, F_STASH, F_TOUCH, F_IMPORTS };
+static _Thread_local unsigned g_nfun;  // functions of the module being built (next = F_IMPORTS + g_nfun)
 static void Call(struct Em *e, u32 f) {
   WB(e->c, 0x10), WUleb(e->c, f);
 }
@@ -653,12 +654,12 @@ static void AttnCond(struct Em *e) {
   Get(e, L_M), Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated)), Op(e, 0x72);
 }
 
-// leave with m->ip set: tail-call walijit_next, which goes straight on to the
+// leave with m->ip set: tail-call the module's next function, which goes straight on to the
 // translated block at m->ip when there is one (else back to the dispatcher)
 static void Chain(struct Em *e) {
 #ifdef BLINK_JITCHAIN
   Get(e, L_M);
-  WB(e->c, 0x12), WUleb(e->c, F_NEXT);  // return_call
+  WB(e->c, 0x12), WUleb(e->c, F_IMPORTS + g_nfun);  // return_call next
 #else
   Op(e, 0x0f);
 #endif
@@ -2036,14 +2037,14 @@ static const u8 kModHead[] = {
     0x60, 0x03, 0x7f, 0x7e, 0x7f, 0x01, 0x7e,        //
     0x60, 0x04, 0x7f, 0x7e, 0x7f, 0x7e, 0x00,        //
     // imports: e.m shared memory (max 65536 pages); functions e.o (walijit_op),
-    // e.l (JitLoad), e.s (JitStore), e.c (walijit_stash), e.f (walijit_touch),
-    // e.n (walijit_next)
-    0x02, 0x2f, 0x07, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
+    // e.l (JitLoad), e.s (JitStore), e.c (walijit_stash), e.f (walijit_touch);
+    // e.t blink.wasm's function table (-DBLINK_JITCHAIN only, see kTableImport)
+    0x02, 0x29, 0x06, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x00, 0x80, 0x80,
     0x04, 0x01, 0x65, 0x01, 0x6f, 0x00, 0x01, 0x01, 0x65, 0x01, 0x6c, 0x00,
     0x02, 0x01, 0x65, 0x01, 0x73, 0x00, 0x03, 0x01, 0x65, 0x01, 0x63, 0x00,
-    0x00, 0x01, 0x65, 0x01, 0x66, 0x00, 0x02, 0x01, 0x65, 0x01, 0x6e, 0x00,
-    0x00,
+    0x00, 0x01, 0x65, 0x01, 0x66, 0x00, 0x02,
 };
+static const u8 kTableImport[] = {0x01, 0x65, 0x01, 0x74, 0x01, 0x70, 0x00, 0x00};
 
 static void Section(struct Wbuf *mod, u8 id, struct Wbuf *body) {
   WB(mod, id);
@@ -2051,6 +2052,36 @@ static void Section(struct Wbuf *mod, u8 id, struct Wbuf *body) {
   WBytes(mod, body->p, body->n);
   body->n = 0;
 }
+
+#ifdef BLINK_JITCHAIN
+// the module's last function: run the translated block at m->ip (a tail call through
+// blink.wasm's table) when it is live and nothing needs the dispatcher, else return
+static void EmitNext(struct BlockCache *bc, struct Wbuf *c) {
+  struct Em e = {c, 0, bc, 0};
+  enum { NX_PC = 1, NX_J = 2 };
+  WB(c, 2), WB(c, 1), WB(c, 0x7e), WB(c, 1), WB(c, 0x7f);  // locals: i64 pc, i32 j
+  Get(&e, L_M), Mem(&e, 0x29, 3, kOffIp), Set(&e, NX_PC);
+  I32(&e, (i32)(uintptr_t)bc->jit);
+  Get(&e, NX_PC), Get(&e, NX_PC), I64(&e, 13), Op(&e, 0x88), Op(&e, 0x85);  // shr_u, xor
+  Op(&e, 0xa7), I32(&e, BLINK_JIT_ENTRIES - 1), Op(&e, 0x71);
+  I32(&e, sizeof(struct JitEntry)), Op(&e, 0x6c), Op(&e, 0x6a), Set(&e, NX_J);
+  Get(&e, NX_J), Mem(&e, 0x29, 3, offsetof(struct JitEntry, pc)), Get(&e, NX_PC), Op(&e, 0x51);
+  Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, gen));
+  I32(&e, (i32)(uintptr_t)&bc->gen), Mem(&e, 0x28, 2, 0), Op(&e, 0x46), Op(&e, 0x71);
+  Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, jgen));
+  I32(&e, (i32)(uintptr_t)&bc->jgen), Mem(&e, 0x28, 2, 0), Op(&e, 0x46), Op(&e, 0x71);
+  Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, slot)), I32(&e, 0), Op(&e, 0x4a);
+  Op(&e, 0x71);  // slot > 0
+  AttnCond(&e), Op(&e, 0x45), Op(&e, 0x71);
+  If(&e, 0x40);
+  Stat(&e, JS_CHAIN);
+  Get(&e, L_M);
+  Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, slot));
+  WB(c, 0x13), WUleb(c, T_BLOCK), WB(c, 0);  // return_call_indirect
+  End(&e);
+  End(&e);  // function
+}
+#endif
 
 static bool IsLiveQueued(struct BlockCache *bc, struct JitEntry *j) {
   return j->queued && j->gen == bc->gen && j->pc != (u64)-1;
@@ -2063,10 +2094,24 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry
   unsigned i, k;
   char name[12];
   if (!LinkBuild(q, n)) return -1;
+  g_nfun = n;
   mod.n = sec.n = code.n = 0;
   WBytes(&mod, kModHead, sizeof(kModHead));
+#ifdef BLINK_JITCHAIN
+  {  // one more import: rewrite the import section's size and count
+    u32 at = sizeof(kModHead) - 0x29 - 1;  // the section's size byte
+    mod.n = at;
+    WB(&mod, 0x29 + sizeof(kTableImport));
+    WB(&mod, 7);
+    WBytes(&mod, kModHead + at + 2, 0x29 - 1);
+    WBytes(&mod, kTableImport, sizeof(kTableImport));
+  }
+  WUleb(&sec, n + 1);  // functions (+ next)
+  for (i = 0; i <= n; ++i) WB(&sec, T_BLOCK);
+#else
   WUleb(&sec, n);  // functions
   for (i = 0; i < n; ++i) WB(&sec, T_BLOCK);
+#endif
   Section(&mod, 3, &sec);
   WUleb(&sec, n);  // exports "0".."n-1"
   for (i = 0; i < n; ++i) {
@@ -2077,13 +2122,23 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry
     WUleb(&sec, F_IMPORTS + i);
   }
   Section(&mod, 7, &sec);
+#ifdef BLINK_JITCHAIN
+  WUleb(&code, n + 1);
+#else
   WUleb(&code, n);
+#endif
   for (i = 0; i < n; ++i) {
     body.n = 0;
     TranslateRegion(m, bc, q[i], &body);
     WUleb(&code, body.n);
     WBytes(&code, body.p, body.n);
   }
+#ifdef BLINK_JITCHAIN
+  body.n = 0;
+  EmitNext(bc, &body);
+  WUleb(&code, body.n);
+  WBytes(&code, body.p, body.n);
+#endif
   Section(&mod, 10, &code);
   for (i = 0; i <= g_link.mask; ++i) g_link.pc[i] = (u64)-1;  // no links outside a build
   return WalijitCompile(mod.p, mod.n, n, base);
@@ -2172,23 +2227,7 @@ struct JitEntry *JitEntryFor(struct BlockCache *bc, u64 pc) {
   return bc->jit + ((pc ^ (pc >> 13)) & (BLINK_JIT_ENTRIES - 1));
 }
 
-// generated code leaves through here (Chain): run the translated block at m->ip as a
-// tail call, so translated code goes on without the dispatcher; return to it when
-// there is none or something needs it (signal, code or page-table change)
-__attribute__((export_name("walijit_next"))) void WalijitNext(struct Machine *m) {
-#if defined(BLINK_JITCHAIN) && defined(__wasm_tail_call__)
-  struct BlockCache *bc = m->bcache;
-  u64 pc = m->cs.base + m->ip;
-  struct JitEntry *j = JitEntryFor(bc, pc);
-  if (j->pc == pc && j->slot > 0 && j->gen == bc->gen && j->jgen == bc->jgen &&
-      !atomic_load_explicit(&m->attention, memory_order_relaxed) &&
-      !atomic_load_explicit(&m->opcache->invalidated, memory_order_relaxed) &&
-      !atomic_load_explicit(&m->invalidated, memory_order_relaxed)) {
-    JITSTAT(bc, JS_CHAIN, 1);
-    __attribute__((musttail)) return ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
-  }
-#endif
-}
+
 
 // static successors of a block: jcc/jmp/call targets and the fall-through
 static unsigned Successors(struct Block *b, u64 *out) {
