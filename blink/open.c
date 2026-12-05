@@ -17,6 +17,8 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <errno.h>
+#include <limits.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,6 +106,20 @@ static int SysTmpfile(struct Machine *m, i32 dirfildes, i64 pathaddr,
   return fildes;
 }
 
+// /proc/self/exe and /proc/<pid>/exe name the program blink runs, as on Linux,
+// not the emulator. Returns 0 if path is not one of those.
+const char *GuestExePath(struct Machine *m, const char *path, char *buf, size_t n) {
+  char pp[40];
+  const char *p = m->system->elf.execfn ? m->system->elf.execfn : m->system->elf.prog;
+  snprintf(pp, sizeof(pp), "/proc/%d/exe", (int)getpid());
+  if (!path || !p || (strcmp(path, "/proc/self/exe") && strcmp(path, pp) &&
+                      strcmp(path, "/proc/thread-self/exe"))) return 0;
+  if (p[0] == '/') { snprintf(buf, n, "%s", p); return buf; }
+  if (!getcwd(buf, n)) return 0;
+  snprintf(buf + strlen(buf), n - strlen(buf), "/%s", p);
+  return buf;
+}
+
 int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
               i32 mode) {
   int lim;
@@ -121,6 +137,11 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
   if ((sysflags = XlatOpenFlags(oflags)) == -1) return -1;
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   if (!(path = LoadStr(m, pathaddr))) return -1;
+  {
+    char *eb = (char *)AddToFreeList(m, malloc(PATH_MAX));
+    const char *ep = eb ? GuestExePath(m, path, eb, PATH_MAX) : 0;
+    if (ep) path = ep;
+  }
   RESTARTABLE(fildes = VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));
   if (fildes != -1) {
     if (fildes >= lim) {

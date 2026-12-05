@@ -532,6 +532,9 @@ int XlatSocketFamily(int x) {
     XLAT(AF_UNIX_LINUX, AF_UNIX);
     XLAT(AF_INET_LINUX, AF_INET);
     XLAT(AF_INET6_LINUX, AF_INET6);
+#ifdef __linux__
+    XLAT(AF_NETLINK_LINUX, AF_NETLINK);
+#endif
     default:
       LOGF("%s %d not supported yet", "socket family", x);
       errno = ENOPROTOOPT;
@@ -544,6 +547,9 @@ int UnXlatSocketFamily(int x) {
   if (x == AF_UNIX) return AF_UNIX_LINUX;
   if (x == AF_INET) return AF_INET_LINUX;
   if (x == AF_INET6) return AF_INET6_LINUX;
+#ifdef __linux__
+  if (x == AF_NETLINK) return AF_NETLINK_LINUX;
+#endif
   LOGF("don't know how to translate %s %d", "socket family", x);
   return x;
 }
@@ -1075,6 +1081,14 @@ int XlatSockaddrToHost(struct sockaddr_storage *dst,
       memcpy(&dst_in->sin6_addr, src_in->addr, 16);
       return sizeof(struct sockaddr_in6);
     }
+#ifdef __linux__
+    case AF_NETLINK_LINUX:
+      if (srclen < 12) return einval();
+      memset(dst, 0, sizeof(*dst));
+      memcpy(dst, src, 12);
+      dst->ss_family = AF_NETLINK;
+      return 12;
+#endif
     default:
       LOGF("%s %d not supported yet", "socket family", Read16(src->family));
       errno = EAFNOSUPPORT;
@@ -1138,6 +1152,14 @@ int XlatSockaddrToLinux(struct sockaddr_storage_linux *dst,
     dst_in->port = src_in->sin6_port;
     memcpy(dst_in->addr, &src_in->sin6_addr, 16);
     return sizeof(struct sockaddr_in6_linux);
+#ifdef __linux__
+  } else if (src->sa_family == AF_NETLINK) {
+    if (srclen < 12) return einval();
+    memset(dst, 0, sizeof(*dst));
+    memcpy(dst, src, 12);
+    Write16(((u8 *)dst), AF_NETLINK_LINUX);
+    return 12;
+#endif
   } else {
     LOGF("%s %d not supported yet", "socket family", src->sa_family);
     errno = EAFNOSUPPORT;

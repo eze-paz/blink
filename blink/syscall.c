@@ -3339,6 +3339,15 @@ static ssize_t SysReadlinkat(struct Machine *m, int dirfd, i64 path,
   // implementations (e.g. Musl) consider it to be posixly incorrect.
   if (bufsiz <= 0) return einval();
   if (!(buf = (char *)AddToFreeList(m, malloc(bufsiz)))) return -1;
+  {
+    char *eb = (char *)AddToFreeList(m, malloc(PATH_MAX));
+    const char *ep = eb ? GuestExePath(m, LoadStr(m, path), eb, PATH_MAX) : 0;
+    if (ep) {
+      rc = MIN((ssize_t)strlen(ep), (ssize_t)bufsiz);
+      if (CopyToUserWrite(m, bufaddr, (void *)ep, rc) == -1) rc = -1;
+      return rc;
+    }
+  }
   if ((rc = VfsReadlink(GetDirFildes(dirfd), LoadStr(m, path), buf, bufsiz)) !=
       -1) {
     if (CopyToUserWrite(m, bufaddr, buf, rc) == -1) rc = -1;
@@ -5371,6 +5380,26 @@ static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
 static i32 SysEventfd(struct Machine *m, u32 initval) {
   return SysEventfd2(m, initval, 0);
 }
+static i32 SysMemfdCreate(struct Machine *m, i64 nameaddr, u32 flags) {
+  int lim, fildes, oflags = 0;
+  char tmpl[] = "/tmp/.blink-memfd-XXXXXX";
+  if (!LoadStr(m, nameaddr)) return -1;
+  if (flags & ~3u) { LOGF("unsupported %s flags: %#x", "memfd_create", flags); return einval(); }
+  if (flags & 1) oflags |= O_CLOEXEC;   // MFD_CLOEXEC; MFD_ALLOW_SEALING (2): seals are not enforced
+  if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
+  if ((fildes = mkostemp(tmpl, oflags)) != -1) {
+    unlink(tmpl);
+    if (fildes >= lim) {
+      close(fildes);
+      fildes = emfile();
+    } else {
+      LOCK(&m->system->fds.lock);
+      unassert(AddFd(&m->system->fds, fildes, O_RDWR | oflags));
+      UNLOCK(&m->system->fds.lock);
+    }
+  }
+  return fildes;
+}
 #endif
 
 static i32 SysEpollCreate(struct Machine *m, i32 size) {
@@ -5749,6 +5778,9 @@ void OpSyscall(P) {
     SYSCALL(5, 0x10F, "ppoll", SysPpoll, STRACE_5);
     SYSCALL(5, 0x13C, "renameat2", SysRenameat2, STRACE_RENAMEAT2);
     SYSCALL(3, 0x13E, "getrandom", SysGetrandom, STRACE_GETRANDOM);
+#ifdef __linux__
+    SYSCALL(2, 0x13F, "memfd_create", SysMemfdCreate, STRACE_2);
+#endif
     SYSCALL(5, 0x147, "preadv2", SysPreadv2, STRACE_PREADV2);
     SYSCALL(5, 0x148, "pwritev2", SysPwritev2, STRACE_PWRITEV2);
     SYSCALL(3, 0x1B4, "close_range", SysCloseRange, STRACE_3);
