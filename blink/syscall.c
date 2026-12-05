@@ -100,6 +100,31 @@
 #include <sched.h>
 #endif
 
+#ifdef __linux__
+// memfd_create: an unlinked host temp file (seals are not enforced)
+static i32 SysMemfdCreate(struct Machine *m, i64 nameaddr, u32 flags) {
+  int lim, fildes, oflags = 0;
+  char tmpl[] = "/tmp/.blink-memfd-XXXXXX";
+  if (!LoadStr(m, nameaddr)) return -1;
+  if (flags & ~3u) { LOGF("unsupported %s flags: %#x", "memfd_create", flags); return einval(); }
+  if (flags & 1) oflags |= O_CLOEXEC;   // MFD_CLOEXEC; MFD_ALLOW_SEALING (2): seals are not enforced
+  if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
+  if ((fildes = mkstemp(tmpl)) != -1) {
+    unlink(tmpl);
+    if (oflags & O_CLOEXEC) fcntl(fildes, F_SETFD, FD_CLOEXEC);
+    if (fildes >= lim) {
+      close(fildes);
+      fildes = emfile();
+    } else {
+      LOCK(&m->system->fds.lock);
+      unassert(AddFd(&m->system->fds, fildes, O_RDWR | oflags));
+      UNLOCK(&m->system->fds.lock);
+    }
+  }
+  return fildes;
+}
+#endif
+
 #ifdef HAVE_EPOLL_PWAIT1
 #include <sys/epoll.h>
 #endif
@@ -5379,27 +5404,6 @@ static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
 }
 static i32 SysEventfd(struct Machine *m, u32 initval) {
   return SysEventfd2(m, initval, 0);
-}
-static i32 SysMemfdCreate(struct Machine *m, i64 nameaddr, u32 flags) {
-  int lim, fildes, oflags = 0;
-  char tmpl[] = "/tmp/.blink-memfd-XXXXXX";
-  if (!LoadStr(m, nameaddr)) return -1;
-  if (flags & ~3u) { LOGF("unsupported %s flags: %#x", "memfd_create", flags); return einval(); }
-  if (flags & 1) oflags |= O_CLOEXEC;   // MFD_CLOEXEC; MFD_ALLOW_SEALING (2): seals are not enforced
-  if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
-  if ((fildes = mkstemp(tmpl)) != -1) {
-    unlink(tmpl);
-    if (oflags & O_CLOEXEC) fcntl(fildes, F_SETFD, FD_CLOEXEC);
-    if (fildes >= lim) {
-      close(fildes);
-      fildes = emfile();
-    } else {
-      LOCK(&m->system->fds.lock);
-      unassert(AddFd(&m->system->fds, fildes, O_RDWR | oflags));
-      UNLOCK(&m->system->fds.lock);
-    }
-  }
-  return fildes;
 }
 #endif
 
