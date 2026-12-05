@@ -120,6 +120,44 @@ const char *GuestExePath(struct Machine *m, const char *path, char *buf, size_t 
   return buf;
 }
 
+static bool IsOwnProcFile(const char *path, const char *name) {
+  char pp[48];
+  if (strncmp(path, "/proc/", 6)) return false;
+  snprintf(pp, sizeof(pp), "/proc/self/%s", name);
+  if (!strcmp(path, pp)) return true;
+  snprintf(pp, sizeof(pp), "/proc/thread-self/%s", name);
+  if (!strcmp(path, pp)) return true;
+  snprintf(pp, sizeof(pp), "/proc/%d/%s", (int)getpid(), name);
+  return !strcmp(path, pp);
+}
+
+static int OpenProcMaps(struct Machine *m, int sysflags, int lim) {
+  int fildes;
+  size_t len, i;
+  ssize_t k;
+  char *data, tmpl[] = "/tmp/.blink-maps-XXXXXX";
+  if (!(data = FormatProcMaps(m, &len))) return enomem();
+  if ((fildes = mkstemp(tmpl)) == -1) {
+    free(data);
+    return -1;
+  }
+  unlink(tmpl);
+  for (i = 0; i < len; i += k) {
+    if ((k = write(fildes, data + i, len - i)) <= 0) break;
+  }
+  free(data);
+  lseek(fildes, 0, SEEK_SET);
+  if (sysflags & O_CLOEXEC) fcntl(fildes, F_SETFD, FD_CLOEXEC);
+  if (fildes >= lim) {
+    close(fildes);
+    return emfile();
+  }
+  LOCK(&m->system->fds.lock);
+  unassert(AddFd(&m->system->fds, fildes, O_RDONLY | (sysflags & O_CLOEXEC)));
+  UNLOCK(&m->system->fds.lock);
+  return fildes;
+}
+
 int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
               i32 mode) {
   int lim;
@@ -142,6 +180,7 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
     const char *ep = eb ? GuestExePath(m, path, eb, PATH_MAX) : 0;
     if (ep) path = ep;
   }
+  if (IsOwnProcFile(path, "maps")) return OpenProcMaps(m, sysflags, lim);
   RESTARTABLE(fildes = VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));
   if (fildes != -1) {
     if (fildes >= lim) {

@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <inttypes.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -205,6 +206,83 @@ static void FormatPdeOrPte(struct Machine *m, struct MapMaker *u, u64 entry,
 
 static u8 *GetPt(struct Machine *m, u64 entry, bool is_cr3) {
   return GetPageAddress(m->system, entry, is_cr3);
+}
+
+struct ProcMaps {
+  char *b;
+  size_t n, c;
+  bool t;
+  i64 start;
+  u64 flags;
+  struct FileMap *fm;
+};
+
+static void ProcMapsAppend(struct ProcMaps *w, const char *fmt, ...) {
+  int k;
+  va_list va;
+  for (;;) {
+    va_start(va, fmt);
+    k = vsnprintf(w->b ? w->b + w->n : 0, w->b ? w->c - w->n : 0, fmt, va);
+    va_end(va);
+    if (k < 0) return;
+    if (w->b && w->n + k < w->c) {
+      w->n += k;
+      return;
+    }
+    w->c = (w->c + k + 1) * 2;
+    if (!(w->b = (char *)realloc(w->b, w->c))) return;
+  }
+}
+
+static void ProcMapsEnd(struct ProcMaps *w, i64 end) {
+  u64 off = 0;
+  if (!w->t) return;
+  w->t = false;
+  if (w->fm && w->fm->offset > 0) off = w->fm->offset + (w->start - w->fm->virt);
+  ProcMapsAppend(w, "%08" PRIx64 "-%08" PRIx64 " %c%c%cp %08" PRIx64 " 00:00 0", w->start,
+                 end, (w->flags & PAGE_U) ? 'r' : '-', (w->flags & PAGE_RW) ? 'w' : '-',
+                 (w->flags & PAGE_XD) ? '-' : 'x', off);
+  if (w->fm && w->fm->path) ProcMapsAppend(w, "                          %s", w->fm->path);
+  ProcMapsAppend(w, "\n");
+}
+
+static void ProcMapsWalk(struct Machine *m, struct ProcMaps *w, u64 table, bool is_cr3,
+                         int level, i64 base) {
+  int i;
+  u64 e, fl;
+  i64 addr;
+  struct FileMap *fm;
+  u8 *pt = GetPageAddress(m->system, table, is_cr3);
+  if (!pt) return;
+  for (i = 0; i < (level ? 512 : 256); ++i) {  // the lower half: user space
+    addr = base | ((i64)i << (39 - 9 * level));
+    e = LoadPte(pt + i * 8);
+    if (!(e & PAGE_V)) {
+      ProcMapsEnd(w, addr);
+    } else if (level == 3 || (e & PAGE_PS)) {
+      fm = GetFileMap(m->system, addr);
+      fl = e & (PAGE_U | PAGE_RW | PAGE_XD);
+      if (w->t && (w->flags != fl || w->fm != fm)) ProcMapsEnd(w, addr);
+      if (!w->t) {
+        w->t = true;
+        w->start = addr;
+        w->flags = fl;
+        w->fm = fm;
+      }
+    } else {
+      ProcMapsWalk(m, w, e, false, level + 1, addr);
+    }
+  }
+}
+
+// /proc/self/maps as Linux prints it, from the guest page table and the file maps
+char *FormatProcMaps(struct Machine *m, size_t *len) {
+  struct ProcMaps w = {0};
+  if (m->system->cr3) ProcMapsWalk(m, &w, m->system->cr3, true, 0, 0);
+  ProcMapsEnd(&w, (i64)1 << 47);
+  if (!w.b) ProcMapsAppend(&w, "%s", "");
+  *len = w.n;
+  return w.b;
 }
 
 char *FormatPml4t(struct Machine *m) {

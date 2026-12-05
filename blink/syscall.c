@@ -106,7 +106,7 @@ static i32 SysMemfdCreate(struct Machine *m, i64 nameaddr, u32 flags) {
   int lim, fildes, oflags = 0;
   char tmpl[] = "/tmp/.blink-memfd-XXXXXX";
   if (!LoadStr(m, nameaddr)) return -1;
-  if (flags & ~3u) { LOGF("unsupported %s flags: %#x", "memfd_create", flags); return einval(); }
+  if (flags & ~0x1fu) { LOGF("unsupported %s flags: %#x", "memfd_create", flags); return einval(); }
   if (flags & 1) oflags |= O_CLOEXEC;   // MFD_CLOEXEC; MFD_ALLOW_SEALING (2): seals are not enforced
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   if ((fildes = mkstemp(tmpl)) != -1) {
@@ -3298,6 +3298,10 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
     return SysDupf(m, fildes, arg, F_DUPFD_CLOEXEC);
   }
   if (!(fd = GetAndLockFd(m, fildes))) return -1;
+  if (cmd == 0x409) {  // F_ADD_SEALS: accepted, not enforced
+    UnlockFd(fd);
+    return 0;
+  }
   if (cmd == F_GETFD_LINUX) {
     rc = (fd->oflags & O_CLOEXEC) ? FD_CLOEXEC_LINUX : 0;
   } else if (cmd == F_GETFL_LINUX) {
@@ -3598,6 +3602,15 @@ static void ExecveBlink(struct Machine *m, char *prog, char **argv,
     sigfillset(&block);
     unassert(!pthread_sigmask(SIG_BLOCK, &block, &m->system->exec_sigmask));
     if (CanEmulateExecutable(m, &prog, &argv)) {
+      if (!strncmp(prog, "/proc/self/fd/", 14)) {
+        static char fdprog[32];
+        int nfd = fcntl(atoi(prog + 14), F_DUPFD, 64);
+        if (nfd != -1) {
+          snprintf(fdprog, sizeof(fdprog), "/proc/self/fd/%d", nfd);
+          if (execfn == prog || !strncmp(execfn, "/proc/self/fd/", 14)) execfn = fdprog;
+          prog = fdprog;
+        }
+      }
       // point of no return
       // prog/argv/envp are copied onto the freelist
       m->sysdepth = 0;
@@ -3621,6 +3634,32 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
   LOCK(&m->system->exec_lock);
   ExecveBlink(m, prog, argv, envp);
   SYS_LOGF("execve(%s)", prog);
+  VfsExecve(prog, argv, envp);
+  UNLOCK(&m->system->exec_lock);
+  return -1;
+}
+
+static int SysExecveat(struct Machine *m, i32 dirfd, i64 pa, i64 aa, i64 ea,
+                       i32 flags) {
+  char *path, *prog, **argv, **envp;
+  if (!(path = CopyStr(m, pa))) return -1;
+  if (flags & ~(0x1000 | 0x100)) return einval();  // AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW
+  if (!*path) {
+    if (!(flags & 0x1000)) return enoent();
+    if (!(prog = (char *)AddToFreeList(m, malloc(32)))) return -1;
+    snprintf(prog, 32, "/proc/self/fd/%d", dirfd);
+  } else if (path[0] == '/' || dirfd == AT_FDCWD_LINUX) {
+    prog = path;
+  } else {
+    const char *dir = GetDirFildesPath(m->system, dirfd);
+    if (!dir) return enotdir();
+    if (!(prog = (char *)AddToFreeList(m, malloc(strlen(dir) + strlen(path) + 2)))) return -1;
+    sprintf(prog, "%s/%s", dir, path);
+  }
+  if (!(argv = CopyStrList(m, aa))) return -1;
+  if (!(envp = CopyStrList(m, ea))) return -1;
+  LOCK(&m->system->exec_lock);
+  ExecveBlink(m, prog, argv, envp);
   VfsExecve(prog, argv, envp);
   UNLOCK(&m->system->exec_lock);
   return -1;
@@ -5786,6 +5825,7 @@ void OpSyscall(P) {
 #ifdef __linux__
     SYSCALL(2, 0x13F, "memfd_create", SysMemfdCreate, STRACE_2);
 #endif
+    SYSCALL(5, 0x142, "execveat", SysExecveat, STRACE_5);
     SYSCALL(5, 0x147, "preadv2", SysPreadv2, STRACE_PREADV2);
     SYSCALL(5, 0x148, "pwritev2", SysPwritev2, STRACE_PWRITEV2);
     SYSCALL(3, 0x1B4, "close_range", SysCloseRange, STRACE_3);
