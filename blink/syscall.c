@@ -1539,6 +1539,10 @@ static int SysSocket(struct Machine *m, i32 family, i32 type, i32 protocol) {
   type &= ~(SOCK_NONBLOCK_LINUX | SOCK_CLOEXEC_LINUX);
   if ((type = XlatSocketType(type)) == -1) return -1;
   if ((family = XlatSocketFamily(family)) == -1) return -1;
+#ifdef AF_NETLINK
+  // netlink protocols (NETLINK_ROUTE, NETLINK_CONNECTOR, ...) are the same numbers everywhere
+  if (family != AF_NETLINK)
+#endif
   if ((protocol = XlatSocketProtocol(protocol)) == -1) return -1;
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   if (flags) LOCK(&m->system->exec_lock);
@@ -5435,7 +5439,9 @@ static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
       fildes = emfile();
     } else {
       LOCK(&m->system->fds.lock);
-      unassert(AddFd(&m->system->fds, fildes, oflags));
+      // O_RDWR: an eventfd is written as well as read (Go's netpollBreak:
+      // "netpollBreak write failed with 9" when its access mode said read-only)
+      unassert(AddFd(&m->system->fds, fildes, O_RDWR | oflags));
       UNLOCK(&m->system->fds.lock);
     }
   }
