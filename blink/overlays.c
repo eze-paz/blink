@@ -172,6 +172,22 @@ char *OverlaysGetcwd(char *output, size_t size) {
       return 0;
     }
     n = strlen(cwd);
+  } else {
+    // a directory chdir() found in an overlay: the guest sees its path without the overlay
+    size_t i;
+    for (i = 0; g_overlays[i]; ++i) {
+      if (!*g_overlays[i]) continue;
+      m = strlen(g_overlays[i]);
+      if (n == m && !memcmp(cwd, g_overlays[i], n)) {
+        cwd[0] = '/';
+        cwd[1] = 0;
+        break;
+      } else if (n > m && !memcmp(cwd, g_overlays[i], m) && cwd[m] == '/') {
+        cwd += m;
+        break;
+      }
+    }
+    n = strlen(cwd);
   }
   if (n + 1 > size) return 0;
   memcpy(output, cwd, n + 1);
@@ -202,6 +218,28 @@ int OverlaysChdir(const char *path) {
       buf[n + m] = 0;
       return Chdir(buf);
     }
+  }
+  if (path[0] == '/') {
+    // overlays over the real root ("/opt/x86_64:/"): the directory may exist only in an
+    // overlay (one mkdir put there), so look in each layer in order, like open() does
+    size_t i;
+    int err = -1;
+    for (i = 0; g_overlays[i]; ++i) {
+      if (!*g_overlays[i]) {
+        if (!Chdir(path)) return 0;
+      } else {
+        n = strlen(g_overlays[i]);
+        m = strlen(path);
+        if (n + m + 1 > sizeof(buf)) continue;
+        memcpy(buf, g_overlays[i], n);
+        memcpy(buf + n, path, m + 1);
+        if (!Chdir(buf)) return 0;
+      }
+      if (err == -1) err = errno;
+      if (errno != ENOENT && errno != ENOTDIR) return -1;
+    }
+    errno = err == -1 ? ENOENT : err;
+    return -1;
   }
   return Chdir(path);
 }
