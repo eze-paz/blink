@@ -375,6 +375,17 @@ int main(int argc, char *argv[]) {
   WriteErrorInit();
   InitMap();
   GetOpts(argc, argv);
+  if (!HasLinearMapping()) {
+    // page tables only (blink.wasm, -m): guest addresses need not fit the host's, so keep
+    // the Linux-like layout. Scaled down to a 32-bit host it collapsed the mmap range
+    // (automapstart == automapend == 0x80000000): libraries were packed right after the
+    // brk heap and musl's malloc ran into them (scudo, lldb, gstreamer: SIGSEGV in ld-musl)
+    FLAG_imagestart = kImageStart;
+    FLAG_automapstart = kAutomapStart;
+    FLAG_automapend = kAutomapEnd;
+    FLAG_dyninterpaddr = kDynInterpAddr;
+    FLAG_stacktop = kStackTop;
+  }
   if (optind_ == argc) {
     PrintUsage(argc, argv, 48, 2);
   }
