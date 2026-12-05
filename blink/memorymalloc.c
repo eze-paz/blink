@@ -41,6 +41,7 @@
 #include "blink/timespec.h"
 #include "blink/types.h"
 #include "blink/util.h"
+#include "blink/vfs.h"
 #include "blink/x86.h"
 
 struct Allocator {
@@ -86,8 +87,73 @@ static u64 TrackHostPage(u8 *ptr) {
   }
 }
 
+#ifdef BLINK_WINDOW
+// one host block holds guest [0, kWindowSize): every private page mapped there lives
+// at g_winbase + address, filled at map time (file pages read in, anonymous pages zero).
+// Generated code (wasmjit.c) reads and writes it with no checks while
+// VA - kWindowLow < g_winlim; that limit is 0 once a shared map lands in the window.
+u8 *g_winbase;
+i64 g_winlim;
+static u64 g_winidx;  // g_hostpages index of the window's first page
+static bool g_wintried;
+
+static void WindowInit(void) {
+  u8 *p;
+  long i, n = kWindowSize / 4096;
+  if (g_wintried) return;
+  g_wintried = true;
+  if (HasLinearMapping()) return;
+  if (!(p = (u8 *)AllocateBig(kWindowSize, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS_, -1, 0))) {
+    LOGF("no guest memory window: %s", DescribeHostErrno(errno));
+    return;
+  }
+  g_hostpages.p =
+      realloc(g_hostpages.p, (g_hostpages.n + n) * sizeof(*g_hostpages.p));
+  unassert(g_hostpages.p);
+  g_hostpages.c = g_hostpages.n + n;
+  g_winidx = g_hostpages.n;
+  for (i = 0; i < n; ++i) g_hostpages.p[g_winidx + i] = p + i * 4096;
+  g_hostpages.n += n;
+  g_winbase = p;
+  g_winlim = kWindowSize - 16 - kWindowLow;
+}
+
+static bool IsWindowPage(u8 *page) {
+  return g_winbase && page >= g_winbase && page < g_winbase + kWindowSize;
+}
+
+static void WindowBreak(i64 virt) {
+  if (g_winlim) {
+    LOGF("shared map at %#" PRIx64 " inside the memory window: window off", virt);
+    g_winlim = 0;
+  }
+}
+
+// back guest page virt at its window slot: read file pages in
+static void WindowFill(i64 virt, i64 end, int fd, i64 offset) {
+  u8 *slot = g_winbase + virt;
+  long want = MIN(4096, end - virt), got = 0, rc;
+  if (fd == -1) return;  // slots are zero while unmapped (FreePage clears them)
+  while (got < want) {
+    rc = VfsPread(fd, slot + got, want - got, offset + got);
+    if (rc > 0) {
+      got += rc;
+    } else if (rc == -1 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  if (got < 4096) memset(slot + got, 0, 4096 - got);
+}
+#endif
+
 void FreeAnonymousPage(struct System *s, u8 *page) {
   struct HostPage *h;
+#ifdef BLINK_WINDOW
+  if (IsWindowPage(page)) return;  // stays at its slot (already cleared)
+#endif
   unassert((h = NewHostPage()));
   LOCK(&g_allocator.lock);
   h->page = page;
@@ -840,6 +906,11 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
 
   pagesize = FLAG_pagesize;
 
+#ifdef BLINK_WINDOW
+  WindowInit();
+  if (shared && g_winbase && virt < kWindowSize) WindowBreak(virt);
+#endif
+
   if (HasLinearMapping()) {
     if (virt & (pagesize - 1)) {
       return FailDueToHostAlignment(virt, pagesize, "address");
@@ -970,6 +1041,18 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       }
       for (;;) {
         u64 real;
+#ifdef BLINK_WINDOW
+        if (!shared && g_winbase && virt >= 0 && virt < kWindowSize) {
+          WindowFill(virt, end, fd, offset);
+          if (fd != -1) offset += 4096;
+          entry = ((g_winidx + (virt >> 12)) << 12) |
+                  (flags & ~(PAGE_MAP | PAGE_MUG | PAGE_RSRV)) | PAGE_HOST |
+                  PAGE_V;
+          s->memstat.reserved -= 1;
+          s->memstat.committed += 1;
+          ++rss_delta;
+        } else
+#endif
         if (flags & PAGE_MAP) {
           if (flags & PAGE_MUG) {
             u8 *mug;

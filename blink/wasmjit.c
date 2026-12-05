@@ -338,6 +338,26 @@ __attribute__((export_name("walijit_stash"))) void WalijitStash(struct Machine *
   CommitStash(m);
 }
 
+#ifdef BLINK_WINDOW
+extern u8 *g_winbase;
+extern i64 g_winlim;
+#define WIN() (g_winbase != 0)
+// -> i32: VA in the memory window (plain host access at g_winbase + VA, no checks)
+static inline void WinHit(struct Em *e) {
+  Get(e, L_VA);
+  I64(e, -(i64)kWindowLow);
+  Op(e, 0x7c);  // i64.add
+  I32(e, (i32)(uintptr_t)&g_winlim);
+  Mem(e, 0x29, 3, 0);
+  Op(e, 0x54);  // i64.lt_u
+}
+#else
+#define WIN() 0
+#define g_winbase ((u8 *)0)
+static inline void WinHit(struct Em *e) {
+}
+#endif
+
 static void TlbEntry(struct Em *e) {  // L_H = &bc->tlb[(VA >> 12) & mask]
   I32(e, (i32)(uintptr_t)e->bc->tlb);
   Get(e, L_VA);
@@ -375,7 +395,26 @@ static void TlbHit(struct Em *e, u32 size, bool write) {  // -> i32 condition
   }
 }
 
+static void TlbEntry(struct Em *);
+static void TlbHit(struct Em *, u32, bool);
+// -> i32 condition: VA can be reached directly (then HostAddr gives its address)
+static void MemCheck(struct Em *e, u32 size, bool write) {
+  if (WIN()) {
+    WinHit(e);
+  } else {
+    TlbEntry(e);
+    TlbHit(e, size, write);
+  }
+}
+
 static void HostAddr(struct Em *e, bool write) {  // -> i32 host address of VA
+  if (WIN()) {
+    Get(e, L_VA);
+    Op(e, 0xa7);  // i32.wrap_i64
+    I32(e, (i32)(uintptr_t)g_winbase);
+    Op(e, 0x6a);  // i32.add
+    return;
+  }
   Get(e, L_H);
   Mem(e, 0x28, 2,
       write ? offsetof(struct JitTlb, wr) : offsetof(struct JitTlb, rd));
@@ -390,8 +429,7 @@ static const u8 kLoadOp[4] = {0x31, 0x33, 0x35, 0x29};   // i64.load8_u..i64.loa
 static const u8 kStoreOp[4] = {0x3c, 0x3d, 0x3e, 0x37};  // i64.store8..i64.store
 
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
-  TlbEntry(e);
-  TlbHit(e, 1u << lg, false);
+  MemCheck(e, 1u << lg, false);
   If(e, 0x7e);
   HostAddr(e, false);
   Mem(e, kLoadOp[lg], 0, 0);
@@ -405,8 +443,7 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
 }
 
 static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
-  TlbEntry(e);
-  TlbHit(e, 1u << lg, true);
+  MemCheck(e, 1u << lg, true);
   If(e, 0x40);
   HostAddr(e, true);
   Get(e, val);
@@ -848,8 +885,7 @@ static void Guard(struct Em *e, unsigned size, bool write, bool align, bool mx) 
   bool any = false;
   if (!IsModrmRegister(e->rde)) {
     EmitEa(e, true);
-    TlbEntry(e);
-    TlbHit(e, size, write);
+    MemCheck(e, size, write);
     if (align) {
       Get(e, L_VA), Op(e, 0xa7), I32(e, 15), Op(e, 0x71), Op(e, 0x45), Op(e, 0x71);
     }

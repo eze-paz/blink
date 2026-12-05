@@ -1240,6 +1240,14 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
   if (HasLinearMapping() && FLAG_vabits <= 47 && !kSkew && !virt) {
     goto CreateTheMap;
   }
+#ifdef BLINK_WINDOW
+  if ((flags & MAP_SHARED_LINUX) &&
+      (!virt || virt < kWindowSize || !IsFullyUnmapped(m->system, virt, size))) {
+    // generated code would bypass a shared page inside the window
+    if ((virt = FindVirtual(m->system, kWindowSize, size)) == -1) goto Finished;
+    goto CreateTheMap;
+  }
+#endif
   if ((!virt || !IsFullyUnmapped(m->system, virt, size))) {
     if ((virt = FindVirtual(m->system, m->system->automap, size)) == -1) {
       goto Finished;
