@@ -5342,6 +5342,37 @@ static i32 SysEpollCreate1(struct Machine *m, i32 flags) {
   return fildes;
 }
 
+#ifdef __linux__
+#include <sys/eventfd.h>
+// eventfd/eventfd2: a host eventfd (Go's runtime makes one at start for its netpoller:
+// "runtime: eventfd failed with 38" stopped every Go program)
+static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
+  int lim, fildes, oflags = 0, sysflags = 0;
+  if (flags & 0x80000) oflags |= O_CLOEXEC, sysflags |= EFD_CLOEXEC, flags &= ~0x80000;
+  if (flags & 0x800) oflags |= O_NONBLOCK, sysflags |= EFD_NONBLOCK, flags &= ~0x800;
+  if (flags & 1) sysflags |= EFD_SEMAPHORE, flags &= ~1;
+  if (flags) {
+    LOGF("unsupported %s flags: %#x", "eventfd2", flags);
+    return einval();
+  }
+  if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
+  if ((fildes = eventfd(initval, sysflags)) != -1) {
+    if (fildes >= lim) {
+      close(fildes);
+      fildes = emfile();
+    } else {
+      LOCK(&m->system->fds.lock);
+      unassert(AddFd(&m->system->fds, fildes, oflags));
+      UNLOCK(&m->system->fds.lock);
+    }
+  }
+  return fildes;
+}
+static i32 SysEventfd(struct Machine *m, u32 initval) {
+  return SysEventfd2(m, initval, 0);
+}
+#endif
+
 static i32 SysEpollCreate(struct Machine *m, i32 size) {
   if (size <= 0) return einval();
   return SysEpollCreate1(m, 0);
@@ -5724,6 +5755,10 @@ void OpSyscall(P) {
 #ifdef HAVE_EPOLL_PWAIT1
     SYSCALL(1, 0x0D5, "epoll_create", SysEpollCreate, STRACE_1);
     SYSCALL(1, 0x123, "epoll_create1", SysEpollCreate1, STRACE_1);
+#ifdef __linux__
+    SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
+    SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
+#endif
     SYSCALL(4, 0x0E9, "epoll_ctl", SysEpollCtl, STRACE_4);
     SYSCALL(4, 0x0E8, "epoll_wait", SysEpollWait, STRACE_4);
     SYSCALL(6, 0x119, "epoll_pwait", SysEpollPwait, STRACE_6);

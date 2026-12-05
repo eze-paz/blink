@@ -1053,7 +1053,39 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           ++rss_delta;
         } else
 #endif
-        if (flags & PAGE_MAP) {
+        if ((flags & PAGE_MAP) && (flags & PAGE_MUG) && !shared) {
+          // A private page (file or anonymous) is a copy: one 4 KiB page of the pool, the
+          // file's bytes read in. Not a host mmap of its own per guest page: a wasm host
+          // (walios) rounds every mmap to its 64 KiB page, so a 125 MB binary needed ~2 GB
+          // and its map failed ("mmap crisis: EPERM": lld, lldb, mesa, rustc, gitea).
+          u64 a;
+          u8 *pg;
+          long want = MIN(4096, end - virt), got = 0, rc;
+          if ((a = AllocateAnonymousPage(s)) == (u64)-1) {
+            ERRF("mmap(virt=%" PRIx64 ") crisis: no anonymous page: %s", virt,
+                 DescribeHostErrno(errno));
+            PanicDueToMmap();
+          }
+          pg = FindHostPage(a);
+          if (fd != -1) {
+            while (got < want) {
+              rc = VfsPread(fd, pg + got, want - got, offset + got);
+              if (rc > 0) {
+                got += rc;
+              } else if (rc == -1 && errno == EINTR) {
+                continue;
+              } else {
+                break;
+              }
+            }
+            offset += 4096;
+          }
+          if (got < 4096) memset(pg + got, 0, 4096 - got);
+          entry = (a & PAGE_TA) | (flags & ~(PAGE_MAP | PAGE_MUG | PAGE_RSRV)) |
+                  PAGE_HOST | PAGE_V;
+          s->memstat.reserved -= 1;
+          s->memstat.committed += 1;  // (AllocateAnonymousPage counted the rss)
+        } else if (flags & PAGE_MAP) {
           if (flags & PAGE_MUG) {
             u8 *mug;
             off_t mugoff;
