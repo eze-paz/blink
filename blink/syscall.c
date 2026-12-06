@@ -3598,6 +3598,9 @@ static void ResetSignalDispositions(struct System *s) {
   UNLOCK(&s->sig_lock);
 }
 
+#ifdef __wasm__
+int BlinkExec(char *, char *, char **, char **);
+#endif
 static void ExecveBlink(struct Machine *m, char *prog, char **argv,
                         char **envp) {
   char *execfn;
@@ -3628,7 +3631,14 @@ static void ExecveBlink(struct Machine *m, char *prog, char **argv,
       SysCloseExec(m->system);
       ResetTimerDispositions(m->system);
       ResetSignalDispositions(m->system);
+#ifdef __wasm__
+      // a DIRECT call on walios: blink.wasm's Asyncify (guest fork) ignores indirect calls,
+      // so a fork in the exec'd program stopped unwinding at m->system->exec and returned
+      // here: the program _Exit(0)ed silently at its first fork (env bash -c '(x)': no output)
+      _Exit(BlinkExec(execfn, prog, argv, envp));
+#else
       _Exit(m->system->exec(execfn, prog, argv, envp));
+#endif
     }
     unassert(!pthread_sigmask(SIG_SETMASK, &m->system->exec_sigmask, 0));
   }

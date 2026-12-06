@@ -247,6 +247,12 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
   Blink(m);
 }
 
+#ifdef __wasm__
+int BlinkExec(char *execfn, char *prog, char **argv, char **envp) {
+  return Exec(execfn, prog, argv, envp);
+}
+#endif
+
 static void Print(int fd, const char *s) {
   (void)!write(fd, s, strlen(s));
 }
