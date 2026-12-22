@@ -2865,7 +2865,9 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
   i64 page = va & -4096;
   struct JitTlb *t;
   struct BlockCache *bc = m->bcache;
-  if (!bc) return;
+  static int notlb = -1;  // BLINK_WASMJIT_NOTLB: generated code takes the slow path for every access
+  if (notlb < 0) notlb = !!getenv("BLINK_WASMJIT_NOTLB");
+  if (!bc || notlb) return;
   if (!(h = LookupAddress2(m, page, PAGE_U | (write ? PAGE_RW : 0),
                            PAGE_U | (write ? PAGE_RW : 0)))) {
     return;
