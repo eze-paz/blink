@@ -559,6 +559,9 @@ int XlatSocketType(int x) {
     XLAT(SOCK_STREAM_LINUX, SOCK_STREAM);
     XLAT(SOCK_DGRAM_LINUX, SOCK_DGRAM);
     XLAT(SOCK_RAW_LINUX, SOCK_RAW);
+#ifdef SOCK_SEQPACKET
+    XLAT(SOCK_SEQPACKET_LINUX, SOCK_SEQPACKET);
+#endif
     default:
       LOGF("%s %d not supported yet", "socket type", x);
       return einval();
@@ -618,6 +621,9 @@ int XlatSocketOptname(int level, int optname) {
 #ifndef DISABLE_NONPOSIX
 #ifdef SO_REUSEPORT
         XLAT(SO_REUSEPORT_LINUX, SO_REUSEPORT);
+#endif
+#ifdef SO_PASSCRED
+        XLAT(SO_PASSCRED_LINUX, SO_PASSCRED);
 #endif
 #endif
         default:

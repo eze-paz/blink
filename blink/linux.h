@@ -685,6 +685,7 @@
 #define SO_KEEPALIVE_LINUX         9
 #define SO_LINGER_LINUX            13
 #define SO_REUSEPORT_LINUX         15
+#define SO_PASSCRED_LINUX          16
 #define SO_RCVTIMEO_LINUX          20
 #define SO_SNDTIMEO_LINUX          21
 #define SO_RCVLOWAT_LINUX          18
@@ -721,6 +722,7 @@
 #define SOCK_STREAM_LINUX 1
 #define SOCK_DGRAM_LINUX  2
 #define SOCK_RAW_LINUX    3
+#define SOCK_SEQPACKET_LINUX 5
 
 #define IOV_MAX_LINUX 1024
 

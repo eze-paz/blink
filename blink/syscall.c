@@ -2256,6 +2256,9 @@ static int SysConnect(struct Machine *m, int fd, i64 aa, u32 as) {
 static int UnXlatSocketType(int x) {
   if (x == SOCK_STREAM) return SOCK_STREAM_LINUX;
   if (x == SOCK_DGRAM) return SOCK_DGRAM_LINUX;
+#ifdef SOCK_SEQPACKET
+  if (x == SOCK_SEQPACKET) return SOCK_SEQPACKET_LINUX;
+#endif
   LOGF("%s %d not supported yet", "socket type", x);
   return einval();
 }
