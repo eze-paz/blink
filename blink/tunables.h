@@ -55,9 +55,9 @@
 #define kFutexMax     100
 #define kRedzoneSize  128
 #define kSmcQueueSize 32
-#define kMaxMapSize   (UINT64_C(8) * 1024 * 1024 * 1024)
+#define kMaxMapSize   (UINT64_C(64) * 1024 * 1024 * 1024)  // PartitionAlloc reserves its pools in one map each
 #define kMaxResident  (UINT64_C(8) * 1024 * 1024 * 1024)
-#define kMaxVirtual   (kMaxResident * 8)
+#define kMaxVirtual   (kMaxResident * 32)  // 256 GB: Chromium reserves V8's cage, PartitionAlloc's pools and Oilpan's 4 GB cage (as 8 GB)
 #define kMaxAncillary 1000
 #define kMaxShebang   512
 #define kMaxSigDepth  8
