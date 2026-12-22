@@ -186,8 +186,10 @@ u64 FindPageTableEntry(struct Machine *m, u64 page) {
   long tlbkey;
   unsigned level, index;
   if (UNLIKELY(atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
+    // the flag goes down before the tables are cleared: set again meanwhile (another
+    // thread unmapped more), it stays up, and nothing of that unmap is missed
+    atomic_exchange(&m->invalidated, false);
     ResetTlb(m);
-    atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
   }
   tlbkey = (page >> 12) & (ARRAYLEN(m->tlb) - 1);
   if (LIKELY(m->tlb[tlbkey].page == page &&

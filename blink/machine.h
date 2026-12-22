@@ -172,12 +172,6 @@ struct HostPage {
   struct HostPage *next;
 };
 
-struct HostPages {
-  size_t n;
-  size_t c;
-  u8 **p;
-};
-
 struct PageLock {
   i64 page;
   u8 *pslot;
@@ -462,7 +456,6 @@ struct Machine {               //
 #endif
 };  //
 
-extern struct HostPages g_hostpages;
 extern _Thread_local siginfo_t g_siginfo;
 extern _Thread_local struct Machine *g_machine;
 extern const nexgen32e_f kConvert[3];
@@ -856,7 +849,7 @@ static inline u8 *FindHostPage(u64 entry) {
   if (HasLinearMapping()) {
     return (u8 *)(uintptr_t)(entry & PAGE_TA);
   } else {
-    return g_hostpages.p[(entry & PAGE_TA) >> 12];
+    return (u8 *)(uintptr_t)(entry & PAGE_TA);
   }
 }
 

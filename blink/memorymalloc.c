@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "blink/assert.h"
+#include "blink/blockcache.h"
 #include "blink/atomic.h"
 #include "blink/bitscan.h"
 #include "blink/builtin.h"
@@ -54,7 +55,6 @@ struct Allocator {
 };
 
 struct Machine g_bssmachine;
-struct HostPages g_hostpages;
 
 static void FillPage(void *p, int c) {
   memset(p, c, 4096);
@@ -72,21 +72,12 @@ static void FreeHostPage(struct HostPage *hp) {
   free(hp);
 }
 
+// A page table entry holds the page's host address itself. (It held an index into a table of
+// addresses, which grew without a lock: two threads touching new memory at once could get the
+// same index, so both guest pages were one host page, and the table moved while others read it.)
 static u64 TrackHostPage(u8 *ptr) {
-  u64 entry;
-  if (HasLinearMapping()) {
-    return (uintptr_t)ptr;
-  } else {
-    if (g_hostpages.n == g_hostpages.c) {
-      g_hostpages.c += 1;
-      g_hostpages.c += g_hostpages.c >> 1;
-      g_hostpages.p =
-          realloc(g_hostpages.p, g_hostpages.c * sizeof(*g_hostpages.p));
-    }
-    entry = g_hostpages.n++;
-    g_hostpages.p[entry] = ptr;
-    return entry << 12;
-  }
+  unassert(!((uintptr_t)ptr & ~(uintptr_t)PAGE_TA));
+  return (uintptr_t)ptr;
 }
 
 #ifdef BLINK_WINDOW
@@ -96,12 +87,11 @@ static u64 TrackHostPage(u8 *ptr) {
 // VA - kWindowLow < g_winlim; that limit is 0 once a shared map lands in the window.
 u8 *g_winbase;
 i64 g_winlim;
-static u64 g_winidx;  // g_hostpages index of the window's first page
+static u64 g_winidx;  // the window's first page: its host address >> 12
 static bool g_wintried;
 
 static void WindowInit(void) {
   u8 *p;
-  long i, n = kWindowSize / 4096;
   if (g_wintried) return;
   g_wintried = true;
   if (HasLinearMapping()) return;
@@ -110,13 +100,7 @@ static void WindowInit(void) {
     LOGF("no guest memory window: %s", DescribeHostErrno(errno));
     return;
   }
-  g_hostpages.p =
-      realloc(g_hostpages.p, (g_hostpages.n + n) * sizeof(*g_hostpages.p));
-  unassert(g_hostpages.p);
-  g_hostpages.c = g_hostpages.n + n;
-  g_winidx = g_hostpages.n;
-  for (i = 0; i < n; ++i) g_hostpages.p[g_winidx + i] = p + i * 4096;
-  g_hostpages.n += n;
+  g_winidx = (uintptr_t)p >> 12;
   g_winbase = p;
   g_winlim = kWindowSize - 16 - kWindowLow;
 }
@@ -341,6 +325,9 @@ static void FreeMachineUnlocked(struct Machine *m) {
   free(m->pagelocks.p);
   free(m->freelist.p);
 #ifdef BLINK_BLOCKCACHE
+#if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
+  FreeWasmJit(m);
+#endif
   free(m->bcache);
 #endif
   free(m);
@@ -1191,6 +1178,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   // ran out of the host's shared-map slots (Penguin's adapter keeps 56 per process: Chromium's shared memory)
   u8 *srun = 0;
   u64 srunvirt = 0;
+  bool replaced = false;
   // add pml4t entries ensuring intermediary tables exist
   for (result = virt, end = virt + size;;) {
     for (pt = s->cr3, level = 39; level >= 12; level -= 9) {
@@ -1324,6 +1312,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           }
         }
         if (pt & PAGE_V) {
+          replaced = true;
           FreePage(s, virt, pt, 4096, &executable_code_was_made_non_executable,
                    &rss_delta);
         }
@@ -1335,7 +1324,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
             result = ProtectRwxMemory(s, result, result, size, pagesize, prot);
           }
 #endif
-          InvalidateSystem(s, !!rss_delta,
+          // (rss_delta is 0 when as many pages came as went: threads still have to forget the old ones)
+          InvalidateSystem(s, replaced || mutated || rss_delta,
                            executable_code_was_made_non_executable);
           return result;
         }

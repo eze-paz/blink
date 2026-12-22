@@ -24,14 +24,35 @@
 #define BLINK_JIT_BATCH 32  // blocks per generated module
 #endif
 #ifndef BLINK_REGION
-#define BLINK_REGION 1  // blocks translated together (entry + successors)
+#define BLINK_REGION 255  // most blocks a region can grow to (at most 255)
+#endif
+#ifndef BLINK_REGION_FIRST
+#define BLINK_REGION_FIRST 16  // ... and start with
 #endif
 #ifndef BLINK_REGION_INSNS
-#define BLINK_REGION_INSNS 512
+#define BLINK_REGION_INSNS 4096
+#endif
+#ifndef BLINK_GROW_PER_BYTE
+#define BLINK_GROW_PER_BYTE 32  // times one exit is taken, per byte of the region's code, before it grows there
+#endif
+#ifndef BLINK_GROW_MIN
+#define BLINK_GROW_MIN 16384
+#endif
+#ifndef BLINK_GROW_MORE
+#define BLINK_GROW_MORE 4  // warm blocks taken along with an exit's target
+#endif
+#ifndef BLINK_REGION_DYN
+#define BLINK_REGION_DYN 64  // known targets of rets and indirect jumps in a region
+#endif
+#ifndef BLINK_DYN_PER_JUMP
+#define BLINK_DYN_PER_JUMP 8
 #endif
 #ifndef BLINK_JIT_TLB
-#define BLINK_JIT_TLB 512  // guest page -> host page, for generated code
+#define BLINK_JIT_TLB 1024  // guest page -> host page, for generated code
 #endif
+// two page-number fields mixed: a program's stack, heap and libraries are often a multiple
+// of the table's reach apart, and would keep evicting each other
+#define BLINK_JIT_TLB_MIX 9
 
 struct BlockInsn {
   u64 xedd[kInstructionBytes / 8];
@@ -47,60 +68,70 @@ struct Block {
   struct BlockInsn i[BLINK_BLOCK_INSNS];
 };
 
-// The blocks one generated function covers: the entry block and the successors on its
-// page (jump targets, fall-throughs) found when it was queued; jumps between them stay
-// inside the function. Owns the decoded instructions fallback calls point m->xedd at.
-struct JitRegion {
-  u32 magic;  // kJitRegionLive while allocated (checked before free)
-  u32 nb;
-  struct JitRegion *dead;  // next in BlockCache::dead
-  u32 start[BLINK_REGION + 1];  // block i is ins[start[i] .. start[i+1])
-  u64 pc[BLINK_REGION];
-  struct BlockInsn ins[];
+struct JitRegion;
+
+struct JitSite {  // one way out of a region
+  u32 count;      // times taken (generated code counts)
+  struct JitRegion *rg;
+  u64 from;  // the ret or indirect jump, 0 = a fixed target
 };
 
-// A translated region, keyed by its entry pc apart from the block cache (whose slots
-// get rebuilt often).
+struct JitDyn {  // a ret or indirect jump and a block of the region it goes to
+  u64 from, to;
+};
+
+// The blocks one generated function covers. It starts as a hot block and the warm ones after
+// it, on any pages, and grows: an exit taken often enough brings in a copy of the block it
+// goes to (JitGrow). Owns the decoded instructions fallback calls point m->xedd at.
+struct JitRegion {
+  u32 magic;  // kJitRegionLive while allocated
+  u32 nb, ndyn, nsites;
+  i32 slot;   // function-table slot
+  u64 head;   // the block it was made for
+  struct JitRegion *next, *prev;  // in BlockCache::regions
+  struct JitSite *sites;
+  u64 *pc;                // [nb]
+  struct JitDyn *dyn;     // [ndyn]
+  struct BlockInsn *ins;  // block i is ins[start[i] .. start[i+1])
+  u32 *start;             // [nb + 1]
+  u32 nmap;               // power of two
+  u64 *map;               // [nmap] pc << 8 | block, by JitMapSlot: for rets and indirect jumps
+};
+
+// How to run the translated code at pc, apart from the block cache (whose slots get rebuilt
+// often): every block of a region can be entered.
 struct JitEntry {
   u64 pc;
   u32 gen;   // block-cache generation it was made in
-  u32 jgen;  // translator generation (bumped when the slots are recycled)
   i32 slot;  // function-table slot; 0 = not callable (queued, or dead)
+  u32 k;     // block of the region
   bool queued;
   struct JitRegion *rg;
-  uintptr_t rgx;  // rg ^ kJitShadow, to tell a bad entry from an overwritten region
 };
 
 struct JitTlb {  // read by generated code: keep the layout in step with wasmjit.c
-  i64 page;      // guest page, or -1
-  u32 rd;        // host page for reads, 0 if not known readable
-  u32 wr;        // host page for writes, 0 if not known writable
+  _Alignas(32) i64 rtag;  // guest page known readable, or -1
+  i64 wtag;               // the same page if known writable, or -1
+  u32 delta;              // host address - guest address in it
 };
 
 struct BlockCache {
   u32 gen;  // first member: ResetInstructionCache bumps it
   struct Block b[BLINK_BLOCKS];
 #ifdef BLINK_WASMJIT
-  u32 jgen;
+  u32 rgen;      // generation the regions were made in
+  u32 ek;        // which block of the region about to be called to start at
+  struct JitSite *grow;  // set by generated code: this exit has been taken often (JitGrow)
+  struct JitRegion *regions;
   i32 slotbase;  // first of BLINK_JIT_SLOTS reserved table slots, 0 = none yet
   u32 slotused;
   u32 nqueue;
   u32 fails;
-  u32 ntrans;    // translations so far (relink trigger)
-  u32 nextlink;  // relink everything live into one module when ntrans reaches this
   u32 epoch;     // g_jitepoch last seen: a write to translated code drops every translation
-  u32 jdepth;    // direct guest calls nested in generated code (wasm stack guard)
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
   struct JitEntry jit[BLINK_JIT_ENTRIES];
   u16 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitEntryFor's index)
-  // regions replaced while their generated code could still run: other functions of its
-  // module (and the relinked module) call it directly, and its handler calls point
-  // m->xedd into the region. Freed when the slots are recycled (jgen), when no such
-  // code can be reached any more.
-  struct JitRegion *dead;
-  u64 ring[64];  // BLINK_WASMJIT_TRACE: entry pcs of the last regions generated code entered
-  u32 ringi;
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
@@ -122,8 +153,11 @@ enum JitStat {
   JS_XIN,     // (not an exit) jumps between blocks of the region
   JS_XATTN,   // in-region jump abandoned: attention/invalidation
   JS_XLINK,   // (not an exit) tail calls to another function of the module
-  JS_XCALL,
+  JS_XCALL,   // (unused)
   JS_CHAIN,   // exits that went straight on to a translated block (walijit_next)   // (not an exit) guest calls made as direct wasm calls
+  JS_MODULES, // modules built
+  JS_GROWN,   // ... for a region that grew
+  JS_BYTES,   // their size
   JS_N
 };
 void JitStatFlush(struct BlockCache *);
@@ -135,7 +169,10 @@ void JitStatFlush(struct BlockCache *);
 #ifdef BLINK_WASMJIT
 extern bool g_jitoff;
 struct JitEntry *JitEntryFor(struct BlockCache *, u64);
+int JitHot(void);
 void JitQueue(struct Machine *, struct BlockCache *, struct Block *);
+void JitGrow(struct Machine *, struct BlockCache *);
+void FreeWasmJit(struct Machine *);
 void JitFlushQueue(struct Machine *, struct BlockCache *);
 void JitResetTlb(struct BlockCache *);
 bool JitDecodeBlock(struct Machine *, struct BlockCache *, struct Block *, u64);

@@ -4585,6 +4585,17 @@ static int SaveFdSet(struct Machine *m, int nfds, const fd_set *fds, i64 addr) {
   return CopyToUserWrite(m, addr, p, FD_SETSIZE_LINUX / 8);
 }
 
+// between two looks at the files of a poll or select: until one of them is ready or `wait`
+// has passed (a plain sleep made every wake-up up to kPollingMs late)
+static void WaitForFiles(struct pollfd *fds, nfds_t n, struct timespec wait) {
+  i64 ms = (i64)wait.tv_sec * 1000 + wait.tv_nsec / 1000000;
+  if (ms > 0) {
+    poll(fds, n, ms);
+  } else {
+    nanosleep(&wait, 0);
+  }
+}
+
 static i32 Select(struct Machine *m,          //
                   i32 nfds,                   //
                   i64 readfds_addr,           //
@@ -4597,7 +4608,8 @@ static i32 Select(struct Machine *m,          //
   u64 oldmask_guest = 0;
   fd_set readfds, writefds, exceptfds, readyreadfds, readywritefds,
       readyexceptfds;
-  struct pollfd hfds[1];
+  int ev, nwait;
+  struct pollfd hfds[1], waitfds[FD_SETSIZE];
   struct timespec now, wait, remain, deadline = {0};
   struct Fd *fd;
   int (*poll_impl)(struct pollfd *, nfds_t, int);
@@ -4712,7 +4724,17 @@ static i32 Select(struct Machine *m,          //
     } else {
       wait = FromMilliseconds(kPollingMs);
     }
-    nanosleep(&wait, 0);
+    for (nwait = fildes = 0; fildes < nfds; ++fildes) {
+      ev = ((FD_ISSET(fildes, &readfds) ? POLLIN : 0) |
+            (FD_ISSET(fildes, &writefds) ? POLLOUT : 0) |
+            (FD_ISSET(fildes, &exceptfds) ? POLLPRI : 0));
+      if (ev) {
+        waitfds[nwait].fd = fildes;
+        waitfds[nwait].events = ev;
+        ++nwait;
+      }
+    }
+    WaitForFiles(waitfds, nwait, wait);
   }
   if (sigmaskp_guest) {
     m->sigmask = oldmask_guest;
@@ -4840,15 +4862,23 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
   u64 gfdssize;
   struct Fd *fd;
   int fildes, rc, ev;
-  struct pollfd hfds[1];
+  struct pollfd hfds[1], *waitfds;
   struct pollfd_linux *gfds;
   struct timespec now, wait, remain;
   int (*poll_impl)(struct pollfd *, nfds_t, int);
   if (!ckd_mul(&gfdssize, nfds, sizeof(struct pollfd_linux)) &&
       gfdssize <= 0x7ffff000) {
-    if ((gfds = (struct pollfd_linux *)AddToFreeList(m, malloc(gfdssize)))) {
+    if ((gfds = (struct pollfd_linux *)AddToFreeList(m, malloc(gfdssize))) &&
+        (waitfds = (struct pollfd *)AddToFreeList(m, malloc(nfds * sizeof(*waitfds) + 1)))) {
       rc = 0;
       CopyFromUserRead(m, gfds, fdsaddr, gfdssize);
+      for (i = 0; i < nfds; ++i) {
+        ev = Read16(gfds[i].events);
+        waitfds[i].fd = Read32(gfds[i].fd);
+        waitfds[i].events = (((ev & POLLIN_LINUX) ? POLLIN : 0) |
+                             ((ev & POLLOUT_LINUX) ? POLLOUT : 0) |
+                             ((ev & POLLPRI_LINUX) ? POLLPRI : 0));
+      }
       for (;;) {
         for (i = 0; i < nfds; ++i) {
         TryAgain:
@@ -4909,7 +4939,7 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
         if (CompareTime(remain, wait) < 0) {
           wait = remain;
         }
-        nanosleep(&wait, 0);
+        WaitForFiles(waitfds, nfds, wait);
       }
       if (rc != -1) {
         CopyToUserWrite(m, fdsaddr, gfds, nfds * sizeof(*gfds));

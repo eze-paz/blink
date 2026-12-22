@@ -20,8 +20,8 @@
 // x86-64 -> wasm translator for blink.wasm (walios).
 //
 // Hot blocks of the block cache (machine.c BlockDispatch) are queued, and every
-// BLINK_JIT_BATCH of them become one wasm module (one function per block), which the
-// host compiles through the walijit imports into reserved slots of blink.wasm's own
+// BLINK_JIT_BATCH of them become one wasm module (one function per region: a hot block and
+// the warm ones after it), which the host compiles through the walijit imports into reserved slots of blink.wasm's own
 // function table. The common instructions (mov, lea, movzx/movsxd, add/sub/and/or/xor/
 // cmp/test, push/pop, call/ret/jmp/jcc in 32/64-bit operand size) are translated into
 // wasm that works on the Machine struct directly; everything else calls Blink's own
@@ -120,7 +120,7 @@ static void WBytes(struct Wbuf *b, const void *s, u32 n) {
 
 enum {
   L_M = 0,    // param: struct Machine *
-  L_IP0 = 1,  // i64: m->ip at entry
+  L_NIP = 1,  // i64: where to go when leaving
   L_X = 2,    // i64 operands / result
   L_Y = 3,
   L_Z = 4,
@@ -132,6 +132,17 @@ enum {
   L_B = 10,
   L_C = 11,
   L_D = 12,
+  L_SITE = 13,  // i32: struct JitSite * of the exit taken, 0 = to the dispatcher
+  L_W0 = 14,    // i32: page windows' host deltas, 0 = none
+  L_W1 = 15,
+  L_DL = 16,  // i32: host delta for the access being made
+  L_FX = 17,  // i64: operands and result of the pending flags
+  L_FY = 18,
+  L_FZ = 19,
+  L_F = 20,  // i32: m->flags
+  L_R = 21,  // i64 x 16: the guest's registers
+  L_G = 37,   // i32: where blink.wasm's memory starts (BLINK_JITBLOCK)
+  L_MB = 38,  // i32: m + base
 };
 
 enum {
@@ -139,6 +150,7 @@ enum {
   T_OP = 1,     // (i32 i64 i64 i64 i32) -> (): handler call through walijit_op
   T_LOAD = 2,   // (i32 i64 i32) -> i64
   T_STORE = 3,  // (i32 i64 i32 i64) -> ()
+  T_PROBE = 5,  // (i64 i64) -> i32 (4: (i32 i32) -> ())
 };
 
 #define kOffIp    offsetof(struct Machine, ip)
@@ -154,7 +166,6 @@ __attribute__((export_name("walijit_attn"))) int WalijitAttn(void) {
 #define kOffFlags offsetof(struct Machine, flags)
 #define kOffStash offsetof(struct Machine, stashaddr)
 #define kOffRegs  offsetof(struct Machine, weg)
-#define kOffSp    (kOffRegs + 8 * 4)
 #define kOffXmm(r) (offsetof(struct Machine, xmm) + 16 * (r))
 #define kOffMxcsr offsetof(struct Machine, mxcsr)
 #define kOffInval \
@@ -167,65 +178,32 @@ struct Em {
   struct Wbuf *c;
   struct Machine *m;
   struct BlockCache *bc;
-  struct JitEntry *j;
+  struct JitRegion *rg;
   struct BlockInsn *in;  // instruction being translated
   u64 rde;
   i64 disp;
   u64 uimm0;
-  u64 next;  // offset of the next instruction from the region entry
+  u64 pc;    // its address
+  u64 next;  // the next instruction's
   u32 len;
   int depth;      // open wasm blocks/loops/ifs
-  int loopdepth;  // depth inside the region loop
+  int outdepth;   // the block whose end leaves the function
+  int loopdepth;  // the region loop
+  int selfdepth;  // the current block's own loop, 0 = none
+  int basedepth;  // depth of straight-line code in the current block
   int cur;        // region block being translated
-  struct JitRegion *rg;
+  u32 used, written;   // registers (and flags, bit 16) read / written so far
+  u32 loaded, stored;  // known from the first pass: kept in locals / stored when leaving
+  u32 dirty;           // may differ from the Machine's here
+  int lz;              // pending flags: K_NONE or how L_FX, L_FY, L_FZ were made
+  unsigned lzbits;
+  u64 lzpc;
+  int acc;  // window of the memory access being translated, or -1
+  struct {
+    int base;      // register, -1 = closed
+    unsigned end;  // first instruction (rg->ins) after it
+  } win[2];
 };
-
-// the module being built: pc -> its function, so exits to it are direct calls
-struct JitLink {
-  u32 mask;
-  u64 *pc;
-  i32 *ix;
-};
-static _Thread_local struct JitLink g_link;
-static u32 LinkHash(u64 pc) {
-  return (u32)((pc * 0x9E3779B97F4A7C15ull) >> 32);
-}
-static bool LinkBuild(struct JitEntry **q, unsigned n) {
-  u32 cap = 64, h;
-  unsigned i;
-  while (cap < 2 * n) cap <<= 1;
-  if (cap > g_link.mask + 1 || !g_link.pc) {
-    free(g_link.pc), free(g_link.ix);
-    g_link.pc = (u64 *)malloc(cap * sizeof(u64));
-    g_link.ix = (i32 *)malloc(cap * sizeof(i32));
-    if (!g_link.pc || !g_link.ix) {
-      free(g_link.pc), free(g_link.ix);
-      g_link.pc = 0, g_link.ix = 0, g_link.mask = 0;
-      return false;
-    }
-    g_link.mask = cap - 1;
-  }
-  for (h = 0; h <= g_link.mask; ++h) g_link.pc[h] = (u64)-1;
-  for (i = 0; i < n; ++i) {
-    for (h = LinkHash(q[i]->pc) & g_link.mask; g_link.pc[h] != (u64)-1;
-         h = (h + 1) & g_link.mask) {
-    }
-    g_link.pc[h] = q[i]->pc;
-    g_link.ix[h] = i;
-  }
-  return true;
-}
-static int LinkIndex(u64 pc) {
-  static int nolink = -1;  // BLINK_WASMJIT_NOLINK: no direct calls between regions
-  u32 h;
-  if (nolink < 0) nolink = !!getenv("BLINK_WASMJIT_NOLINK");
-  if (nolink || !g_link.pc) return -1;
-  for (h = LinkHash(pc) & g_link.mask; g_link.pc[h] != (u64)-1;
-       h = (h + 1) & g_link.mask) {
-    if (g_link.pc[h] == pc) return g_link.ix[h];
-  }
-  return -1;
-}
 
 static void Op(struct Em *e, u8 x) {
   WB(e->c, x);
@@ -250,8 +228,57 @@ static void Mem(struct Em *e, u8 op, u32 align, u32 off) {
 // long as the table lives, so table-importing modules could never be freed.
 enum { F_OP, F_LOAD, F_STORE, F_STASH, F_TOUCH, F_JUMP, F_IMPORTS };
 static _Thread_local unsigned g_nfun;  // functions of the module being built (next = F_IMPORTS + g_nfun)
+// -DBLINK_JITBLOCK: blink.wasm runs in a part ("block") of a memory it shares with other programs, starting
+// at a base the host keeps in the module's exported global __blk_G (global 0), and its own modules are
+// made for that here, instead of converted by the host (which took ten times as long as V8's compile).
+// The base only changes while a call from generated code into blink.wasm runs, so functions keep it, and
+// m + base, in locals. A word 65532 bytes before the block is set when the host wants the program to stop
+// at its next check (blink.wasm's own loops then see it).
+#ifdef BLINK_JITBLOCK
+#define kBlockTick (-65532)
+__attribute__((export_name("walijit_block"))) int WalijitBlock(void) {
+  return 1;
+}
+#endif
+static void GetG(struct Em *e) {  // the base
+#ifdef BLINK_JITBLOCK
+  if (e->rg) {
+    Get(e, L_G);
+  } else {
+    WB(e->c, 0x23), WB(e->c, 0);  // global.get
+  }
+#endif
+}
+static void AddG(struct Em *e) {  // address in blink.wasm's memory -> in the host's
+#ifdef BLINK_JITBLOCK
+  GetG(e);
+  Op(e, 0x6a);
+#endif
+}
+static void GetAt(struct Em *e, void *p) {  // address of a variable
+  I32(e, (i32)(uintptr_t)p);
+  AddG(e);
+}
+static void GetM(struct Em *e) {  // m, to read or write its fields
+#ifdef BLINK_JITBLOCK
+  if (e->rg) {
+    Get(e, L_MB);
+    return;
+  }
+#endif
+  Get(e, L_M);
+  AddG(e);
+}
+static void Rebase(struct Em *e) {
+#ifdef BLINK_JITBLOCK
+  WB(e->c, 0x23), WB(e->c, 0);
+  WB(e->c, 0x22), WB(e->c, L_G);
+  Get(e, L_M), Op(e, 0x6a), Set(e, L_MB);
+#endif
+}
 static void Call(struct Em *e, u32 f) {
   WB(e->c, 0x10), WUleb(e->c, f);
+  if (f < F_JUMP) Rebase(e);
 }
 static void CallOp(struct Em *e, void *fn) {  // args (m rde disp uimm0) already pushed
   I32(e, (i32)(uintptr_t)fn);
@@ -262,8 +289,8 @@ static void CallOp(struct Em *e, void *fn) {  // args (m rde disp uimm0) already
 #define Stat(e, k) ((void)0)
 #else
 static void Stat(struct Em *e, int k) {
-  I32(e, (i32)(uintptr_t)&e->bc->st[k]);
-  I32(e, (i32)(uintptr_t)&e->bc->st[k]);
+  GetAt(e, &e->bc->st[k]);
+  GetAt(e, &e->bc->st[k]);
   Mem(e, 0x29, 3, 0);
   I64(e, 1);
   Op(e, 0x7c);
@@ -296,41 +323,74 @@ static void End(struct Em *e) {
   --e->depth;
 }
 
-// push m->field address base (the struct pointer) for a store
+// ---- guest registers, flags and leaving ----
+//
+// A region's function keeps the guest registers it uses, and the flags, in wasm locals. They
+// are loaded from the Machine when it is entered and the ones it changes are stored back in one
+// place when it is left; before a call that may fault or run a handler, the changed ones are
+// stored first (WriteBack), and after a handler they are loaded again (Reload). Which ones
+// those are is known from a first translation pass whose output is thrown away.
+
+#define R_FLAGS 16  // the flags word's bit in the register masks
+
 static void LoadReg(struct Em *e, unsigned r) {
-  Get(e, L_M);
-  Mem(e, 0x29, 3, kOffRegs + 8 * r);
+  e->used |= 1u << r;
+  Get(e, L_R + r);
+}
+static void MarkWritten(struct Em *e, unsigned r) {
+  e->written |= 1u << r;
+  e->dirty |= 1u << r;
+}
+static void SetReg(struct Em *e, unsigned r) {  // stack: i64 -> register r
+  Set(e, L_R + r);
+  MarkWritten(e, r);
 }
 static void StoreRegFrom(struct Em *e, unsigned r, u8 local) {
-  Get(e, L_M);
   Get(e, local);
-  Mem(e, 0x37, 3, kOffRegs + 8 * r);
+  SetReg(e, r);
+}
+static void GetF(struct Em *e) {
+  e->used |= 1u << R_FLAGS;
+  Get(e, L_F);
+}
+static void SetF(struct Em *e) {
+  Set(e, L_F);
+  MarkWritten(e, R_FLAGS);
+}
+static void WriteBack(struct Em *e, u32 mask) {
+  unsigned r;
+  for (r = 0; r < 16; ++r) {
+    if (mask >> r & 1) GetM(e), Get(e, L_R + r), Mem(e, 0x37, 3, kOffRegs + 8 * r);
+  }
+  if (mask >> R_FLAGS & 1) GetM(e), Get(e, L_F), Mem(e, 0x36, 2, kOffFlags);
+}
+static void Reload(struct Em *e, u32 mask) {
+  unsigned r;
+  for (r = 0; r < 16; ++r) {
+    if (mask >> r & 1) GetM(e), Mem(e, 0x29, 3, kOffRegs + 8 * r), Set(e, L_R + r);
+  }
+  if (mask >> R_FLAGS & 1) GetM(e), Mem(e, 0x28, 2, kOffFlags), Set(e, L_F);
 }
 static void Mask32(struct Em *e) {
   I64(e, 0xffffffff);
   Op(e, 0x83);  // i64.and
 }
-// stack: i64 -> m->ip = IP0 + v
-static void StoreIpRel(struct Em *e, i64 rel) {
-  Get(e, L_M);
-  Get(e, L_IP0);
-  I64(e, rel);
-  Op(e, 0x7c);
-  Mem(e, 0x37, 3, kOffIp);
-}
 
 // before a call that may fault or read machine state: the interpreter's view
 static void SyncForCall(struct Em *e) {
-  Get(e, L_M);
+  WriteBack(e, e->dirty);
+  GetM(e);
   I32(e, (i32)(uintptr_t)e->in->xedd);
   Mem(e, 0x36, 2, kOffXedd);
-  Get(e, L_M);
+  GetM(e);
   I32(e, e->len);
   Mem(e, 0x3a, 0, kOffOplen);
-  StoreIpRel(e, e->next);
+  GetM(e);
+  I64(e, e->next);
+  Mem(e, 0x37, 3, kOffIp);
 }
 static void ClearOplen(struct Em *e) {
-  Get(e, L_M);
+  GetM(e);
   I32(e, 0);
   Mem(e, 0x3a, 0, kOffOplen);
 }
@@ -340,86 +400,8 @@ static void ClearOplen(struct Em *e) {
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 
-#define kJitShadow ((uintptr_t)0x5a3c96e1u)
-#define kJitGuard 64  // bytes of 0xc3 before and after each region
 #define kJitRegionLive 0x4a524731u
 #define kJitRegionDead 0xdeadbeefu
-// free a region, checking it was a live one: a double free or a stray pointer is logged
-// with what is there and stops (musl's own check only says "free")
-static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg, const char *who, long ji) {
-  const u32 *w = (const u32 *)rg;
-  const u8 *g;
-  int k;
-  static int nofree = -1;  // BLINK_WASMJIT_NOFREE: regions are never freed (is one used after it was?)
-  if (!rg) return;
-  if (nofree < 0) nofree = !!getenv("BLINK_WASMJIT_NOFREE");
-  if (nofree) return;
-  if (ji >= 0 && (bc->jit[ji].rgx ^ kJitShadow) != (uintptr_t)rg) {
-    LOGF("FreeRegion %s: entry %ld holds region %p, its shadow says %p", who, ji, (void *)rg,
-         (void *)(bc->jit[ji].rgx ^ kJitShadow));
-  }
-  g = (const u8 *)rg - kJitGuard;
-  for (k = 0; k < kJitGuard; ++k) {
-    if (g[k] != 0xc3) {
-      LOGF("FreeRegion %s: guard before region %p overwritten at -%d: %02x%02x%02x%02x %02x%02x%02x%02x",
-           who, (void *)rg, kJitGuard - k, g[k], g[k + 1], g[k + 2], g[k + 3], g[k + 4], g[k + 5], g[k + 6], g[k + 7]);
-      break;
-    }
-  }
-  if (rg->magic == kJitRegionLive) {
-    g = (const u8 *)rg + sizeof(*rg) + rg->start[rg->nb] * sizeof(rg->ins[0]);
-    for (k = 0; k < kJitGuard; ++k) {
-      if (g[k] != 0xc3) {
-        LOGF("FreeRegion %s: guard after region %p overwritten at +%d", who, (void *)rg, k);
-        break;
-      }
-    }
-  }
-  if (rg->magic != kJitRegionLive) {
-    LOGF("FreeRegion %s: entry %ld region %p magic %#x (%s), words %08x %08x %08x %08x %08x %08x %08x %08x",
-         who, ji, (void *)rg, rg->magic, rg->magic == kJitRegionDead ? "freed before" : "not a region",
-         w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-    if (ji >= 0) {
-      struct JitEntry *j = bc->jit + ji;
-      LOGF("FreeRegion entry: pc %#" PRIx64 " gen %u jgen %u slot %d queued %d (bc gen %u jgen %u nqueue %u)",
-           j->pc, j->gen, j->jgen, j->slot, j->queued, bc->gen, bc->jgen, bc->nqueue);
-    }
-    abort();
-  }
-  rg->magic = kJitRegionDead;
-  free((u8 *)rg - kJitGuard);
-}
-
-static int JitStep(void) {
-  static int t = -1;
-  if (t < 0) t = !!getenv("BLINK_WASMJIT_STEP");
-  return t;
-}
-static int JitTrace(void) {
-  static int t = -1;
-  if (t < 0) t = !!getenv("BLINK_WASMJIT_TRACE");
-  return t;
-}
-// BLINK_WASMJIT_TRACE: at each call from generated code, Blink's own state must be as it
-// was: the first difference logs the regions entered last and stops
-static void JitCheck(struct Machine *m, const char *where) {
-  static _Thread_local struct System *sys;
-  static _Thread_local u64 cr3;
-  struct BlockCache *bc = m->bcache;
-  unsigned i;
-  if (!JitTrace() || !bc) return;
-  if (!sys) {
-    sys = m->system, cr3 = sys->cr3;
-    return;
-  }
-  if (m->system == sys && sys->cr3 == cr3) return;
-  LOGF("JitCheck at %s: system %p (was %p) cr3 %#" PRIx64 " (was %#" PRIx64 "), ip %#" PRIx64,
-       where, (void *)m->system, (void *)sys, m->system == sys ? sys->cr3 : 0, cr3, m->ip);
-  for (i = 0; i < 64; ++i) {
-    LOGF("JitCheck ring -%u: %#" PRIx64, 64 - i, bc->ring[(bc->ringi + i) & 63]);
-  }
-  abort();
-}
 
 // Guest pages that hold translated code, for the whole process (every thread's translations):
 // a write to one of them (V8 writing machine code, a loader patching code) drops every
@@ -514,7 +496,6 @@ stale:
 }
 
 __attribute__((export_name("walijit_op"))) void WalijitOp(P, nexgen32e_f f) {
-  JitCheck(m, "op");
 #ifdef BLINK_JITSTATS
   ++m->bcache->sfop[Mopcode(rde) & 1023];
 #endif
@@ -524,107 +505,356 @@ __attribute__((export_name("walijit_stash"))) void WalijitStash(struct Machine *
   CommitStash(m);
 }
 
-#ifdef BLINK_WINDOW
-extern u8 *g_winbase;
-extern i64 g_winlim;
-#define WIN() (g_winbase != 0)
-// -> i32: VA in the memory window (plain host access at g_winbase + VA, no checks)
-static inline void WinHit(struct Em *e) {
-  Get(e, L_VA);
-  I64(e, -(i64)kWindowLow);
-  Op(e, 0x7c);  // i64.add
-  I32(e, (i32)(uintptr_t)&g_winlim);
-  Mem(e, 0x29, 3, 0);
-  Op(e, 0x54);  // i64.lt_u
+// SSE2 integer ops with a 66 prefix: x86 op -> wasm SIMD binary op (same lane semantics)
+static u32 VBinary(unsigned op) {
+  switch (op) {
+    case 0x174: return 0x23;  // pcmpeqb  i8x16.eq
+    case 0x175: return 0x2d;  // pcmpeqw  i16x8.eq
+    case 0x176: return 0x37;  // pcmpeqd  i32x4.eq
+    case 0x164: return 0x27;  // pcmpgtb  i8x16.gt_s
+    case 0x165: return 0x31;  // pcmpgtw  i16x8.gt_s
+    case 0x166: return 0x3b;  // pcmpgtd  i32x4.gt_s
+    case 0x1DA: return 0x77;  // pminub   i8x16.min_u
+    case 0x1DE: return 0x79;  // pmaxub   i8x16.max_u
+    case 0x1EA: return 0x96;  // pminsw   i16x8.min_s
+    case 0x1EE: return 0x98;  // pmaxsw   i16x8.max_s
+    case 0x1FC: return 0x6e;  // paddb
+    case 0x1FD: return 0x8e;  // paddw
+    case 0x1FE: return 0xae;  // paddd
+    case 0x1D4: return 0xce;  // paddq
+    case 0x1F8: return 0x71;  // psubb
+    case 0x1F9: return 0x91;  // psubw
+    case 0x1FA: return 0xb1;  // psubd
+    case 0x1FB: return 0xd1;  // psubq
+    case 0x1DC: return 0x70;  // paddusb  i8x16.add_sat_u
+    case 0x1DD: return 0x90;  // paddusw
+    case 0x1D8: return 0x73;  // psubusb  i8x16.sub_sat_u
+    case 0x1D9: return 0x93;  // psubusw
+    case 0x1EC: return 0x6f;  // paddsb   i8x16.add_sat_s
+    case 0x1ED: return 0x8f;  // paddsw
+    case 0x1E8: return 0x72;  // psubsb   i8x16.sub_sat_s
+    case 0x1E9: return 0x92;  // psubsw
+    case 0x1E0: return 0x7b;  // pavgb    i8x16.avgr_u
+    case 0x1E3: return 0x9b;  // pavgw
+    case 0x1D5: return 0x95;  // pmullw   i16x8.mul
+    default: return 0;
+  }
 }
-#else
-#define WIN() 0
-#define g_winbase ((u8 *)0)
-static inline void WinHit(struct Em *e) {
-}
-#endif
 
-static void TlbEntry(struct Em *e) {  // L_H = &bc->tlb[(VA >> 12) & mask]
-  I32(e, (i32)(uintptr_t)e->bc->tlb);
-  Get(e, L_VA);
+// ---- page windows ----
+//
+// Several accesses of a straight run through one unchanged base register (stack slots, struct
+// fields) share one page check: PlanWindow looks ahead, and when they all fall into one page
+// that is in the table, its host delta stays in a local (L_W0/L_W1; 0 = no window, then each
+// access asks the module's probe function). A handler or slow-path call clears the locals:
+// the page may have moved.
+
+struct Eff {      // what one instruction does, for the look-ahead
+  int base;       // base register of its memory operand, -1 = none, -2 = not base + constant
+  i64 disp;
+  u32 size;       // bytes accessed there
+  bool write;
+  bool rmw;       // read, then written
+  u32 wr;         // registers written
+  int areg;       // register changed by a constant (adj), after the access
+  i64 adj;
+};
+
+static bool Effects(const struct XedDecodedInst *x, struct Eff *f) {
+  u64 rde = x->op.rde;
+  unsigned op = Mopcode(rde), sz = Rexw(rde) ? 8 : Osz(rde) ? 2 : 4, k = ModrmReg(rde), s;
+  unsigned rep = Rep(rde), reg = RexrReg(rde), rm = RexbRm(rde);
+  bool isreg = IsModrmRegister(rde);
+  memset(f, 0, sizeof(*f));
+  f->base = -1, f->areg = -1;
+  if (Mode(rde) != XED_MODE_LONG || Eamode(rde) != XED_MODE_LONG || Lock(rde)) return false;
+#define MEMOP(n, w)                                                                  \
+  do {                                                                               \
+    if (!isreg) {                                                                    \
+      f->size = (n), f->write = (w), f->disp = x->op.disp;                           \
+      if (IsRipRelative(rde) || Sego(rde)) f->base = -2;                             \
+      else if (!SibExists(rde)) f->base = rm;                                        \
+      else f->base = SibHasBase(rde) && !SibHasIndex(rde) ? (int)RexbBase(rde) : -2; \
+    } else if (w) {                                                                  \
+      f->wr |= 1u << rm;                                                             \
+      if ((n) == 1) f->wr |= 1u << (rm & 3);                                         \
+    }                                                                                \
+  } while (0)
+#define WREG(n) (f->wr |= 1u << reg | ((n) == 1 ? 1u << (reg & 3) : 0))
+  if (op < 0x040 && (op & 7) < 6 && !rep) {  // alu
+    s = (op & 1) ? sz : 1;
+    if ((op & 7) < 2) {
+      MEMOP(s, (op >> 3) != 7);
+      f->rmw = f->write;
+    } else if ((op & 7) < 4) {
+      MEMOP(s, false);
+      if ((op >> 3) != 7) WREG(s);
+    } else {
+      f->wr |= 1;
+    }
+    return true;
+  }
+  if (VBinary(op) || (op >= 0x154 && op <= 0x157) || op == 0x1DB || op == 0x1DF ||
+      op == 0x1EB || op == 0x1EF || (op >= 0x160 && op <= 0x162) ||
+      (op >= 0x168 && op <= 0x16A) || op == 0x16C || op == 0x16D || op == 0x170 ||
+      op == 0x114 || op == 0x115 || op == 0x128 || op == 0x16F) {
+    MEMOP(16, false);
+    return true;
+  }
+  switch (op) {
+    case 0x050 ... 0x057:
+      f->base = 4, f->disp = -8, f->size = 8, f->write = true, f->areg = 4, f->adj = -8;
+      return !Osz(rde);
+    case 0x0E8:
+      f->base = 4, f->disp = -8, f->size = 8, f->write = true, f->areg = 4, f->adj = -8;
+      return true;
+    case 0x0C3:
+      f->base = 4, f->size = 8, f->areg = 4, f->adj = 8;
+      return !rep;
+    case 0x058 ... 0x05F:
+      f->base = 4, f->size = 8, f->areg = 4, f->adj = 8;
+      f->wr = 1u << RexbSrm(rde);
+      return !Osz(rde);
+    case 0x070 ... 0x07F: case 0x180 ... 0x18F: case 0x0A8: case 0x0A9: case 0x11E: case 0x11F:
+      return true;
+    case 0x080: case 0x081: case 0x083:
+      if (isreg && op != 0x080 && Rexw(rde) && (k == 0 || k == 5)) {
+        f->areg = rm, f->adj = k ? -(i64)x->op.uimm0 : (i64)x->op.uimm0;
+        return true;
+      }
+      MEMOP(op == 0x080 ? 1 : sz, k != 7);
+      f->rmw = f->write;
+      return true;
+    case 0x084: MEMOP(1, false); return true;
+    case 0x085: MEMOP(sz, false); return true;
+    case 0x088: case 0x0C6: MEMOP(1, true); return true;
+    case 0x089: case 0x0C7: MEMOP(sz, true); return true;
+    case 0x08A: MEMOP(1, false); WREG(1); return true;
+    case 0x08B: case 0x140 ... 0x14F: case 0x1AF: case 0x069: case 0x06B:
+      MEMOP(sz, false); WREG(sz); return true;
+    case 0x08D:
+      if (Rexw(rde) && !isreg && !IsRipRelative(rde) &&
+          (SibExists(rde) ? SibHasBase(rde) && !SibHasIndex(rde) && RexbBase(rde) == reg
+                          : rm == reg)) {
+        f->areg = reg, f->adj = x->op.disp;
+      } else {
+        WREG(8);
+      }
+      return true;
+    case 0x0B0 ... 0x0BF:
+      f->wr = 1u << RexbSrm(rde) | 1u << (RexbSrm(rde) & 3);
+      return true;
+    case 0x1B6: case 0x1BE: MEMOP(1, false); WREG(8); return true;
+    case 0x1B7: case 0x1BF: MEMOP(2, false); WREG(8); return true;
+    case 0x063: MEMOP(4, false); WREG(8); return true;
+    case 0x190 ... 0x19F: MEMOP(1, true); return true;
+    case 0x0FE: case 0x0FF:
+      if (k > 1) return false;
+      MEMOP(op == 0x0FE ? 1 : sz, true);
+      f->rmw = f->write;
+      return true;
+    case 0x0C1: case 0x0D1: MEMOP(sz, true); f->rmw = f->write; return true;
+    case 0x0F6: case 0x0F7:
+      if (k > 5 || k == 1) return false;
+      MEMOP(op == 0x0F6 ? 1 : sz, k == 2 || k == 3);
+      f->rmw = f->write;
+      if (k >= 4) f->wr |= 1 | 4;
+      return true;
+    case 0x110: case 0x111: MEMOP(rep == 2 ? 8 : rep == 3 ? 4 : 16, op == 0x111); break;
+    case 0x129: case 0x17F: MEMOP(16, true); break;
+    case 0x16E: MEMOP(Rexw(rde) ? 8 : 4, false); return true;
+    case 0x17E:
+      if (rep == 3) {
+        MEMOP(8, false);
+      } else {
+        MEMOP(Rexw(rde) ? 8 : 4, true);
+      }
+      return true;
+    case 0x1D6: case 0x113: case 0x117: MEMOP(8, true); break;
+    case 0x112: case 0x116: MEMOP(8, false); return true;
+    case 0x151: case 0x158: case 0x159: case 0x15C ... 0x15F:
+      MEMOP(rep == 2 ? 8 : rep == 3 ? 4 : 16, false);
+      return true;
+    case 0x12A: MEMOP(Rexw(rde) ? 8 : 4, false); return true;
+    case 0x12E: case 0x12F: MEMOP(Osz(rde) ? 8 : 4, false); return true;
+    case 0x150: case 0x1D7: WREG(8); return true;
+    case 0x171: case 0x172: case 0x173: return true;
+    default: return false;
+  }
+  f->wr = 0;  // xmm destinations, not general registers
+  return true;
+#undef MEMOP
+#undef WREG
+}
+
+static u32 JitTlbIndex(i64 va) {
+  return ((u64)va >> 12 ^ (u64)va >> (12 + BLINK_JIT_TLB_MIX)) & (BLINK_JIT_TLB - 1);
+}
+static void TlbEntry(struct Em *e, u8 va) {  // &bc->tlb[JitTlbIndex(va)]
+  GetAt(e, e->bc->tlb);
+  Get(e, va);
   I64(e, 12);
   Op(e, 0x88);  // i64.shr_u
+  Get(e, va), I64(e, 12 + BLINK_JIT_TLB_MIX), Op(e, 0x88), Op(e, 0x85);
   Op(e, 0xa7);  // i32.wrap_i64
   I32(e, BLINK_JIT_TLB - 1);
   Op(e, 0x71);  // i32.and
-  I32(e, 4);
-  Op(e, 0x74);  // i32.shl (16-byte entries)
+  I32(e, 5);
+  Op(e, 0x74);  // i32.shl (32-byte entries)
   Op(e, 0x6a);  // i32.add
-  Set(e, L_H);
 }
 
-static void TlbHit(struct Em *e, u32 size, bool write) {  // -> i32 condition
-  Get(e, L_H);
-  Mem(e, 0x29, 3, offsetof(struct JitTlb, page));
-  Get(e, L_VA);
-  I64(e, -4096);
-  Op(e, 0x83);  // i64.and
+static u32 TagOff(bool write) {
+  return write ? offsetof(struct JitTlb, wtag) : offsetof(struct JitTlb, rtag);
+}
+
+// before instruction k of the block (ending at kend): open a window for the accesses through
+// its base register from here on, when there are two or more
+static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
+  struct Eff f;
+  int base, w, n = 0;
+  unsigned i, last = k;
+  i64 at = 0, lo = 0, hi = 0, a, b;
+  bool wr = false;
+  for (w = 0; w < 2; ++w) {
+    if (e->win[w].base >= 0 && k >= e->win[w].end) e->win[w].base = -1;
+  }
+  if (!Effects((struct XedDecodedInst *)e->rg->ins[k].xedd, &f) || (base = f.base) < 0) return;
+  if (e->win[0].base == base || e->win[1].base == base) return;
+  if (e->win[w = 0].base >= 0 && e->win[w = 1].base >= 0) return;
+  for (i = k; i < kend; ++i) {
+    if (!Effects((struct XedDecodedInst *)e->rg->ins[i].xedd, &f)) break;
+    if (f.base == base) {
+      a = at + f.disp, b = a + f.size;
+      if (n) a = a < lo ? a : lo, b = b > hi ? b : hi;
+      if (b - a > 4096) break;
+      lo = a, hi = b, wr |= f.write, last = i;
+      n += f.rmw ? 2 : 1;  // (it asks twice)
+    }
+    if (f.wr >> base & 1) break;
+    if (f.areg == base) at += f.adj;
+  }
+  if (n < 2) return;
+  e->win[w].base = base;
+  e->win[w].end = last + 1;
+  LoadReg(e, base);
+  if (lo) I64(e, lo), Op(e, 0x7c);
+  Set(e, L_VA);
+  TlbEntry(e, L_VA);
+  Set(e, L_H);
+  // the last byte's page against the first byte's entry: a window over two pages never hits
+  Get(e, L_H), Mem(e, 0x29, 3, TagOff(wr));
+  Get(e, L_VA), I64(e, hi - lo - 1), Op(e, 0x7c), I64(e, -4096), Op(e, 0x83);
   Op(e, 0x51);  // i64.eq
-  Get(e, L_VA);
-  Op(e, 0xa7);
-  I32(e, 4095);
-  Op(e, 0x71);
-  I32(e, 4096 - size);
-  Op(e, 0x4d);  // i32.le_u
-  Op(e, 0x71);  // i32.and
-  if (write) {
-    Get(e, L_H);
-    Mem(e, 0x28, 2, offsetof(struct JitTlb, wr));
-    I32(e, 0);
-    Op(e, 0x47);  // i32.ne
-    Op(e, 0x71);
+  If(e, 0x7f);
+  Get(e, L_H), Mem(e, 0x28, 2, offsetof(struct JitTlb, delta));
+  Else(e);
+  I32(e, 0);
+  End(e);
+  Set(e, L_W0 + w);
+}
+static void CloseWindows(struct Em *e) {  // at run time: the page table may have changed
+  int w;
+  for (w = 0; w < 2; ++w) {
+    if (e->win[w].base >= 0) I32(e, 0), Set(e, L_W0 + w);
   }
 }
+static void UseWindow(struct Em *e, int base) {  // for the access at L_VA
+  e->acc = base < 0 ? -1 : e->win[0].base == base ? 0 : e->win[1].base == base ? 1 : -1;
+}
 
-static void TlbEntry(struct Em *);
-static void TlbHit(struct Em *, u32, bool);
 // -> i32 condition: VA can be reached directly (then HostAddr gives its address)
 static void MemCheck(struct Em *e, u32 size, bool write) {
-  if (WIN()) {
-    WinHit(e);
-  } else {
-    TlbEntry(e);
-    TlbHit(e, size, write);
+  if (e->acc >= 0) {
+    Get(e, L_W0 + e->acc);
+    WB(e->c, 0x22), WB(e->c, L_DL);  // local.tee
+    Op(e, 0x45);
+    If(e, 0x40);
+    Get(e, L_VA);
+    Get(e, L_VA), I64(e, size - 1), Op(e, 0x7c);
+    Call(e, F_IMPORTS + g_nfun + (write ? 2 : 1));
+    Set(e, L_DL);
+    End(e);
+    Get(e, L_DL), I32(e, 0), Op(e, 0x47);  // i32.ne: 0 or 1, callers and it with more
+    return;
   }
+  TlbEntry(e, L_VA);
+  WB(e->c, 0x22), WB(e->c, L_H);
+  Mem(e, 0x29, 3, TagOff(write));
+  Get(e, L_VA);
+  if (size > 1) I64(e, size - 1), Op(e, 0x7c);
+  I64(e, -4096), Op(e, 0x83);
+  Op(e, 0x51);  // i64.eq: also false when the access crosses into the next page
 }
 
 static void HostAddr(struct Em *e, bool write) {  // -> i32 host address of VA
-  if (WIN()) {
-    Get(e, L_VA);
-    Op(e, 0xa7);  // i32.wrap_i64
-    I32(e, (i32)(uintptr_t)g_winbase);
-    Op(e, 0x6a);  // i32.add
-    return;
-  }
-  Get(e, L_H);
-  Mem(e, 0x28, 2,
-      write ? offsetof(struct JitTlb, wr) : offsetof(struct JitTlb, rd));
   Get(e, L_VA);
   Op(e, 0xa7);
-  I32(e, 4095);
-  Op(e, 0x71);
+  if (e->acc >= 0) {
+    Get(e, L_DL);
+  } else {
+    Get(e, L_H);
+    Mem(e, 0x28, 2, offsetof(struct JitTlb, delta));
+  }
   Op(e, 0x6a);
+  AddG(e);
 }
 
 static const u8 kLoadOp[4] = {0x31, 0x33, 0x35, 0x29};   // i64.load8_u..i64.load
 static const u8 kStoreOp[4] = {0x3c, 0x3d, 0x3e, 0x37};  // i64.store8..i64.store
 
+// x86 programs count on other threads seeing their stores in order, and their loads done in order.
+// An x86 host does that for plain accesses; others (ARM) don't, and there the program's aligned
+// accesses are atomic ones, as in the interpreter's Load64/Store64 (which needs no such test).
+// The host is x86 for sure when 0/0 has its sign bit set: only x86 makes that NaN.
+static bool HostReorders(void) {
+  static int on = -1;
+  if (on < 0) {
+    union {
+      float f;
+      u32 i;
+    } u;
+    volatile float z = 0;
+    const char *v = getenv("BLINK_WASMJIT_ORDER");
+    u.f = z / z;
+    on = v ? atoi(v) : !(u.i >> 31);
+  }
+  return on;
+}
+static const u8 kAtomicLoadOp[4] = {0x14, 0x15, 0x16, 0x11};   // i64.atomic.load8_u..
+static const u8 kAtomicStoreOp[4] = {0x1b, 0x1c, 0x1d, 0x18};  // i64.atomic.store8..
+static void AtomicMem(struct Em *e, u8 op, unsigned lg) {
+  WB(e->c, 0xfe);
+  Mem(e, op, lg, 0);
+}
+
+static void FlagsForFault(struct Em *);
+
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
   MemCheck(e, 1u << lg, false);
   If(e, 0x7e);
   HostAddr(e, false);
-  Mem(e, kLoadOp[lg], 0, 0);
+  if (!HostReorders()) {
+    Mem(e, kLoadOp[lg], 0, 0);
+  } else if (!lg) {
+    AtomicMem(e, kAtomicLoadOp[lg], lg);
+  } else {
+    WB(e->c, 0x22), WB(e->c, L_H);  // local.tee
+    I32(e, (1 << lg) - 1), Op(e, 0x71);
+    If(e, 0x7e);
+    Get(e, L_H), Mem(e, kLoadOp[lg], 0, 0);
+    Else(e);
+    Get(e, L_H), AtomicMem(e, kAtomicLoadOp[lg], lg);
+    End(e);
+  }
   Else(e);
+  FlagsForFault(e);
   SyncForCall(e);
   Get(e, L_M);
   Get(e, L_VA);
   I32(e, lg);
   Call(e, F_LOAD);
+  CloseWindows(e);
   End(e);
 }
 
@@ -632,51 +862,71 @@ static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
   MemCheck(e, 1u << lg, true);
   If(e, 0x40);
   HostAddr(e, true);
-  Get(e, val);
-  Mem(e, kStoreOp[lg], 0, 0);
+  if (!HostReorders()) {
+    Get(e, val), Mem(e, kStoreOp[lg], 0, 0);
+  } else if (!lg) {
+    Get(e, val), AtomicMem(e, kAtomicStoreOp[lg], lg);
+  } else {
+    WB(e->c, 0x22), WB(e->c, L_H);
+    I32(e, (1 << lg) - 1), Op(e, 0x71);
+    If(e, 0x40);
+    Get(e, L_H), Get(e, val), Mem(e, kStoreOp[lg], 0, 0);
+    Else(e);
+    Get(e, L_H), Get(e, val), AtomicMem(e, kAtomicStoreOp[lg], lg);
+    End(e);
+  }
   Else(e);
+  FlagsForFault(e);
   SyncForCall(e);
   Get(e, L_M);
   Get(e, L_VA);
   I32(e, lg);
   Get(e, val);
   Call(e, F_STORE);
+  CloseWindows(e);
   End(e);
 }
 
 // L_VA = effective address of the modrm memory operand
 static void EmitEa(struct Em *e, bool seg) {
   u64 rde = e->rde;
+  int base = -1;
+  bool any = false;
   if (IsRipRelative(rde)) {
-    Get(e, L_IP0);
-    I64(e, (i64)e->next + e->disp);
-    Op(e, 0x7c);
+    I64(e, (i64)(e->next + e->disp));
   } else {
-    I64(e, e->disp);
     if (!SibExists(rde)) {
-      LoadReg(e, RexbRm(rde));
-      Op(e, 0x7c);
+      LoadReg(e, base = RexbRm(rde));
+      any = true;
     } else {
       if (SibHasBase(rde)) {
-        LoadReg(e, RexbBase(rde));
-        Op(e, 0x7c);
+        LoadReg(e, base = RexbBase(rde));
+        any = true;
       }
       if (SibHasIndex(rde)) {
+        base = -1;
         LoadReg(e, Rexx(rde) << 3 | SibIndex(rde));
         if (SibScale(rde)) {
           I64(e, SibScale(rde));
           Op(e, 0x86);  // i64.shl
         }
-        Op(e, 0x7c);
+        if (any) Op(e, 0x7c);
+        any = true;
       }
+    }
+    if (e->disp || !any) {
+      I64(e, e->disp);
+      if (any) Op(e, 0x7c);
     }
   }
   if (seg && Sego(rde)) {
-    Get(e, L_M);
+    base = -1;
+    GetM(e);
     Mem(e, 0x29, 3, kOffSegBase(Sego(rde) - 1));
     Op(e, 0x7c);
   }
   Set(e, L_VA);
+  UseWindow(e, base);
 }
 
 // value of the r/m operand (register or memory), lg 2 or 3, zero-extended
@@ -691,94 +941,215 @@ static void ReadEv(struct Em *e, unsigned lg) {
 }
 
 // write local to the r/m operand; for memory, L_VA must still hold its address
+static void StoreWordReg(struct Em *, unsigned, u8);
 static void WriteEv(struct Em *e, unsigned lg, u8 val) {
   if (IsModrmRegister(e->rde)) {
-    StoreRegFrom(e, RexbRm(e->rde), val);
+    if (lg == 1) {
+      StoreWordReg(e, RexbRm(e->rde), val);
+    } else {
+      StoreRegFrom(e, RexbRm(e->rde), val);
+    }
   } else {
     EmitStore(e, lg, val);
   }
 }
 
 // ---- flags ----
+//
+// add/sub/logic/inc/dec don't compute flags: they keep their operands and result in L_FX,
+// L_FY, L_FZ (e->lz says what they are), a jcc/setcc/cmovcc compares those directly, and the
+// flags word (L_F) is made only where it may be read otherwise: at an exit whose target needs
+// it, before a handler, before instructions that keep part of it.
 
-enum { K_ADD, K_SUB, K_LOGIC, K_INC, K_DEC };
+enum { K_NONE, K_ADD, K_SUB, K_LOGIC, K_INC, K_DEC };
+#define kAllFlags (CF | ZF | SF | OF | AF | PF)
 
+static int FlagsAt(struct Em *e, u64 pc) {  // flags the code at pc may read (-1: any)
+  return GetNeededFlags(e->m, pc, kAllFlags);
+}
 static bool NeedFlags(struct Em *e) {
-  int need = GetNeededFlags(e->m, e->j->pc + e->next, CF | ZF | SF | OF | AF | PF);
-  return need != 0;
+  return FlagsAt(e, e->next) != 0;
 }
 
-// m->flags from X, Y, Z (masked to the operand width); inc/dec leave CF alone
-static void EmitFlags(struct Em *e, int kind, unsigned bits) {
+// L_F's arithmetic flags from the kept operands; those not in need are left 0
+static void EmitFlags(struct Em *e, int need) {
+  int kind = e->lz;
+  unsigned bits = e->lzbits;
   bool add = kind == K_ADD || kind == K_INC;
   bool incdec = kind == K_INC || kind == K_DEC;
-  Get(e, L_M);
-  Get(e, L_M);
-  Mem(e, 0x28, 2, kOffFlags);
+  GetF(e);
   I32(e, ~((incdec ? 0 : CF) | ZF | SF | OF | AF | 0xFF000000u));
   Op(e, 0x71);
-  Get(e, L_Z);  // ZF
-  Op(e, 0x50);  // i64.eqz
-  I32(e, FLAGS_ZF);
-  Op(e, 0x74);
-  Op(e, 0x72);
-  Get(e, L_Z);  // SF
-  I64(e, bits - 1);
-  Op(e, 0x88);
-  Op(e, 0xa7);
-  I32(e, FLAGS_SF);
-  Op(e, 0x74);
-  Op(e, 0x72);
-  Get(e, L_Z);  // lazy parity byte
-  Op(e, 0xa7);
-  I32(e, 24);
-  Op(e, 0x74);
-  Op(e, 0x72);
+  if (need & ZF) {
+    Get(e, L_FZ);
+    Op(e, 0x50);  // i64.eqz
+    I32(e, FLAGS_ZF);
+    Op(e, 0x74);
+    Op(e, 0x72);
+  }
+  if (need & SF) {
+    Get(e, L_FZ);
+    I64(e, bits - 1);
+    Op(e, 0x88);
+    Op(e, 0xa7);
+    I32(e, FLAGS_SF);
+    Op(e, 0x74);
+    Op(e, 0x72);
+  }
+  if (need & PF) {  // lazy parity byte
+    Get(e, L_FZ);
+    Op(e, 0xa7);
+    I32(e, 24);
+    Op(e, 0x74);
+    Op(e, 0x72);
+  }
   if (kind != K_LOGIC) {
-    if (!incdec) {  // CF
+    if (!incdec && (need & CF)) {
       if (add) {
-        Get(e, L_Z), Get(e, L_Y);
+        Get(e, L_FZ), Get(e, L_FY);
       } else {
-        Get(e, L_X), Get(e, L_Z);
+        Get(e, L_FX), Get(e, L_FY);
       }
       Op(e, 0x54);  // i64.lt_u
       Op(e, 0x72);
     }
-    // AF
-    if (add) {
-      Get(e, L_Z), I64(e, 15), Op(e, 0x83);
-      Get(e, L_Y), I64(e, 15), Op(e, 0x83);
-    } else {
-      Get(e, L_X), I64(e, 15), Op(e, 0x83);
-      Get(e, L_Z), I64(e, 15), Op(e, 0x83);
+    if (need & AF) {
+      if (add) {
+        Get(e, L_FZ), I64(e, 15), Op(e, 0x83);
+        Get(e, L_FY), I64(e, 15), Op(e, 0x83);
+      } else {
+        Get(e, L_FX), I64(e, 15), Op(e, 0x83);
+        Get(e, L_FZ), I64(e, 15), Op(e, 0x83);
+      }
+      Op(e, 0x54);
+      I32(e, FLAGS_AF);
+      Op(e, 0x74);
+      Op(e, 0x72);
     }
-    Op(e, 0x54);
-    I32(e, FLAGS_AF);
-    Op(e, 0x74);
-    Op(e, 0x72);
-    // OF
-    if (add) {  // (z ^ x) & (z ^ y)
-      Get(e, L_Z), Get(e, L_X), Op(e, 0x85);
-      Get(e, L_Z), Get(e, L_Y), Op(e, 0x85);
-    } else {  // (x ^ y) & (z ^ x)
-      Get(e, L_X), Get(e, L_Y), Op(e, 0x85);
-      Get(e, L_Z), Get(e, L_X), Op(e, 0x85);
+    if (need & OF) {
+      if (add) {  // (z ^ x) & (z ^ y)
+        Get(e, L_FZ), Get(e, L_FX), Op(e, 0x85);
+        Get(e, L_FZ), Get(e, L_FY), Op(e, 0x85);
+      } else {  // (x ^ y) & (z ^ x)
+        Get(e, L_FX), Get(e, L_FY), Op(e, 0x85);
+        Get(e, L_FZ), Get(e, L_FX), Op(e, 0x85);
+      }
+      Op(e, 0x83);
+      I64(e, bits - 1);
+      Op(e, 0x88);
+      Op(e, 0xa7);
+      I32(e, 1), Op(e, 0x71);
+      I32(e, FLAGS_OF);
+      Op(e, 0x74);
+      Op(e, 0x72);
     }
-    Op(e, 0x83);
-    I64(e, bits - 1);
-    Op(e, 0x88);
-    Op(e, 0xa7);
-    I32(e, FLAGS_OF);
-    Op(e, 0x74);
-    Op(e, 0x72);
   }
-  Mem(e, 0x36, 2, kOffFlags);
+  SetF(e);
+}
+
+// the flags of X op Y = Z (masked to the operand width) are pending, if read later
+static void SetLazy(struct Em *e, int kind, unsigned bits) {
+  e->lz = K_NONE;
+  if (!NeedFlags(e)) return;
+  if (kind != K_LOGIC) Get(e, L_X), Set(e, L_FX), Get(e, L_Y), Set(e, L_FY);
+  Get(e, L_Z), Set(e, L_FZ);
+  e->lz = kind;
+  e->lzbits = bits;
+  e->lzpc = e->pc;
+}
+// make the pending flags real; the code that follows on this path reads those in L_F
+static void SettleFlags(struct Em *e) {
+  int need;
+  if (!e->lz) return;
+  if ((need = FlagsAt(e, e->pc))) EmitFlags(e, need);
+  e->lz = K_NONE;
+}
+// on a path that leaves the straight line (slow path that may fault, handler): real there,
+// still pending on the other
+static void FlagsForFault(struct Em *e) {
+  int need;
+  if (e->lz && e->lzpc != e->pc && (need = FlagsAt(e, e->pc))) EmitFlags(e, need);
+}
+// these leave the pending flags alone or replace them all, and call no handler
+static bool KeepsLazy(u64 rde) {
+  unsigned op = Mopcode(rde), r = ModrmReg(rde);
+  if (op < 0x040) return (op & 7) < 6 && (op >> 3) != 2 && (op >> 3) != 3;
+  switch (op) {
+    case 0x080: case 0x081: case 0x083: return r != 2 && r != 3;
+    case 0x084: case 0x085: case 0x0A8: case 0x0A9: case 0x088: case 0x089: case 0x08A:
+    case 0x08B: case 0x08D: case 0x0C6: case 0x0C7: case 0x0B0 ... 0x0BF: case 0x1B6:
+    case 0x1B7: case 0x1BE: case 0x1BF: case 0x063: case 0x050 ... 0x05F: case 0x070 ... 0x07F:
+    case 0x180 ... 0x18F: case 0x140 ... 0x14F: case 0x190 ... 0x19F: case 0x11E: case 0x11F:
+      return true;
+    default: return false;
+  }
+}
+
+// a kept value in the width it is compared in: i64, or i32 (sign-extended if asked)
+static void LzGet(struct Em *e, u8 local, bool sgn) {
+  Get(e, local);
+  if (e->lzbits == 64) return;
+  Op(e, 0xa7);
+  if (sgn && e->lzbits < 32) Op(e, e->lzbits == 8 ? 0xc0 : 0xc1);  // i32.extend8_s/16_s
+}
+static void LzCmp(struct Em *e, u8 op64) {
+  Op(e, e->lzbits == 64 ? op64 : op64 - 0x0b);  // i64.eq.. -> i32.eq..
+}
+static void LzZero(struct Em *e) {
+  if (e->lzbits == 64) {
+    I64(e, 0);
+  } else {
+    I32(e, 0);
+  }
+}
+
+// condition cc from the kept operands; false: needs the flags word
+static bool LazyCond(struct Em *e, unsigned cc) {
+  static const u8 kCmp[8] = {0, 0x54, 0x51, 0x58, 0, 0, 0x53, 0x57};  // lt_u eq le_u . . lt_s le_s
+  static const u8 kNot[8] = {0, 0x5a, 0x52, 0x56, 0, 0, 0x59, 0x55};  // ge_u ne gt_u . . ge_s gt_s
+  unsigned c = cc >> 1;
+  bool neg = cc & 1;
+  switch (c) {
+    case 2:  // E
+      LzGet(e, L_FZ, false), LzZero(e), LzCmp(e, neg ? 0x52 : 0x51);
+      return true;
+    case 4:  // S
+      LzGet(e, L_FZ, true), LzZero(e), LzCmp(e, neg ? 0x59 : 0x53);
+      return true;
+    case 5:  // P
+      return false;
+    default:
+      break;
+  }
+  if (e->lz == K_SUB && c) {
+    LzGet(e, L_FX, c >= 6), LzGet(e, L_FY, c >= 6), LzCmp(e, neg ? kNot[c] : kCmp[c]);
+    return true;
+  }
+  if (e->lz == K_LOGIC) {  // CF = OF = 0
+    if (c < 2) {
+      I32(e, neg);
+    } else if (c == 3) {
+      LzGet(e, L_FZ, false), LzZero(e), LzCmp(e, neg ? 0x52 : 0x51);
+    } else {
+      LzGet(e, L_FZ, true), LzZero(e), LzCmp(e, neg ? kNot[c] : kCmp[c]);
+    }
+    return true;
+  }
+  if (e->lz == K_ADD && c == 1) {
+    LzGet(e, L_FZ, false), LzGet(e, L_FY, false), LzCmp(e, neg ? 0x5a : 0x54);
+    return true;
+  }
+  return false;
 }
 
 // i32 condition for jcc code cc (0..15) from m->flags
 static void EmitCond(struct Em *e, unsigned cc) {
-  Get(e, L_M);
-  Mem(e, 0x28, 2, kOffFlags);
+  if (e->lz) {
+    if (LazyCond(e, cc)) return;
+    EmitFlags(e, FlagsAt(e, e->pc));
+    e->lz = K_NONE;
+  }
+  GetF(e);
   Set(e, L_H);  // reuse the i32 local
   switch (cc >> 1) {
     case 0:  // O
@@ -845,140 +1216,150 @@ static unsigned Lg(u64 rde) {
 
 // i32: something needs the dispatcher (signal, code or page-table change)
 static void AttnCond(struct Em *e) {
-  Get(e, L_M), Mem(e, 0x2d, 0, kOffAttn);
-  Get(e, L_M), Mem(e, 0x2d, 0, kOffInval), Op(e, 0x72);
-  Get(e, L_M), Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated)), Op(e, 0x72);
-}
-
-// leave with m->ip set: tail-call the module's next function, which goes straight on to the
-// translated block at m->ip when there is one (else back to the dispatcher)
-static void Chain(struct Em *e) {
-#ifdef BLINK_JITCHAIN
-  Get(e, L_M);
-  WB(e->c, 0x12), WUleb(e->c, F_IMPORTS + g_nfun);  // return_call next
-#else
-  Op(e, 0x0f);
+  GetM(e), Mem(e, 0x2d, 0, kOffAttn);
+  GetM(e), Mem(e, 0x2d, 0, kOffInval), Op(e, 0x72);
+  GetM(e), Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated)), Op(e, 0x72);
+#ifdef BLINK_JITBLOCK
+  GetG(e), I32(e, kBlockTick), Op(e, 0x6a), Mem(e, 0x28, 2, 0), Op(e, 0x72);
 #endif
 }
 
-static int RegionIndex(struct Em *e, u64 pc) {
+// BLINK_WASMJIT_<name>=N: tuning, for measurements
+static int Knob(int i) {
+  static const char *const kName[] = {"BLINK_WASMJIT_BLOCKS", "BLINK_WASMJIT_INSNS",
+                                      "BLINK_WASMJIT_DYN", "BLINK_WASMJIT_GROW"};
+  static const int kDef[] = {BLINK_REGION, BLINK_REGION_INSNS, BLINK_DYN_PER_JUMP,
+                             BLINK_GROW_PER_BYTE};
+  static int v[4] = {-1, -1, -1, -1};
+  if (v[i] < 0) {
+    const char *s = getenv(kName[i]);
+    v[i] = s ? atoi(s) : kDef[i];
+    if (v[i] > kDef[i] && i < 2) v[i] = kDef[i];
+  }
+  return v[i];
+}
+
+static u32 JitMapSlot(struct JitRegion *rg, u64 pc) {
+  return (pc ^ (pc >> 7)) & (rg->nmap - 1);
+}
+
+// stopping because of AttnCond: the host's word becomes Blink's own flag, so that the dispatcher returns
+// to the loop that answers it (else it would come straight back, a block at a time)
+static void TakeTick(struct Em *e) {
+#ifdef BLINK_JITBLOCK
+  GetG(e), I32(e, kBlockTick), Op(e, 0x6a), Mem(e, 0x28, 2, 0);
+  If(e, 0x40);
+  GetM(e), I32(e, 1), Mem(e, 0x3a, 0, kOffAttn);
+  End(e);
+#endif
+}
+
+static int RegionIndex(struct JitRegion *rg, u64 pc) {
   unsigned i;
-  for (i = 0; i < e->rg->nb; ++i) {
-    if (e->rg->pc[i] == pc) return i;
+  for (i = 0; i < rg->nb; ++i) {
+    if (rg->pc[i] == pc) return i;
   }
   return -1;
 }
 
-// go to IP0 + rel: within the region if it's one of its blocks (and nothing needs
-// the dispatcher: signal, code or page-table change), else m->ip = it; return
-static void Exit(struct Em *e, i64 rel) {
-  int t = RegionIndex(e, e->j->pc + rel);
+// a counter for one way out of the region (from: the ret or indirect jump, 0 = fixed target)
+static i32 NewSite(struct Em *e, u64 from) {
+  unsigned i = e->rg->nsites++;
+  if (!e->rg->sites) return 1;  // first pass
+  e->rg->sites[i].count = 0;
+  e->rg->sites[i].rg = e->rg;
+  e->rg->sites[i].from = from;
+  return (i32)(uintptr_t)(e->rg->sites + i);
+}
+
+// leave the function with L_NIP as the next ip: to the dispatcher (site 0), or on to the
+// translated block there, counted by the site
+static void Leave(struct Em *e, i32 site) {
+  I32(e, site);
+  Set(e, L_SITE);
+  Br(e, e->outdepth);
+}
+
+// go to guest pc: within the region if it's one of its blocks (going back only if nothing
+// needs the dispatcher: signal, code or page-table change), else out
+static void Exit(struct Em *e, u64 pc) {
+  int t = RegionIndex(e->rg, pc), need;
+  if (e->lz && (need = FlagsAt(e, pc))) EmitFlags(e, need);
   if (t > e->cur) {  // a later block: its wasm block is still open, br lands on its code
     Stat(e, JS_XIN);  // (forward only, so no loop can form without the checks below)
-    WB(e->c, 0x0c), WUleb(e->c, e->depth - (e->loopdepth + (int)e->rg->nb - t));
+    Br(e, e->loopdepth + (int)e->rg->nb - t);
     return;
   }
-  if (t < 0 && (t = LinkIndex(e->j->pc + rel)) >= 0) {  // tail call: no dispatcher
-    AttnCond(e);
-    If(e, 0x40);
-    StoreIpRel(e, rel);
-    Op(e, 0x0f);
-    End(e);
-    Stat(e, JS_XLINK);
-    StoreIpRel(e, rel);  // its IP0
-    Get(e, L_M);
-    WB(e->c, 0x12), WUleb(e->c, F_IMPORTS + t);  // return_call
-    return;
-  }
+  I64(e, pc), Set(e, L_NIP);
   if (t >= 0) {
     AttnCond(e);
     If(e, 0x40);
     Stat(e, JS_XATTN);
-    StoreIpRel(e, rel);
-    Op(e, 0x0f);
+    TakeTick(e);
+    Leave(e, 0);
     End(e);
     Stat(e, JS_XIN);
+    if (t == e->cur && e->selfdepth) {
+      Br(e, e->selfdepth);
+      return;
+    }
     I32(e, t);
     Set(e, L_K);
-    WB(e->c, 0x0c), WUleb(e->c, e->depth - e->loopdepth);  // br to the loop
+    Br(e, e->loopdepth);
     return;
   }
-  Stat(e, ((e->j->pc + rel) ^ e->j->pc) & -4096 ? JS_XPAGE : JS_XSAME);
-  StoreIpRel(e, rel);
-  Chain(e);
+  Stat(e, (pc ^ e->pc) & -4096 ? JS_XPAGE : JS_XSAME);
+  Leave(e, NewSite(e, 0));
 }
 
-// ret: if L_T is the return site of a call made in this region, jump there
-static void RetInRegion(struct Em *e) {
-  struct JitRegion *rg = e->rg;
-  unsigned i, k, last;
-  u64 p, rde;
-  for (i = 0; i < rg->nb; ++i) {
-    p = rg->pc[i];
-    last = 0;
-    for (k = rg->start[i]; k < rg->start[i + 1]; ++k) {
-      rde = ((struct XedDecodedInst *)rg->ins[k].xedd)->op.rde;
-      p += Oplength(rde);
-      last = Mopcode(rde);
-    }
-    if (last != 0x0E8 || RegionIndex(e, p) < 0) continue;
-    Get(e, L_T);
-    Get(e, L_IP0);
-    I64(e, p - rg->pc[0]);
-    Op(e, 0x7c);
+// ret and indirect jumps, target in a local: compare with the blocks of the region it was
+// seen to go to (rg->dyn, found by the site's counter), else out
+static void ExitTo(struct Em *e, u8 target) {
+  unsigned i;
+  for (i = 0; i < e->rg->ndyn; ++i) {
+    if (e->rg->dyn[i].from != e->pc) continue;
+    Get(e, target);
+    I64(e, e->rg->dyn[i].to);
     Op(e, 0x51);  // i64.eq
     If(e, 0x40);
-    Exit(e, p - rg->pc[0]);
+    Exit(e, e->rg->dyn[i].to);
     End(e);
   }
-}
-
-// call rel32 as a wasm call of the target's function (return address already pushed):
-// its ret returns here; go on at the return address if that's where the guest went,
-// else back to the dispatcher (longjmp, signal, ...). Depth-limited.
-#define BLINK_JIT_DEPTH 256
-static bool DirectCall(struct Em *e, i64 rel) {
-  int f;
-  u32 d = (u32)(uintptr_t)&e->bc->jdepth;
-  if (RegionIndex(e, e->j->pc + rel) >= 0 || (f = LinkIndex(e->j->pc + rel)) < 0) {
-    return false;
+  Get(e, target), Set(e, L_NIP);
+  if (e->rg->nb > 1) {
+    // another block of the region: t = map[slot]; if (t >> 8 == target && !attention) go on there
+    Get(e, target);
+    Get(e, target), I64(e, 7), Op(e, 0x88), Op(e, 0x85);  // shr_u, xor
+    Op(e, 0xa7), I32(e, e->rg->nmap - 1), Op(e, 0x71);
+    I32(e, 3), Op(e, 0x74), AddG(e);
+    Mem(e, 0x29, 3, (u32)(uintptr_t)e->rg->map);
+    WB(e->c, 0x22), WB(e->c, L_D);  // tee
+    I64(e, 8), Op(e, 0x88);
+    Get(e, L_NIP), Op(e, 0x51);
+    AttnCond(e), Op(e, 0x45), Op(e, 0x71);
+    If(e, 0x40);
+    Stat(e, JS_XIN);
+    Get(e, L_D), Op(e, 0xa7), I32(e, 255), Op(e, 0x71), Set(e, L_K);
+    Br(e, e->loopdepth);
+    End(e);
   }
-  I32(e, d), Mem(e, 0x28, 2, 0), I32(e, BLINK_JIT_DEPTH), Op(e, 0x49);  // i32.lt_u
-  AttnCond(e), Op(e, 0x45), Op(e, 0x71);
-  If(e, 0x40);
-  Stat(e, JS_XCALL);
-  I32(e, d), I32(e, d), Mem(e, 0x28, 2, 0), I32(e, 1), Op(e, 0x6a), Mem(e, 0x36, 2, 0);
-  StoreIpRel(e, rel);
-  Get(e, L_M);
-  Call(e, F_IMPORTS + f);
-  I32(e, d), I32(e, d), Mem(e, 0x28, 2, 0), I32(e, 1), Op(e, 0x6b), Mem(e, 0x36, 2, 0);
-  Get(e, L_M), Mem(e, 0x29, 3, kOffIp);
-  Get(e, L_IP0), I64(e, e->next), Op(e, 0x7c);
-  Op(e, 0x51);
-  If(e, 0x40);
-  Exit(e, e->next);
-  End(e);
-  Op(e, 0x0f);  // somewhere else: m->ip is set
-  Else(e);
-  Exit(e, rel);
-  End(e);
-  return true;
+  Leave(e, NewSite(e, e->pc));
 }
 
 static void EmPush(struct Em *e, u8 val) {
-  Get(e, L_M);
-  Mem(e, 0x29, 3, kOffSp);
+  LoadReg(e, 4);
   I64(e, 8);
   Op(e, 0x7d);
   Set(e, L_VA);
+  UseWindow(e, 4);
   EmitStore(e, 3, val);
   StoreRegFrom(e, 4, L_VA);
 }
 
 static void EmPop(struct Em *e) {  // -> L_T
-  Get(e, L_M);
-  Mem(e, 0x29, 3, kOffSp);
+  LoadReg(e, 4);
   Set(e, L_VA);
+  UseWindow(e, 4);
   EmitLoad(e, 3);
   Set(e, L_T);
   Get(e, L_VA);
@@ -999,7 +1380,6 @@ static bool ByteRegOk(u64 rde, unsigned r) {
   return Rex(rde) || r < 4;
 }
 static void StoreByteReg(struct Em *e, unsigned r, u8 val) {  // low byte only
-  Get(e, L_M);
   LoadReg(e, r);
   I64(e, ~(i64)0xff);
   Op(e, 0x83);
@@ -1007,10 +1387,9 @@ static void StoreByteReg(struct Em *e, unsigned r, u8 val) {  // low byte only
   I64(e, 0xff);
   Op(e, 0x83);
   Op(e, 0x84);  // i64.or
-  Mem(e, 0x37, 3, kOffRegs + 8 * r);
+  SetReg(e, r);
 }
 static void StoreWordReg(struct Em *e, unsigned r, u8 val) {  // low 16 bits only
-  Get(e, L_M);
   LoadReg(e, r);
   I64(e, ~(i64)0xffff);
   Op(e, 0x83);
@@ -1018,7 +1397,7 @@ static void StoreWordReg(struct Em *e, unsigned r, u8 val) {  // low 16 bits onl
   I64(e, 0xffff);
   Op(e, 0x83);
   Op(e, 0x84);
-  Mem(e, 0x37, 3, kOffRegs + 8 * r);
+  SetReg(e, r);
 }
 static void ReadEw(struct Em *e) {
   if (IsModrmRegister(e->rde)) {
@@ -1079,7 +1458,7 @@ static void Alu(struct Em *e, int alu, unsigned lg, int dst) {
   }
   MaskLg(e, lg);
   Set(e, L_Z);
-  if (NeedFlags(e)) EmitFlags(e, kind, 8 << lg);
+  SetLazy(e, kind, 8 << lg);
   if (write) {
     if (dst == DST_EV) {
       if (lg) {
@@ -1088,7 +1467,11 @@ static void Alu(struct Em *e, int alu, unsigned lg, int dst) {
         WriteEb(e, L_Z);
       }
     } else if (dst == DST_GV) {
-      StoreRegFrom(e, RexrReg(e->rde), L_Z);
+      if (lg == 1) {
+        StoreWordReg(e, RexrReg(e->rde), L_Z);
+      } else {
+        StoreRegFrom(e, RexrReg(e->rde), L_Z);
+      }
     } else if (lg) {
       StoreRegFrom(e, dst, L_Z);
     } else {
@@ -1122,7 +1505,7 @@ static void Guard(struct Em *e, unsigned size, bool write, bool align, bool mx) 
     any = true;
   }
   if (mx) {
-    Get(e, L_M), Mem(e, 0x28, 2, kOffMxcsr), I32(e, 0x6000), Op(e, 0x71), Op(e, 0x45);
+    GetM(e), Mem(e, 0x28, 2, kOffMxcsr), I32(e, 0x6000), Op(e, 0x71), Op(e, 0x45);
     if (any) Op(e, 0x71);
     any = true;
   }
@@ -1142,7 +1525,7 @@ static void GuardElse(struct Em *e, bool write) {
 // push the i32 base address of the r/m xmm operand (register file or host memory)
 static void XmmRm(struct Em *e, u32 *off, bool write) {
   if (IsModrmRegister(e->rde)) {
-    Get(e, L_M);
+    GetM(e);
     *off = kOffXmm(RexbRm(e->rde));
   } else {
     HostAddr(e, write);
@@ -1150,7 +1533,7 @@ static void XmmRm(struct Em *e, u32 *off, bool write) {
   }
 }
 static void XmmReg(struct Em *e, unsigned r, u32 *off) {
-  Get(e, L_M);
+  GetM(e);
   *off = kOffXmm(r);
 }
 // copy n (4, 8 or 16) bytes from r/m to xmm reg (load form) or from reg to r/m
@@ -1170,8 +1553,8 @@ static void XmmCopy(struct Em *e, bool store, unsigned n) {
   }
 }
 static void XmmZero(struct Em *e, unsigned r, unsigned from) {  // bytes from..15
-  if (from == 4) Get(e, L_M), I32(e, 0), Mem(e, 0x36, 0, kOffXmm(r) + 4);
-  if (from <= 8) Get(e, L_M), I64(e, 0), Mem(e, 0x37, 0, kOffXmm(r) + 8);
+  if (from == 4) GetM(e), I32(e, 0), Mem(e, 0x36, 0, kOffXmm(r) + 4);
+  if (from <= 8) GetM(e), I64(e, 0), Mem(e, 0x37, 0, kOffXmm(r) + 8);
 }
 
 // push an f64 (k 8) or f32 (k 4) from the bits in an i64 local
@@ -1202,42 +1585,6 @@ static void VZero(struct Em *e) {  // v128.const 0
   static const u8 z[16];
   VOp(e, 0x0c);
   WBytes(e->c, z, 16);
-}
-
-// SSE2 integer ops with a 66 prefix: x86 op -> wasm SIMD binary op (same lane semantics)
-static u32 VBinary(unsigned op) {
-  switch (op) {
-    case 0x174: return 0x23;  // pcmpeqb  i8x16.eq
-    case 0x175: return 0x2d;  // pcmpeqw  i16x8.eq
-    case 0x176: return 0x37;  // pcmpeqd  i32x4.eq
-    case 0x164: return 0x27;  // pcmpgtb  i8x16.gt_s
-    case 0x165: return 0x31;  // pcmpgtw  i16x8.gt_s
-    case 0x166: return 0x3b;  // pcmpgtd  i32x4.gt_s
-    case 0x1DA: return 0x77;  // pminub   i8x16.min_u
-    case 0x1DE: return 0x79;  // pmaxub   i8x16.max_u
-    case 0x1EA: return 0x96;  // pminsw   i16x8.min_s
-    case 0x1EE: return 0x98;  // pmaxsw   i16x8.max_s
-    case 0x1FC: return 0x6e;  // paddb
-    case 0x1FD: return 0x8e;  // paddw
-    case 0x1FE: return 0xae;  // paddd
-    case 0x1D4: return 0xce;  // paddq
-    case 0x1F8: return 0x71;  // psubb
-    case 0x1F9: return 0x91;  // psubw
-    case 0x1FA: return 0xb1;  // psubd
-    case 0x1FB: return 0xd1;  // psubq
-    case 0x1DC: return 0x70;  // paddusb  i8x16.add_sat_u
-    case 0x1DD: return 0x90;  // paddusw
-    case 0x1D8: return 0x73;  // psubusb  i8x16.sub_sat_u
-    case 0x1D9: return 0x93;  // psubusw
-    case 0x1EC: return 0x6f;  // paddsb   i8x16.add_sat_s
-    case 0x1ED: return 0x8f;  // paddsw
-    case 0x1E8: return 0x72;  // psubsb   i8x16.sub_sat_s
-    case 0x1E9: return 0x92;  // psubsw
-    case 0x1E0: return 0x7b;  // pavgb    i8x16.avgr_u
-    case 0x1E3: return 0x9b;  // pavgw
-    case 0x1D5: return 0x95;  // pmullw   i16x8.mul
-    default: return 0;
-  }
 }
 
 // -1: not one of these, else Sse's result
@@ -1311,7 +1658,7 @@ static int SseV(struct Em *e, unsigned op) {
             (op == 0x173 && (t == 3 || t == 7)))) {
         return 0;
       }
-      Get(e, L_M);
+      GetM(e);
       if (op == 0x173 && (t == 3 || t == 7)) {  // psrldq / pslldq: bytes
         for (i = 0; i < 16; ++i) {
           if (t == 3) {
@@ -1320,7 +1667,7 @@ static int SseV(struct Em *e, unsigned op) {
             lanes[i] = i >= n ? i - n : 16;
           }
         }
-        Get(e, L_M), VMem(e, 0x00, kOffXmm(x));
+        GetM(e), VMem(e, 0x00, kOffXmm(x));
         VZero(e);
         VShuffle(e, lanes);
         VMem(e, 0x0b, kOffXmm(x));
@@ -1340,7 +1687,7 @@ static int SseV(struct Em *e, unsigned op) {
       if (n >= es) {  // everything shifted out
         VZero(e);
       } else {
-        Get(e, L_M), VMem(e, 0x00, kOffXmm(x));
+        GetM(e), VMem(e, 0x00, kOffXmm(x));
         I32(e, n);
         VOp(e, sub);
       }
@@ -1348,7 +1695,7 @@ static int SseV(struct Em *e, unsigned op) {
       return 1;
     case 0x1D7:  // pmovmskb Gd, Ux
       if (!Osz(rde) || Rep(rde) || mem) return 0;
-      Get(e, L_M), VMem(e, 0x00, kOffXmm(x));
+      GetM(e), VMem(e, 0x00, kOffXmm(x));
       VOp(e, 0x64);  // i8x16.bitmask
       Op(e, 0xad);   // i64.extend_i32_u
       Set(e, L_Z);
@@ -1356,7 +1703,7 @@ static int SseV(struct Em *e, unsigned op) {
       return 1;
     case 0x150:  // movmskps (none) / movmskpd (66) Gd, Ux
       if (Rep(rde) || mem) return 0;
-      Get(e, L_M), VMem(e, 0x00, kOffXmm(x));
+      GetM(e), VMem(e, 0x00, kOffXmm(x));
       VOp(e, Osz(rde) ? 0xc4 : 0xa4);  // i64x2 / i32x4 .bitmask
       Op(e, 0xad);
       Set(e, L_Z);
@@ -1524,7 +1871,7 @@ static bool Sse(struct Em *e, unsigned op) {
       if (Rep(rde) || !Osz(rde)) return false;
       k = Rexw(rde) ? 8 : 4;
       Guard(e, k, false, false, false);
-      Get(e, L_M);
+      GetM(e);
       if (mem) {
         HostAddr(e, false);
         Mem(e, k == 8 ? 0x29 : 0x35, 0, 0);  // i64.load / i64.load32_u
@@ -1550,12 +1897,11 @@ static bool Sse(struct Em *e, unsigned op) {
       Guard(e, k, true, false, false);
       if (mem) {
         HostAddr(e, true);
-        Get(e, L_M), Mem(e, k == 8 ? 0x29 : 0x28, 0, kOffXmm(r));
+        GetM(e), Mem(e, k == 8 ? 0x29 : 0x28, 0, kOffXmm(r));
         Mem(e, k == 8 ? 0x37 : 0x36, 0, 0);
       } else {
-        Get(e, L_M);
-        Get(e, L_M), Mem(e, k == 8 ? 0x29 : 0x35, 0, kOffXmm(r));
-        Mem(e, 0x37, 3, kOffRegs + 8 * RexbRm(rde));
+        GetM(e), Mem(e, k == 8 ? 0x29 : 0x35, 0, kOffXmm(r));
+        SetReg(e, RexbRm(rde));
       }
       GuardElse(e, true);
       return true;
@@ -1636,12 +1982,10 @@ static bool Sse(struct Em *e, unsigned op) {
         If(e, 0x40);
         Fallback(e, false);
         Else(e);
-        Get(e, L_M), Get(e, L_M), Mem(e, 0x28, 2, kOffMxcsr), I32(e, ~1), Op(e, 0x71);
+        GetM(e), GetM(e), Mem(e, 0x28, 2, kOffMxcsr), I32(e, ~1), Op(e, 0x71);
         Mem(e, 0x36, 2, kOffMxcsr);
       }
-      Get(e, L_M);
-      Get(e, L_M);
-      Mem(e, 0x28, 2, kOffFlags);
+      GetF(e);
       I32(e, ~(CF | ZF | SF | OF | AF | 0xFF000000u));
       Op(e, 0x71);
       Get(e, L_H);  // ZF = unordered | equal
@@ -1659,7 +2003,7 @@ static bool Sse(struct Em *e, unsigned op) {
       I32(e, 24);
       Op(e, 0x74);
       Op(e, 0x72);
-      Mem(e, 0x36, 2, kOffFlags);
+      SetF(e);
       if (op == 0x12F) End(e);
       GuardElse(e, false);
       return true;
@@ -1681,11 +2025,9 @@ static void IncDec(struct Em *e, unsigned lg, bool dec) {
   Op(e, dec ? 0x7d : 0x7c);
   MaskLg(e, lg);
   Set(e, L_Z);
-  if (NeedFlags(e)) {
-    I64(e, 1);
-    Set(e, L_Y);
-    EmitFlags(e, dec ? K_DEC : K_INC, 8 << lg);
-  }
+  I64(e, 1);
+  Set(e, L_Y);
+  SetLazy(e, dec ? K_DEC : K_INC, 8 << lg);
 }
 
 // value (zero-extended, lg 2 or 3) on the stack, count in local cnt -> L_Z
@@ -1722,8 +2064,7 @@ static void EmitShiftFlags(struct Em *e, unsigned alu, unsigned bits, bool dbl) 
     Get(e, L_Y), I64(e, 1), Op(e, 0x7d), Op(e, alu == 7 ? 0x87 : 0x88);
   }
   I64(e, 1), Op(e, 0x83), Set(e, L_T);
-  Get(e, L_M);
-  Get(e, L_M), Mem(e, 0x28, 2, kOffFlags);
+  GetF(e);
   I32(e, ~(CF | ZF | SF | OF | AF | 0xFF000000u)), Op(e, 0x71);
   Get(e, L_T), Op(e, 0xa7), Op(e, 0x72);
   OrZsp(e, bits);
@@ -1737,19 +2078,18 @@ static void EmitShiftFlags(struct Em *e, unsigned alu, unsigned bits, bool dbl) 
     I64(e, bits - 1), Op(e, 0x88), I64(e, 1), Op(e, 0x83);
   }
   if (alu != 7) Op(e, 0xa7), I32(e, FLAGS_OF), Op(e, 0x74), Op(e, 0x72);
-  Mem(e, 0x36, 2, kOffFlags);
+  SetF(e);
 }
 
 // adc (sbb = false) / sbb as Blink's Adc/Sbb: X, Y operands (masked) -> Z; A = x +/- cf
 static void AdcSbb(struct Em *e, bool sbb, unsigned lg) {
   unsigned bits = 8 << lg;
   Get(e, L_X);
-  Get(e, L_M), Mem(e, 0x28, 2, kOffFlags), I32(e, 1), Op(e, 0x71), Op(e, 0xad);
+  GetF(e), I32(e, 1), Op(e, 0x71), Op(e, 0xad);
   Op(e, sbb ? 0x7d : 0x7c), MaskLg(e, lg), Set(e, L_A);
   Get(e, L_A), Get(e, L_Y), Op(e, sbb ? 0x7d : 0x7c), MaskLg(e, lg), Set(e, L_Z);
   if (!NeedFlags(e)) return;
-  Get(e, L_M);
-  Get(e, L_M), Mem(e, 0x28, 2, kOffFlags);
+  GetF(e);
   I32(e, ~(CF | ZF | SF | OF | AF | 0xFF000000u)), Op(e, 0x71);
   if (sbb) {  // cf = (x < t) | (t < z)
     Get(e, L_X), Get(e, L_A), Op(e, 0x54), Get(e, L_A), Get(e, L_Z), Op(e, 0x54);
@@ -1769,7 +2109,7 @@ static void AdcSbb(struct Em *e, bool sbb, unsigned lg) {
   Get(e, L_Z), Get(e, L_X), Op(e, 0x85);  // of = ((z ^ x) & (sbb ? x ^ y : z ^ y)) >> bits-1
   Get(e, sbb ? L_X : L_Z), Get(e, L_Y), Op(e, 0x85);
   Op(e, 0x83), I64(e, bits - 1), Op(e, 0x88), Op(e, 0xa7), I32(e, FLAGS_OF), Op(e, 0x74), Op(e, 0x72);
-  Mem(e, 0x36, 2, kOffFlags);
+  SetF(e);
 }
 
 static void Bswap(struct Em *e, unsigned lg, unsigned r) {
@@ -1846,12 +2186,11 @@ static bool MulDiv(struct Em *e, unsigned lg, unsigned k) {
     StoreRegFrom(e, 0, L_A);
     StoreRegFrom(e, 2, L_B);
     if (NeedFlags(e)) {  // CF = OF = overflow; the rest as before
-      Get(e, L_M);
-      Get(e, L_M), Mem(e, 0x28, 2, kOffFlags);
+      GetF(e);
       I32(e, ~(CF | OF)), Op(e, 0x71);
       Get(e, L_H), Op(e, 0x72);
       Get(e, L_H), I32(e, FLAGS_OF), Op(e, 0x74), Op(e, 0x72);
-      Mem(e, 0x36, 2, kOffFlags);
+      SetF(e);
     }
     return true;
   }
@@ -1912,7 +2251,7 @@ static bool StringOp(struct Em *e, unsigned op) {
       Lock(rde) || Sego(rde)) {
     return false;
   }
-  Get(e, L_M), Mem(e, 0x28, 2, kOffFlags);
+  GetF(e);
   I32(e, 1 << FLAGS_DF), Op(e, 0x71), Op(e, 0x45);
   if (Rep(rde)) LoadReg(e, 1), I64(e, 64), Op(e, 0x58), Op(e, 0x71);  // rcx <= 64
   If(e, 0x40);
@@ -1983,6 +2322,15 @@ static bool Native(struct Em *e, bool *ends) {
   switch (op) {
     case 0x001: case 0x009: case 0x021: case 0x029: case 0x031: case 0x039:
       // alu Ev, Gv
+      if (IsPlain16(rde)) {
+        ReadEw(e);
+        Set(e, L_X);
+        LoadReg(e, RexrReg(rde));
+        MaskLg(e, 1);
+        Set(e, L_Y);
+        Alu(e, (Opcode(rde) & 070) >> 3, 1, DST_EV);
+        return true;
+      }
       if (!IsPlain(rde)) return false;
       alu = (Opcode(rde) & 070) >> 3;
       ReadEv(e, lg);
@@ -1994,6 +2342,15 @@ static bool Native(struct Em *e, bool *ends) {
       return true;
     case 0x003: case 0x00B: case 0x023: case 0x02B: case 0x033: case 0x03B:
       // alu Gv, Ev
+      if (IsPlain16(rde)) {
+        ReadEw(e);
+        Set(e, L_Y);
+        LoadReg(e, RexrReg(rde));
+        MaskLg(e, 1);
+        Set(e, L_X);
+        Alu(e, (Opcode(rde) & 070) >> 3, 1, DST_GV);
+        return true;
+      }
       if (!IsPlain(rde)) return false;
       alu = (Opcode(rde) & 070) >> 3;
       ReadEv(e, lg);
@@ -2019,6 +2376,14 @@ static bool Native(struct Em *e, bool *ends) {
       }
       return true;
     case 0x081: case 0x083:  // alu Ev, imm
+      if (IsPlain16(rde) && IsAluOk(ModrmReg(rde))) {
+        ReadEw(e);
+        Set(e, L_X);
+        I64(e, e->uimm0 & 0xffff);
+        Set(e, L_Y);
+        Alu(e, ModrmReg(rde), 1, DST_EV);
+        return true;
+      }
       if (NEWOPS && IsPlain(rde) && (ModrmReg(rde) == 2 || ModrmReg(rde) == 3)) {  // adc, sbb
         ReadEv(e, lg);
         Set(e, L_X);
@@ -2114,10 +2479,9 @@ static bool Native(struct Em *e, bool *ends) {
       Set(e, L_Y);
       ReadEv(e, lg);
       Set(e, L_X);
-      Get(e, L_M);  // CF = the bit; the rest of the flags stay
-      Get(e, L_M), Mem(e, 0x28, 2, kOffFlags), I32(e, ~CF), Op(e, 0x71);
+      GetF(e), I32(e, ~CF), Op(e, 0x71);
       Get(e, L_X), Get(e, L_Y), Op(e, 0x88), Op(e, 0xa7), I32(e, 1), Op(e, 0x71), Op(e, 0x72);
-      Mem(e, 0x36, 2, kOffFlags);
+      SetF(e);
       if (alu == 4) return true;
       Get(e, L_X), I64(e, 1), Get(e, L_Y), Op(e, 0x86);
       if (alu == 6) I64(e, -1), Op(e, 0x85);
@@ -2130,11 +2494,10 @@ static bool Native(struct Em *e, bool *ends) {
       if (!NEWOPS || !IsPlain(rde) || Rep(rde)) return false;  // f3: tzcnt/lzcnt
       ReadEv(e, lg);
       Set(e, L_X);
-      Get(e, L_M);
-      Get(e, L_M), Mem(e, 0x28, 2, kOffFlags);
+      GetF(e);
       I32(e, ~ZF), Op(e, 0x71);
       Get(e, L_X), Op(e, 0x50), I32(e, FLAGS_ZF), Op(e, 0x74), Op(e, 0x72);
-      Mem(e, 0x36, 2, kOffFlags);
+      SetF(e);
       if (op == 0x1BC) {
         Get(e, L_X), Op(e, 0x7a);  // i64.ctz
       } else {
@@ -2220,8 +2583,13 @@ static bool Native(struct Em *e, bool *ends) {
     case 0x1B7:  // movzx Gv, Ew
       if (!IsPlain(rde)) return false;
       if (IsModrmRegister(rde)) {
-        if (op == 0x1B6 && !Rex(rde) && RexbRm(rde) >= 4) return false;  // ah..bh
-        LoadReg(e, RexbRm(rde));
+        if (op == 0x1B6 && !ByteRegOk(rde, RexbRm(rde))) {  // ah..bh
+          LoadReg(e, RexbRm(rde) - 4);
+          I64(e, 8);
+          Op(e, 0x88);
+        } else {
+          LoadReg(e, RexbRm(rde));
+        }
         I64(e, op == 0x1B6 ? 0xff : 0xffff);
         Op(e, 0x83);
       } else {
@@ -2260,40 +2628,28 @@ static bool Native(struct Em *e, bool *ends) {
       if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
       EmitCond(e, Opcode(rde) & 15);
       If(e, 0x40);
-      Exit(e, (i64)e->next + e->disp);
+      Exit(e, e->next + e->disp);
       End(e);
       return true;
     case 0x0E9:  // jmp rel32
     case 0x0EB:  // jmp rel8
       if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
-      Exit(e, (i64)e->next + e->disp);
+      Exit(e, e->next + e->disp);
       *ends = true;
       return true;
     case 0x0E8:  // call rel32
       if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
-      Get(e, L_IP0);
       I64(e, e->next);
-      Op(e, 0x7c);
       Set(e, L_Z);
       EmPush(e, L_Z);
-      if (!DirectCall(e, (i64)e->next + e->disp)) Exit(e, (i64)e->next + e->disp);
+      Exit(e, e->next + e->disp);
       *ends = true;
       return true;
     case 0x0C3:  // ret
       if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
       EmPop(e);
-      RetInRegion(e);
       Stat(e, JS_XRET);
-      Get(e, L_M);
-      Get(e, L_T);
-      Mem(e, 0x37, 3, kOffIp);
-#ifdef BLINK_JITCHAIN
-      I32(e, (i32)(uintptr_t)&e->bc->jdepth), Mem(e, 0x28, 2, 0);
-      If(e, 0x40);
-      Op(e, 0x0f);  // inside a direct call: back to the caller
-      End(e);
-#endif
-      Chain(e);
+      ExitTo(e, L_T);
       *ends = true;
       return true;
     case 0x005: case 0x00D: case 0x025: case 0x02D: case 0x035: case 0x03D:
@@ -2480,17 +2836,12 @@ static bool Native(struct Em *e, bool *ends) {
           ReadEv(e, 3);
           Set(e, L_Y);
           if (ModrmReg(rde) == 2) {
-            Get(e, L_IP0);
             I64(e, e->next);
-            Op(e, 0x7c);
             Set(e, L_Z);
             EmPush(e, L_Z);
           }
           Stat(e, JS_XIND);
-          Get(e, L_M);
-          Get(e, L_Y);
-          Mem(e, 0x37, 3, kOffIp);
-          Chain(e);
+          ExitTo(e, L_Y);
           *ends = true;
           return true;
         case 6:  // push Eq
@@ -2627,8 +2978,23 @@ static bool Native(struct Em *e, bool *ends) {
   }
 }
 
-// call Blink's handler, as the interpreter would
+// call Blink's handler, as the interpreter would. top: in straight-line code (not in one arm
+// of an if), so what is known statically afterwards can change
+static bool KeepsRegs(unsigned op) {  // handlers that write no general register
+  return (op >= 0x110 && op <= 0x117) || (op >= 0x128 && op <= 0x12B) || op == 0x12E ||
+         op == 0x12F || (op >= 0x151 && op <= 0x16F) || (op >= 0x170 && op <= 0x176) ||
+         op == 0x17C || op == 0x17D || op == 0x17F || op == 0x1C2 || op == 0x1C4 || op == 0x1C6 ||
+         (op >= 0x1D0 && op <= 0x1D6) || (op >= 0x1D8 && op <= 0x1FE) || op == 0x200 ||
+         op == 0x12A || op == 0x30f;
+}
 static void Fallback(struct Em *e, bool last) {
+  bool top = e->depth == e->basedepth;
+  u32 regs;
+  if (top) {
+    SettleFlags(e);
+  } else {
+    FlagsForFault(e);
+  }
   SyncForCall(e);
   Get(e, L_M);
   I64(e, (i64)e->rde);
@@ -2636,7 +3002,7 @@ static void Fallback(struct Em *e, bool last) {
   I64(e, (i64)e->uimm0);
   CallOp(e, (void *)e->in->op);
   // if (m->stashaddr) CommitStash(m)
-  Get(e, L_M);
+  GetM(e);
   Mem(e, 0x29, 3, kOffStash);
   Op(e, 0x50);
   Op(e, 0x45);
@@ -2645,85 +3011,289 @@ static void Fallback(struct Em *e, bool last) {
   Call(e, F_STASH);
   End(e);
   ClearOplen(e);
-  if (!last) {
-    // leave unless ip is the next instruction and nothing needs attention
-    Get(e, L_M);
-    Mem(e, 0x29, 3, kOffIp);
-    Get(e, L_IP0);
-    I64(e, e->next);
-    Op(e, 0x7c);
-    Op(e, 0x52);
-    Get(e, L_M);
-    Mem(e, 0x2d, 0, kOffAttn);
-    Op(e, 0x72);
-    Get(e, L_M);
-    Mem(e, 0x2d, 0, kOffInval);
-    Op(e, 0x72);
-    If(e, 0x40);
+  if (last) {  // the handler has set m->ip: on to the block there (registers are stored)
     Stat(e, JS_XFB);
-    Op(e, 0x0f);
-    End(e);
+    Get(e, L_M);
+    WB(e->c, 0x12), WUleb(e->c, F_IMPORTS + g_nfun);  // return_call next
+    return;
+  }
+  // leave unless ip is the next instruction and nothing needs attention
+  GetM(e);
+  Mem(e, 0x29, 3, kOffIp);
+  I64(e, e->next);
+  Op(e, 0x52);
+  GetM(e);
+  Mem(e, 0x2d, 0, kOffAttn);
+  Op(e, 0x72);
+  GetM(e);
+  Mem(e, 0x2d, 0, kOffInval);
+  Op(e, 0x72);
+  GetM(e);  // (the handler may have taken a lock: what its last owner unmapped must be known now)
+  Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated));
+  Op(e, 0x72);
+  If(e, 0x40);
+  Stat(e, JS_XFB);
+  Op(e, 0x0f);
+  End(e);
+  regs = KeepsRegs(Mopcode(e->rde)) ? 0 : 0xffff;
+  if (GetFlagClobbers(e->rde) || regs) regs |= 1u << R_FLAGS;
+  Reload(e, e->loaded & regs);
+  if (top) {
+    e->dirty = 0;
+    e->win[0].base = e->win[1].base = -1;
+  } else {
+    CloseWindows(e);
   }
 }
 
-// one function per region: loop { block*nb { br_table k } code0 ... codeN-1 }
-static void TranslateRegion(struct Machine *m, struct BlockCache *bc,
-                            struct JitEntry *j, struct Wbuf *c) {
-  unsigned i, k, nb;
-  bool ends, called;
-  struct JitRegion *rg = j->rg;
-  struct Em e = {c, m, bc, j};
-  e.rg = rg;
-  nb = rg->nb;
-  WB(c, 3);  // locals: 6 x i64, 2 x i32, 4 x i64
-  WB(c, 6), WB(c, 0x7e);
-  WB(c, 2), WB(c, 0x7f);
-  WB(c, 4), WB(c, 0x7e);
-  Get(&e, L_M);
-  Mem(&e, 0x29, 3, kOffIp);
-  Set(&e, L_IP0);
-  if (JitTrace()) {  // bc->ring[bc->ringi++ & 63] = entry pc
-    u32 ri = (u32)(uintptr_t)&bc->ringi;
-    I32(&e, (i32)(uintptr_t)bc->ring), I32(&e, ri), Mem(&e, 0x28, 2, 0), I32(&e, 63), Op(&e, 0x71);
-    I32(&e, 3), Op(&e, 0x74), Op(&e, 0x6a), I64(&e, (i64)j->pc), Mem(&e, 0x37, 3, 0);
-    I32(&e, ri), I32(&e, ri), Mem(&e, 0x28, 2, 0), I32(&e, 1), Op(&e, 0x6a), Mem(&e, 0x36, 2, 0);
+// ---- regions ----
+
+struct Src {  // a block going into a region
+  u64 pc;
+  const struct BlockInsn *ins;
+  u32 n;
+};
+
+static u64 InsnRde(const struct BlockInsn *i) {
+  return ((const struct XedDecodedInst *)i->xedd)->op.rde;
+}
+static bool EndsStraight(u64 rde) {  // control never goes on to the next instruction
+  unsigned op = Mopcode(rde);
+  return op == 0x0E9 || op == 0x0EB || op == 0x0C3 ||
+         (op == 0x0FF && (ModrmReg(rde) == 2 || ModrmReg(rde) == 4));
+}
+
+// where a block goes: jcc/jmp/call targets, then the next instruction (after a call: its
+// return site); *last = the last instruction's pc
+static unsigned Successors(const struct Src *b, u64 *out, u64 *last) {
+  unsigned i, n = 0, op;
+  u64 p = b->pc, rde = 0;
+  for (i = 0; i < b->n; ++i) {
+    rde = InsnRde(b->ins + i);
+    *last = p;
+    p += Oplength(rde);
+    op = Mopcode(rde);
+    if ((op >= 0x070 && op <= 0x07F) || (op >= 0x180 && op <= 0x18F) || op == 0x0E8 ||
+        op == 0x0E9 || op == 0x0EB) {
+      out[n++] = p + ((const struct XedDecodedInst *)b->ins[i].xedd)->op.disp;
+    }
   }
-  WB(c, 0x03), WB(c, 0x40);  // loop
-  e.loopdepth = ++e.depth;
-  for (i = 0; i < nb; ++i) WB(c, 0x02), WB(c, 0x40), ++e.depth;
-  Get(&e, L_K);
-  WB(c, 0x0e), WUleb(c, nb - 1);  // br_table 0..nb-2, default nb-1
-  for (i = 0; i + 1 < nb; ++i) WUleb(c, i);
-  WUleb(c, nb - 1);
+  if (!EndsStraight(rde) || (Mopcode(rde) == 0x0FF && ModrmReg(rde) == 2)) out[n++] = p;
+  return n;
+}
+
+static int SrcIndex(const struct Src *s, unsigned nb, u64 pc) {
+  unsigned i;
   for (i = 0; i < nb; ++i) {
-    End(&e);  // code of block i follows
-    e.cur = i;
-    e.next = rg->pc[i] - rg->pc[0];
-    ends = called = false;
+    if (s[i].pc == pc) return i;
+  }
+  return -1;
+}
+
+// depth-first order from the first block, so that most jumps go forward
+struct Order {
+  const struct Src *s;
+  const struct JitDyn *dyn;
+  unsigned nb, ndyn, n;
+  u8 seen[BLINK_REGION], post[BLINK_REGION];
+};
+static void Visit(struct Order *o, unsigned b) {
+  u64 out[BLINK_BLOCK_INSNS + 2], last = 0;
+  unsigned i, n;
+  int t;
+  o->seen[b] = 1;
+  n = Successors(o->s + b, out, &last);
+  for (i = 0; i < n; ++i) {
+    if ((t = SrcIndex(o->s, o->nb, out[i])) >= 0 && !o->seen[t]) Visit(o, t);
+  }
+  for (i = 0; i < o->ndyn; ++i) {
+    if (o->dyn[i].from == last && (t = SrcIndex(o->s, o->nb, o->dyn[i].to)) >= 0 &&
+        !o->seen[t]) {
+      Visit(o, t);
+    }
+  }
+  o->post[o->n++] = b;
+}
+
+// a region of these blocks (s[0] is where it was first entered). A block ends where another
+// one starts: the jump there stays inside the region.
+static struct JitRegion *MakeRegion(struct BlockCache *bc, struct Src *s, unsigned nb,
+                                    const struct JitDyn *dyn, unsigned ndyn) {
+  static _Thread_local struct Order o;
+  struct JitRegion *rg;
+  unsigned i, k, total, nmap;
+  u64 p;
+  for (nmap = 16; nmap < nb * 4; nmap *= 2) {
+  }
+  for (total = i = 0; i < nb; ++i) {
+    for (p = s[i].pc, k = 0; k < s[i].n; ++k) {
+      if (k && SrcIndex(s, nb, p) >= 0) break;
+      p += Oplength(InsnRde(s[i].ins + k));
+    }
+    s[i].n = k;
+    total += k;
+  }
+  memset(&o, 0, sizeof(o));
+  o.s = s, o.nb = nb, o.dyn = dyn, o.ndyn = ndyn;
+  for (i = 0; i < nb; ++i) {
+    if (!o.seen[i]) Visit(&o, i);
+  }
+  if (!(rg = (struct JitRegion *)malloc(sizeof(*rg) + nb * sizeof(u64) + ndyn * sizeof(*dyn) +
+                                        total * sizeof(struct BlockInsn) + nmap * sizeof(u64) +
+                                        (nb + 1) * sizeof(u32)))) {
+    return 0;
+  }
+  rg->magic = kJitRegionLive;
+  rg->nb = nb, rg->ndyn = ndyn, rg->nsites = 0, rg->slot = 0;
+  rg->sites = 0;
+  rg->pc = (u64 *)(rg + 1);
+  rg->dyn = (struct JitDyn *)(rg->pc + nb);
+  rg->ins = (struct BlockInsn *)(rg->dyn + ndyn);
+  rg->map = (u64 *)(rg->ins + total);
+  rg->start = (u32 *)(rg->map + nmap);
+  rg->nmap = nmap;
+  memset(rg->map, 0, nmap * sizeof(u64));
+  memcpy(rg->dyn, dyn, ndyn * sizeof(*dyn));
+  for (total = i = 0; i < nb; ++i) {
+    // visited last comes first; blocks reached only from outside come after
+    const struct Src *b = s + o.post[nb - 1 - i];
+    rg->pc[i] = b->pc;
+    rg->start[i] = total;
+    if (!rg->map[JitMapSlot(rg, b->pc)]) rg->map[JitMapSlot(rg, b->pc)] = b->pc << 8 | i;
+    memcpy(rg->ins + total, b->ins, b->n * sizeof(rg->ins[0]));
+    total += b->n;
+    XpageAdd(b->pc & -4096);
+  }
+  rg->start[nb] = total;
+  rg->head = s[0].pc;
+  rg->next = bc->regions, rg->prev = 0;
+  if (bc->regions) bc->regions->prev = rg;
+  bc->regions = rg;
+  return rg;
+}
+
+static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg) {
+  if (!rg) return;
+  unassert(rg->magic == kJitRegionLive);
+  rg->magic = kJitRegionDead;
+  if (rg->next) rg->next->prev = rg->prev;
+  if (rg->prev) {
+    rg->prev->next = rg->next;
+  } else {
+    bc->regions = rg->next;
+  }
+  free(rg->sites);
+  free(rg);
+}
+
+// the blocks of e->rg: loop { block*nb { br_table k } code0 ... codeN-1 }, inside a block
+// that ends where the registers are stored
+static void RegionBody(struct Em *e) {
+  struct JitRegion *rg = e->rg;
+  unsigned i, k, n, nb = rg->nb;
+  u64 out[BLINK_BLOCK_INSNS + 2], last;
+  bool ends, normal;
+  struct Src b;
+  e->depth = 0, e->lz = K_NONE;
+  rg->nsites = 0;
+  e->outdepth = Block(e);
+  e->loopdepth = Loop(e);
+  for (i = 0; i < nb; ++i) Block(e);
+  Get(e, L_K);
+  WB(e->c, 0x0e), WUleb(e->c, nb - 1);  // br_table 0..nb-2, default nb-1
+  for (i = 0; i + 1 < nb; ++i) WUleb(e->c, i);
+  WUleb(e->c, nb - 1);
+  for (i = 0; i < nb; ++i) {
+    End(e);  // code of block i follows
+    e->cur = i;
+    e->next = rg->pc[i];
+    e->dirty = e->stored;
+    e->lz = K_NONE;
+    e->win[0].base = e->win[1].base = -1;
+    b.pc = rg->pc[i], b.ins = rg->ins + rg->start[i], b.n = rg->start[i + 1] - rg->start[i];
+    n = Successors(&b, out, &last);
+    e->selfdepth = 0;
+    for (k = 0; k < n; ++k) {
+      if (out[k] == b.pc && !e->selfdepth) e->selfdepth = Loop(e);
+    }
+    e->basedepth = e->depth;
+    ends = false;
     for (k = rg->start[i]; k < rg->start[i + 1] && !ends; ++k) {
       struct XedDecodedInst *x = (struct XedDecodedInst *)rg->ins[k].xedd;
-      e.in = rg->ins + k;
-      e.rde = x->op.rde;
-      e.disp = x->op.disp;
-      e.uimm0 = x->op.uimm0;
-      e.len = Oplength(e.rde);
-      e.next += e.len;
-      if ((called = !Native(&e, &ends))) {
-        // BLINK_WASMJIT_STEP: back to the dispatcher after each handler call
-        Fallback(&e, JitStep() || k + 1 == rg->start[i + 1]);
-        if (JitStep()) break;
+      e->in = rg->ins + k;
+      e->rde = x->op.rde;
+      e->disp = x->op.disp;
+      e->uimm0 = x->op.uimm0;
+      e->len = Oplength(e->rde);
+      e->pc = e->next;
+      e->next += e->len;
+      e->acc = -1;
+      if (!KeepsLazy(e->rde)) SettleFlags(e);
+      PlanWindow(e, k, rg->start[i + 1]);
+      if (!Native(e, &ends)) {
+        normal = ClassifyOp(e->rde) == kOpNormal ||
+                 (Mopcode(e->rde) >= 0x070 && Mopcode(e->rde) <= 0x07F) ||
+                 (Mopcode(e->rde) >= 0x180 && Mopcode(e->rde) <= 0x18F);
+        Fallback(e, !normal);
+        ends = !normal;
       }
     }
-    if (!ends) {
-      if (called) {
-        Stat(&e, JS_XFB);
-        Op(&e, 0x0f);  // the handler has set m->ip
-      } else {
-        Exit(&e, e.next);  // fall through to the next instruction
-      }
-    }
+    if (!ends) Exit(e, e->next);  // on to the next instruction
+    if (e->selfdepth) End(e);
   }
-  End(&e);  // loop
+  End(e);  // loop
+  End(e);  // out
+}
+
+static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct JitRegion *rg,
+                            struct Wbuf *c) {
+  static _Thread_local struct Wbuf body;
+  struct Em e = {&body, m, bc};
+  u32 limit;
+  e.rg = rg;
+  free(rg->sites), rg->sites = 0;
+  body.n = 0;
+  e.stored = 0x1ffff;
+  RegionBody(&e);  // first pass: which registers it uses and writes, how many ways out
+  rg->sites = (struct JitSite *)calloc(rg->nsites + 1, sizeof(struct JitSite));
+  unassert(rg->sites);
+  e.loaded = e.used | e.written;
+  e.stored = e.written;
+  // an exit taken this often is worth translating the region again with its target
+  limit = body.n * Knob(3);
+  if (limit < BLINK_GROW_MIN) limit = BLINK_GROW_MIN;
+  body.n = 0;
+  RegionBody(&e);
+  e.c = c;
+  WB(c, 8);                 // locals
+  WB(c, 6), WB(c, 0x7e);    // next ip, x y z va t
+  WB(c, 2), WB(c, 0x7f);    // h k
+  WB(c, 4), WB(c, 0x7e);    // a b c d
+  WB(c, 4), WB(c, 0x7f);    // site, windows, delta
+  WB(c, 3), WB(c, 0x7e);    // flag operands
+  WB(c, 1), WB(c, 0x7f);    // flags
+  WB(c, 16), WB(c, 0x7e);   // registers
+  WB(c, 2), WB(c, 0x7f);    // base, m + base
+  Rebase(&e);
+  GetAt(&e, &bc->ek), Mem(&e, 0x28, 2, 0), Set(&e, L_K);
+  Reload(&e, e.loaded);
+  WBytes(c, body.p, body.n);
+  WriteBack(&e, e.stored);
+  GetM(&e), Get(&e, L_NIP), Mem(&e, 0x37, 3, kOffIp);
+  Get(&e, L_SITE), Op(&e, 0x45);
+  If(&e, 0x40), Op(&e, 0x0f), End(&e);
+  // if (++site->count == limit) bc->grow = site; else return_call next(m)
+  Get(&e, L_SITE), AddG(&e);
+  Get(&e, L_SITE), AddG(&e), Mem(&e, 0x28, 2, offsetof(struct JitSite, count)), I32(&e, 1), Op(&e, 0x6a);
+  WB(c, 0x22), WB(c, L_H);
+  Mem(&e, 0x36, 2, offsetof(struct JitSite, count));
+  Get(&e, L_H), I32(&e, (i32)limit), Op(&e, 0x46);
+  If(&e, 0x40);
+  GetAt(&e, &bc->grow), Get(&e, L_SITE), Mem(&e, 0x36, 2, 0);
+  Op(&e, 0x0f);
+  End(&e);
+  Get(&e, L_M);
+  WB(c, 0x12), WUleb(c, F_IMPORTS + g_nfun);
   End(&e);  // function
 }
 
@@ -2733,12 +3303,13 @@ static const u8 kModHead[] = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,  // magic, version
     // types: (i32)->(), (i32 i64 i64 i64 i32)->(), (i32 i64 i32)->i64,
     // (i32 i64 i32 i64)->()
-    0x01, 0x20, 0x05,                                //
+    0x01, 0x26, 0x06,                                //
     0x60, 0x01, 0x7f, 0x00,                          //
     0x60, 0x05, 0x7f, 0x7e, 0x7e, 0x7e, 0x7f, 0x00,  //
     0x60, 0x03, 0x7f, 0x7e, 0x7f, 0x01, 0x7e,        //
     0x60, 0x04, 0x7f, 0x7e, 0x7f, 0x7e, 0x00,        //
     0x60, 0x02, 0x7f, 0x7f, 0x00,                    // (i32 i32)->()
+    0x60, 0x02, 0x7e, 0x7e, 0x01, 0x7f,              // (i64 i64)->i32
     // imports: e.m shared memory (max 65536 pages); functions e.o (walijit_op),
     // e.l (JitLoad), e.s (JitStore), e.c (walijit_stash), e.f (walijit_touch);
     // e.j (m, slot): the host's one table-importing module, return_call_indirect slot
@@ -2757,42 +3328,53 @@ static void Section(struct Wbuf *mod, u8 id, struct Wbuf *body) {
   body->n = 0;
 }
 
-#ifdef BLINK_JITCHAIN
-// the module's last function: run the translated block at m->ip (a tail call through
-// blink.wasm's table) when it is live and nothing needs the dispatcher, else return
+// after the regions, each module has: next (m), which runs the translated block at m->ip (a
+// tail call through blink.wasm's table) when it is live and nothing needs the dispatcher,
+// else returns; and the two window probes
 static void EmitNext(struct BlockCache *bc, struct Wbuf *c) {
-  struct Em e = {c, 0, bc, 0};
+  struct Em e = {c, 0, bc};
   enum { NX_PC = 1, NX_J = 2 };
   WB(c, 2), WB(c, 1), WB(c, 0x7e), WB(c, 1), WB(c, 0x7f);  // locals: i64 pc, i32 j
-  Get(&e, L_M), Mem(&e, 0x29, 3, kOffIp), Set(&e, NX_PC);
-  I32(&e, (i32)(uintptr_t)bc->jit);
+  GetM(&e), Mem(&e, 0x29, 3, kOffIp), Set(&e, NX_PC);
+  GetAt(&e, bc->jit);
   Get(&e, NX_PC), Get(&e, NX_PC), I64(&e, 13), Op(&e, 0x88), Op(&e, 0x85);  // shr_u, xor
   Op(&e, 0xa7), I32(&e, BLINK_JIT_ENTRIES - 1), Op(&e, 0x71);
   I32(&e, sizeof(struct JitEntry)), Op(&e, 0x6c), Op(&e, 0x6a), Set(&e, NX_J);
   Get(&e, NX_J), Mem(&e, 0x29, 3, offsetof(struct JitEntry, pc)), Get(&e, NX_PC), Op(&e, 0x51);
   Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, gen));
-  I32(&e, (i32)(uintptr_t)&bc->gen), Mem(&e, 0x28, 2, 0), Op(&e, 0x46), Op(&e, 0x71);
-  Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, jgen));
-  I32(&e, (i32)(uintptr_t)&bc->jgen), Mem(&e, 0x28, 2, 0), Op(&e, 0x46), Op(&e, 0x71);
+  GetAt(&e, &bc->gen), Mem(&e, 0x28, 2, 0), Op(&e, 0x46), Op(&e, 0x71);
   Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, slot)), I32(&e, 0), Op(&e, 0x4a);
   Op(&e, 0x71);  // slot > 0
   AttnCond(&e), Op(&e, 0x45), Op(&e, 0x71);
   If(&e, 0x40);
   Stat(&e, JS_CHAIN);
+  GetAt(&e, &bc->ek), Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, k));
+  Mem(&e, 0x36, 2, 0);
   Get(&e, L_M);
   Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, slot));
   WB(c, 0x12), WUleb(c, F_JUMP);  // return_call e.j
   End(&e);
+  TakeTick(&e);
   End(&e);  // function
 }
-#endif
-
-static bool IsLiveQueued(struct BlockCache *bc, struct JitEntry *j) {
-  return j->queued && j->gen == bc->gen && j->pc != (u64)-1;
+// (first byte's address, last byte's) -> host delta of their page, 0 if not in the table
+static void EmitProbe(struct BlockCache *bc, struct Wbuf *c, bool write) {
+  struct Em e = {c, 0, bc};
+  WB(c, 1), WB(c, 1), WB(c, 0x7f);  // local: i32 entry
+  TlbEntry(&e, 0);
+  WB(c, 0x22), WB(c, 2);
+  Mem(&e, 0x29, 3, TagOff(write));
+  Get(&e, 1), I64(&e, -4096), Op(&e, 0x83), Op(&e, 0x51);
+  If(&e, 0x7f);
+  Get(&e, 2), Mem(&e, 0x28, 2, offsetof(struct JitTlb, delta));
+  Else(&e);
+  I32(&e, 0);
+  End(&e);
+  End(&e);  // function
 }
 
 // compile q[0..n) as one module into table slots base..base+n; 0 on success
-static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry **q,
+static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegion **q,
                        unsigned n, int base) {
   static _Thread_local struct Wbuf mod, sec, code, body;
   unsigned i, k;
@@ -2809,34 +3391,28 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry
   }
   k0 = atomic_fetch_add(&nmod, 1);
   if ((jmax >= 0 && k0 >= jmax) || k0 == jskip) return -1;
-  LOGF("jit module %d: %u blocks, first pc %#" PRIx64 ", last pc %#" PRIx64, k0, n, q[0]->pc,
-       q[n - 1]->pc);
-  {  // BLINK_WASMJIT_DUMP=K: every block of module K (-1: of every module)
-    static int jdump = -2;
-    unsigned r, b;
-    if (jdump == -2) jdump = getenv("BLINK_WASMJIT_DUMP") ? atoi(getenv("BLINK_WASMJIT_DUMP")) : -3;
-    if (k0 == jdump || jdump == -1) {
-      for (r = 0; r < n; ++r) {
-        for (b = 0; b < q[r]->rg->nb; ++b) {
-          LOGF("jit module %d region %u (entry %#" PRIx64 ") block %u pc %#" PRIx64 " insns %u", k0, r,
-               q[r]->pc, b, q[r]->rg->pc[b], q[r]->rg->start[b + 1] - q[r]->rg->start[b]);
-        }
-      }
-    }
-  }
-  if (!LinkBuild(q, n)) return -1;
+  LOGF("jit module %d: %u regions, first %#" PRIx64 " (%u blocks), last %#" PRIx64, k0, n,
+       q[0]->head, q[0]->nb, q[n - 1]->head);
   g_nfun = n;
   mod.n = sec.n = code.n = 0;
   WBytes(&mod, kModHead, sizeof(kModHead));
-#ifdef BLINK_JITCHAIN
-  WUleb(&sec, n + 1);  // functions (+ next)
+  WUleb(&sec, n + 3);  // functions, next, the probes
   for (i = 0; i <= n; ++i) WB(&sec, T_BLOCK);
-#else
-  WUleb(&sec, n);  // functions
-  for (i = 0; i < n; ++i) WB(&sec, T_BLOCK);
-#endif
+  WB(&sec, T_PROBE), WB(&sec, T_PROBE);
   Section(&mod, 3, &sec);
+#ifdef BLINK_JITBLOCK
+  WB(&sec, 3);  // globals the host sets: base, size, table slot of its loop check (these two unused)
+  for (i = 0; i < 3; ++i) WB(&sec, 0x7f), WB(&sec, 1), WB(&sec, 0x41), WB(&sec, 0), WB(&sec, 0x0b);
+  Section(&mod, 6, &sec);
+#endif
+#ifdef BLINK_JITBLOCK
+  WUleb(&sec, n + 3);
+  for (i = 0; i < 3; ++i) {
+    WB(&sec, 7), WBytes(&sec, "__blk_", 6), WB(&sec, "GLT"[i]), WB(&sec, 3), WB(&sec, i);
+  }
+#else
   WUleb(&sec, n);  // exports "0".."n-1"
+#endif
   for (i = 0; i < n; ++i) {
     k = snprintf(name, sizeof(name), "%u", i);
     WUleb(&sec, k);
@@ -2845,29 +3421,42 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry
     WUleb(&sec, F_IMPORTS + i);
   }
   Section(&mod, 7, &sec);
-#ifdef BLINK_JITCHAIN
-  WUleb(&code, n + 1);
-#else
-  WUleb(&code, n);
-#endif
-  for (i = 0; i < n; ++i) {
+  WUleb(&code, n + 3);
+  for (i = 0; i < n + 3; ++i) {
     body.n = 0;
-    TranslateRegion(m, bc, q[i], &body);
+    if (i < n) {
+      TranslateRegion(m, bc, q[i], &body);
+    } else if (i == n) {
+      EmitNext(bc, &body);
+    } else {
+      EmitProbe(bc, &body, i == n + 2);
+    }
     WUleb(&code, body.n);
     WBytes(&code, body.p, body.n);
   }
-#ifdef BLINK_JITCHAIN
-  body.n = 0;
-  EmitNext(bc, &body);
-  WUleb(&code, body.n);
-  WBytes(&code, body.p, body.n);
-#endif
   Section(&mod, 10, &code);
-  for (i = 0; i <= g_link.mask; ++i) g_link.pc[i] = (u64)-1;  // no links outside a build
+  JITSTAT(bc, JS_MODULES, 1);
+  JITSTAT(bc, JS_BYTES, mod.n);
+#ifdef BLINK_JITSTATS
+  JitStatFlush(bc);
+#endif
   return WalijitCompile(mod.p, mod.n, n, base);
 }
 
-static bool EnsureSlots(struct Machine *m, struct BlockCache *bc, unsigned n) {
+// everything translated is out of date (or the slots are used up): forget it all. Only the
+// dispatcher comes here, so no generated code is running.
+static void DropRegions(struct Machine *m, struct BlockCache *bc) {
+  unsigned i;
+  for (i = 0; i < bc->nqueue; ++i) bc->queue[i]->queued = false, bc->queue[i]->pc = -1;
+  bc->nqueue = 0;
+  while (bc->regions) FreeRegion(bc, bc->regions);
+  bc->slotused = 0;
+  bc->grow = 0;
+  bc->rgen = bc->gen;
+  m->xedd = (struct XedDecodedInst *)m->opcache->icache;
+}
+
+static bool EnsureSlots(struct Machine *m, struct BlockCache *bc) {
   if (!bc->slotbase) {
     if (getenv("BLINK_NOWASMJIT")) {  // interpret only (for comparisons)
       g_jitoff = true;
@@ -2879,42 +3468,30 @@ static bool EnsureSlots(struct Machine *m, struct BlockCache *bc, unsigned n) {
       return false;
     }
   }
-  if (bc->slotused + n > BLINK_JIT_SLOTS) {  // recycle every slot
-    struct JitRegion *rg;
-    ++bc->jgen;
-    bc->slotused = 0;
-    while ((rg = bc->dead)) {
-      bc->dead = rg->dead;
-      FreeRegion(bc, rg, "graveyard", -1);
-    }
-  }
   return true;
 }
 
-// everything live, again, as one module: exits between them become direct calls
-static void Relink(struct Machine *m, struct BlockCache *bc) {
-  unsigned i, n = 0;
-  int base, rc;
-  struct JitEntry *j, **q;
-  if (!(q = (struct JitEntry **)malloc(BLINK_JIT_ENTRIES * sizeof(*q)))) return;
-  for (i = 0; i < BLINK_JIT_ENTRIES; ++i) {
-    j = bc->jit + i;
-    if (j->slot > 0 && j->rg && !j->queued && j->pc != (u64)-1 && j->gen == bc->gen &&
-        j->jgen == bc->jgen) {
-      q[n++] = j;
-    }
+static bool IsLive(struct BlockCache *bc, struct JitEntry *j, u64 pc) {
+  return j->pc == pc && j->slot > 0 && j->gen == bc->gen;
+}
+
+// the region is callable in table slot `slot`: its blocks' entries lead to it, unless they
+// already lead to another region (old: the one it replaces)
+static void Enter(struct BlockCache *bc, struct JitRegion *rg, int slot, struct JitRegion *old) {
+  unsigned i;
+  struct JitEntry *j;
+  rg->slot = slot;
+  for (i = 0; i < rg->nb; ++i) {
+    j = JitEntryFor(bc, rg->pc[i]);
+    if (j->queued) continue;
+    if (j->gen == bc->gen && j->slot > 0 && j->rg != old && rg->pc[i] != rg->head) continue;
+    if (j->gen == bc->gen && j->slot > 0 && j->rg != old && old) continue;
+    j->pc = rg->pc[i];
+    j->gen = bc->gen;
+    j->slot = slot;
+    j->k = i;
+    j->rg = rg;
   }
-  bc->nextlink = bc->ntrans + (n > 256 ? n : 256);
-  if (n >= 64 && n <= BLINK_JIT_SLOTS && EnsureSlots(m, bc, n)) {
-    base = bc->slotbase + bc->slotused;
-    if (!(rc = BuildModule(m, bc, q, n, base))) {
-      for (i = 0; i < n; ++i) q[i]->slot = base + i, q[i]->jgen = bc->jgen;
-      bc->slotused += n;
-    } else {
-      for (i = 0; i < n; ++i) q[i]->pc = -1;  // their slots may have been recycled
-    }
-  }
-  free(q);
 }
 
 // BLINK_WASMJIT_NOPC=lo-hi,pc,...: regions entered at these guest pcs (hex; lo-hi is lo <= pc < hi)
@@ -2947,46 +3524,43 @@ static bool IsNoPc(u64 pc) {
 void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
   unsigned i, n;
   int base, rc;
-  struct JitEntry *q[BLINK_JIT_BATCH];
-  static int nocompile = -1;  // BLINK_WASMJIT_NOCOMPILE: queue regions, never build them
-  if (nocompile < 0) nocompile = !!getenv("BLINK_WASMJIT_NOCOMPILE");
-  if (nocompile) {
-    for (i = 0; i < bc->nqueue; ++i) bc->queue[i]->queued = false, bc->queue[i]->pc = -1;
-    bc->nqueue = 0;
-    return;
-  }
+  struct JitEntry *j;
+  struct JitRegion *q[BLINK_JIT_BATCH];
+  if (bc->rgen != bc->gen) DropRegions(m, bc);
   for (n = i = 0; i < bc->nqueue; ++i) {
-    if (IsLiveQueued(bc, bc->queue[i]) && IsNoPc(bc->queue[i]->pc)) {
-      bc->queue[i]->queued = false;
-      bc->queue[i]->pc = -1;
-    } else if (IsLiveQueued(bc, bc->queue[i])) {
-      q[n++] = bc->queue[i];
+    j = bc->queue[i];
+    j->queued = false;
+    j->pc = -1;  // Enter sets it
+    j->slot = 0;
+    if (IsNoPc(j->rg->head)) {
+      FreeRegion(bc, j->rg);
     } else {
-      bc->queue[i]->queued = false;
+      q[n++] = j->rg;
     }
+    j->rg = 0;
   }
   bc->nqueue = 0;
   if (!n) return;
-  if (!EnsureSlots(m, bc, n)) {
-    for (i = 0; i < n; ++i) q[i]->queued = false, q[i]->pc = -1;
+  if (!EnsureSlots(m, bc)) {
+    for (i = 0; i < n; ++i) FreeRegion(bc, q[i]);
+    return;
+  }
+  if (bc->slotused + n > BLINK_JIT_SLOTS) {
+    ++bc->gen;
+    DropRegions(m, bc);
     return;
   }
   base = bc->slotbase + bc->slotused;
   rc = BuildModule(m, bc, q, n, base);
   for (i = 0; i < n; ++i) {
-    q[i]->queued = false;
     if (!rc) {
-      q[i]->slot = base + i;
-      q[i]->jgen = bc->jgen;
+      Enter(bc, q[i], base + i, 0);
     } else {
-      q[i]->pc = -1;
+      FreeRegion(bc, q[i]);
     }
   }
   if (!rc) {
     bc->slotused += n;
-    bc->ntrans += n;
-    if (!bc->nextlink) bc->nextlink = 256;
-    if (bc->ntrans >= bc->nextlink) Relink(m, bc);
   } else if (++bc->fails >= 3) {
     g_jitoff = true;
   }
@@ -2996,105 +3570,133 @@ struct JitEntry *JitEntryFor(struct BlockCache *bc, u64 pc) {
   return bc->jit + ((pc ^ (pc >> 13)) & (BLINK_JIT_ENTRIES - 1));
 }
 
-
-
-// static successors of a block: jcc/jmp/call targets and the fall-through
-static unsigned Successors(struct Block *b, u64 *out) {
-  unsigned i, n = 0, op;
-  u64 p = b->pc, rde;
-  struct XedDecodedInst *x;
-  for (i = 0; i < b->n; ++i) {
-    x = (struct XedDecodedInst *)b->i[i].xedd;
-    rde = x->op.rde;
-    p += Oplength(rde);
-    op = Mopcode(rde);
-    if ((op >= 0x070 && op <= 0x07F) || (op >= 0x180 && op <= 0x18F) ||
-        op == 0x0E8 || op == 0x0E9 || op == 0x0EB) {
-      out[n++] = p + x->op.disp;
-    }
-    if (i + 1 == b->n && op != 0x0E9 && op != 0x0EB && op != 0x0C3 &&
-        !(op == 0x0FF && (ModrmReg(rde) == 2 || ModrmReg(rde) == 4))) {
-      out[n++] = p;
-    }
-  }
-  return n;
+int JitHot(void) {
+  static int hot = -1;  // BLINK_WASMJIT_HOT=N: runs through the interpreter before a block is queued
+  if (hot < 0) hot = getenv("BLINK_WASMJIT_HOT") ? atoi(getenv("BLINK_WASMJIT_HOT")) : BLINK_JIT_HOT;
+  if (hot < 1) hot = 1;
+  if (hot > 65535) hot = 65535;
+  return hot;
 }
 
-void QuarantineCheck(const char *);
-void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
-  static _Thread_local struct Block tmp[BLINK_REGION];
-  static _Thread_local unsigned nq;
-  if (!(++nq & 63)) QuarantineCheck("JitQueue");
-  static int mainonly = -1;  // BLINK_WASMJIT_MAINONLY: only the process's first thread translates
-  if (mainonly < 0) mainonly = !!getenv("BLINK_WASMJIT_MAINONLY");
-  if (mainonly && m->tid != m->system->pid) {
-    b->jit = -1;
-    return;
+// decode the block at pc for a region; false if it can't be part of one
+static bool TakeBlock(struct Machine *m, struct BlockCache *bc, u64 pc, u64 page, struct Block *b) {
+  if ((pc ^ page) & -4096) {  // another page: only if mapped executable now
+    u64 pte = FindPageTableEntry(m, pc & -4096);
+    if ((pte & (PAGE_V | PAGE_U | PAGE_XD)) != (PAGE_V | PAGE_U)) return false;
   }
-  struct Block *bl[BLINK_REGION];
-  u64 succ[BLINK_BLOCK_INSNS + 1];
-  unsigned nb, q, i, k, ns, total;
-  struct JitRegion *rg;
-  struct JitEntry *j = JitEntryFor(bc, b->pc);
-  bool inqueue = j->queued;
-  bl[0] = b, nb = 1, total = b->n;
-  for (q = 0; q < nb && nb < BLINK_REGION; ++q) {
-    ns = Successors(bl[q], succ);
-    for (k = 0; k < ns && nb < BLINK_REGION; ++k) {
-      if ((succ[k] ^ b->pc) & -4096) {  // another page: only if mapped executable now
-        u64 pte = FindPageTableEntry(m, succ[k] & -4096);
-        if ((pte & (PAGE_V | PAGE_U | PAGE_XD)) != (PAGE_V | PAGE_U)) continue;
+  return JitDecodeBlock(m, bc, b, pc) && b->n;
+}
+
+// add to s[0..nb) up to `more` blocks reached from s[from..), breadth first, that have been
+// run often enough to be worth it (or are translated elsewhere, if `copies`)
+static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s, unsigned nb,
+                        unsigned from, unsigned more, bool copies, struct Block *tmp,
+                        unsigned ntmp) {
+  u64 out[BLINK_BLOCK_INSNS + 2], last;
+  unsigned q, k, n, total = 0;
+  struct JitEntry *j;
+  struct Block *b;
+  for (q = 0; q < nb; ++q) total += s[q].n;
+  for (q = from; q < nb; ++q) {
+    n = Successors(s + q, out, &last);
+    for (k = 0; k < n && more && nb < (unsigned)Knob(0); ++k) {
+      if (SrcIndex(s, nb, out[k]) >= 0) continue;
+      j = JitEntryFor(bc, out[k]);
+      if (IsLive(bc, j, out[k])) {
+        if (!copies) continue;
+      } else if (bc->heat[j - bc->jit] < (JitHot() + 3) / 4) {
+        continue;
       }
-      for (i = 0; i < nb; ++i) {
-        if (bl[i]->pc == succ[k]) break;
-      }
-      if (i < nb) continue;
-      if (!JitDecodeBlock(m, bc, tmp + nb, succ[k])) continue;
-      if (total + tmp[nb].n > BLINK_REGION_INSNS) continue;
-      total += tmp[nb].n;
-      bl[nb] = tmp + nb;
-      ++nb;
+      b = tmp + ntmp;
+      if (!TakeBlock(m, bc, out[k], s[q].pc, b)) continue;
+      if (total + b->n > (unsigned)Knob(1)) return nb;
+      total += b->n;
+      s[nb].pc = b->pc, s[nb].ins = b->i, s[nb].n = b->n;
+      ++nb, ++ntmp, --more;
     }
   }
-  {
-    u8 *mem = (u8 *)malloc(kJitGuard * 2 + sizeof(*rg) + total * sizeof(rg->ins[0]));
-    if (!mem) return;
-    memset(mem, 0xc3, kJitGuard);
-    memset(mem + kJitGuard + sizeof(*rg) + total * sizeof(rg->ins[0]), 0xc3, kJitGuard);
-    rg = (struct JitRegion *)(mem + kJitGuard);
-  }
-  rg->magic = kJitRegionLive;
-  rg->nb = nb;
-  for (total = i = 0; i < nb; ++i) {
-    rg->pc[i] = bl[i]->pc;
-    rg->start[i] = total;
-    memcpy(rg->ins + total, bl[i]->i, bl[i]->n * sizeof(rg->ins[0]));
-    total += bl[i]->n;
-  }
-  rg->start[nb] = total;
-  rg->dead = 0;
-  for (i = 0; i < nb; ++i) XpageAdd(bl[i]->pc & -4096);
-  if (j->rg && j->slot > 0) {  // its code may still be called directly: keep it
-    j->rg->dead = bc->dead;
-    bc->dead = j->rg;
-  } else {
-    FreeRegion(bc, j->rg, "requeue", (long)(j - bc->jit));
-  }
+  return nb;
+}
+
+void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
+  static _Thread_local struct Block tmp[BLINK_REGION_FIRST];
+  struct Src s[BLINK_REGION_FIRST];
+  unsigned nb;
+  struct JitRegion *rg;
+  struct JitEntry *j = JitEntryFor(bc, b->pc);
+  if (bc->rgen != bc->gen) DropRegions(m, bc);
+  if (j->queued) JitFlushQueue(m, bc);  // the entry is wanted for another block
+  s[0].pc = b->pc, s[0].ins = b->i, s[0].n = b->n;
+  nb = AddWarm(m, bc, s, 1, 0, BLINK_REGION_FIRST - 1, false, tmp, 0);
+  if (!(rg = MakeRegion(bc, s, nb, 0, 0))) return;
   j->rg = rg;
-  j->rgx = (uintptr_t)rg ^ kJitShadow;
   j->pc = b->pc;
   j->gen = bc->gen;
   j->slot = 0;
   j->queued = true;
   b->jit = 1;
-  if (!inqueue) {
-    if (bc->nqueue >= BLINK_JIT_BATCH) {  // the queue would overrun into the TLB and entries
-      LOGF("JitQueue: queue full (%u) at pc %#" PRIx64, bc->nqueue, b->pc);
-      abort();
-    }
-    bc->queue[bc->nqueue++] = j;
-    if (bc->nqueue == BLINK_JIT_BATCH) JitFlushQueue(m, bc);
+  bc->queue[bc->nqueue++] = j;
+  if (bc->nqueue == BLINK_JIT_BATCH) JitFlushQueue(m, bc);
+}
+
+// generated code took one of its exits (bc->grow) for the limit-th time and m->ip is where it
+// goes: translate the region again with a copy of the block there, and of a few warm ones
+// after it. The block's own region stays as it is.
+void JitGrow(struct Machine *m, struct BlockCache *bc) {
+  static _Thread_local struct Block tmp[1 + BLINK_GROW_MORE];
+  static _Thread_local struct Src s[BLINK_REGION];
+  struct JitDyn dyn[BLINK_REGION_DYN];
+  struct JitSite *site = bc->grow;
+  struct JitRegion *rg, *old;
+  unsigned i, nb, ndyn, here = 0;
+  u64 pc = m->ip, from;
+  static int nogrow = -1;  // BLINK_WASMJIT_NOGROW: regions stay as first translated
+  bc->grow = 0;
+  if (nogrow < 0) nogrow = !!getenv("BLINK_WASMJIT_NOGROW");
+  if (nogrow || !site || bc->rgen != bc->gen) return;
+  old = site->rg;
+  from = site->from;
+  unassert(old->magic == kJitRegionLive);
+  nb = old->nb, ndyn = old->ndyn;
+  for (i = 0; i < nb; ++i) {
+    s[i].pc = old->pc[i];
+    s[i].ins = old->ins + old->start[i];
+    s[i].n = old->start[i + 1] - old->start[i];
   }
+  for (i = 0; i < nb; ++i) {  // the first block stays the first
+    if (s[i].pc == old->head) {
+      struct Src t = s[0];
+      s[0] = s[i], s[i] = t;
+      break;
+    }
+  }
+  memcpy(dyn, old->dyn, ndyn * sizeof(*dyn));
+  if (from) {
+    for (i = 0; i < ndyn; ++i) here += dyn[i].from == from;
+    if (here < (unsigned)Knob(2) && ndyn < BLINK_REGION_DYN) {
+      dyn[ndyn].from = from, dyn[ndyn].to = pc, ++ndyn;
+    } else if (SrcIndex(s, nb, pc) >= 0) {
+      return;
+    }
+  }
+  if (SrcIndex(s, nb, pc) < 0) {
+    if (nb >= (unsigned)Knob(0) || old->start[nb] + BLINK_BLOCK_INSNS > (unsigned)Knob(1)) return;
+    if (!TakeBlock(m, bc, pc, s[0].pc, tmp)) return;
+    s[nb].pc = pc, s[nb].ins = tmp[0].i, s[nb].n = tmp[0].n;
+    ++nb;
+    nb = AddWarm(m, bc, s, nb, nb - 1, BLINK_GROW_MORE, true, tmp, 1);
+  } else if (!from) {
+    return;
+  }
+  if (!(rg = MakeRegion(bc, s, nb, dyn, ndyn))) return;
+  if (BuildModule(m, bc, &rg, 1, old->slot)) {
+    FreeRegion(bc, rg);
+    return;
+  }
+  JITSTAT(bc, JS_GROWN, 1);
+  Enter(bc, rg, old->slot, old);
+  m->xedd = (struct XedDecodedInst *)m->opcache->icache;
+  FreeRegion(bc, old);
 }
 
 // ---- memory slow path (called from generated code) ----
@@ -3111,19 +3713,25 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
                            PAGE_U | (write ? PAGE_RW : 0)))) {
     return;
   }
-  t = bc->tlb + ((page >> 12) & (BLINK_JIT_TLB - 1));
-  if (t->page != page) {
-    t->page = page;
-    t->wr = 0;
-  }
-  t->rd = (u32)(uintptr_t)h;
+  t = bc->tlb + JitTlbIndex(page);
+#ifdef BLINK_JITSTATS
+  if ((write ? t->wtag : t->rtag) == page) JITSTAT(bc, JS_XCALL, 1);
+  else if (t->rtag != -1 && t->rtag != page) JITSTAT(bc, JS_XLINK, 1);
+  else JITSTAT(bc, JS_TLB, 1);
+#endif
+  if (t->rtag != page) t->wtag = -1;
+  t->rtag = page;
+  if (t->delta != (u32)(uintptr_t)h - (u32)page) t->wtag = -1;  // the page has moved
+  t->delta = (u32)(uintptr_t)h - (u32)page;
   // stores into executable pages keep taking the slow path, so JitCodeWritten sees them
-  if (write && (FindPageTableEntry(m, page) & PAGE_XD)) t->wr = (u32)(uintptr_t)h;
+  if (write && (FindPageTableEntry(m, page) & PAGE_XD) &&
+      t->rtag == page) {  // (else that lookup dropped the table: the page may have moved)
+    t->wtag = page;
+  }
 }
 
 __attribute__((export_name("walijit_load"))) u64 JitLoad(struct Machine *m, i64 va,
                                                           u32 lg) {
-  JitCheck(m, "load");
   u8 b[8], *p;
   u64 x;
   p = Load(m, va, 1u << lg, b);
@@ -3148,7 +3756,6 @@ __attribute__((export_name("walijit_load"))) u64 JitLoad(struct Machine *m, i64 
 
 __attribute__((export_name("walijit_store"))) void JitStore(struct Machine *m, i64 va,
                                                             u32 lg, u64 x) {
-  JitCheck(m, "store");
   u8 b[8], *q;
   void *p[2];
   q = BeginStore(m, va, 1u << lg, p, b);
@@ -3175,7 +3782,6 @@ __attribute__((export_name("walijit_store"))) void JitStore(struct Machine *m, i
 // miss; this refills the page table afterwards so the next run takes the fast path
 __attribute__((export_name("walijit_touch"))) u64 WalijitTouch(struct Machine *m,
                                                                 i64 va, u32 write) {
-  JitCheck(m, "touch");
   JitTlbFill(m, va, write);
   return 0;
 }
@@ -3183,9 +3789,8 @@ __attribute__((export_name("walijit_touch"))) u64 WalijitTouch(struct Machine *m
 void JitResetTlb(struct BlockCache *bc) {
   unsigned i;
   for (i = 0; i < BLINK_JIT_TLB; ++i) {
-    bc->tlb[i].page = -1;
-    bc->tlb[i].rd = 0;
-    bc->tlb[i].wr = 0;
+    bc->tlb[i].rtag = -1;
+    bc->tlb[i].wtag = -1;
   }
 }
 
@@ -3194,10 +3799,9 @@ void ForgetWasmJit(struct Machine *m) {
   unsigned i;
   struct BlockCache *bc;
   if (!(bc = m->bcache)) return;
+  ++bc->gen;
+  DropRegions(m, bc);
   bc->slotbase = 0;
-  bc->slotused = 0;
-  bc->nqueue = 0;
-  ++bc->jgen;
   for (i = 0; i < BLINK_JIT_ENTRIES; ++i) {
     bc->jit[i].pc = -1;
     bc->jit[i].slot = 0;
@@ -3208,6 +3812,10 @@ void ForgetWasmJit(struct Machine *m) {
     bc->b[i].hits = 0;
   }
   JitResetTlb(bc);
+}
+
+void FreeWasmJit(struct Machine *m) {  // the thread ends
+  while (m->bcache && m->bcache->regions) FreeRegion(m->bcache, m->bcache->regions);
 }
 
 #endif /* BLINK_BLOCKCACHE && BLINK_WASMJIT */

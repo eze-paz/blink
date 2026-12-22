@@ -2206,8 +2206,8 @@ static dontinline void BlockDispatch(P) {
   }
 #endif
   if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
+    atomic_exchange(&m->opcache->invalidated, false);  // before the reset (see memory.c)
     ResetInstructionCache(m);
-    atomic_store_explicit(&m->opcache->invalidated, false, memory_order_relaxed);
   }
   pc = GetPc(m);
 #ifdef BLINK_JITSTATS
@@ -2217,21 +2217,22 @@ static dontinline void BlockDispatch(P) {
   j = JitEntryFor(bc, pc);
   static int norun = -1;  // BLINK_WASMJIT_NORUN: translate, but never run the generated code
   if (norun < 0) norun = !!getenv("BLINK_WASMJIT_NORUN");
-  if (!norun && j->pc == pc && j->slot > 0 && j->gen == bc->gen && j->jgen == bc->jgen) {
+  if (!norun && j->pc == pc && j->slot > 0 && j->gen == bc->gen) {
     // run translated blocks back to back while the next one is translated too,
     // rather than a trip through Actor/ExecuteInstruction per block
     for (i = 0;;) {
       if (atomic_load_explicit(&m->invalidated, memory_order_acquire)) {
+        atomic_exchange(&m->invalidated, false);  // before the reset (see memory.c)
         ResetTlb(m);  // generated code trusts bc->tlb: drop it too
-        atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
       }
       if (JitStale(m, j)) {
         j->pc = -1;  // translated from code that has changed since: interpret, and translate again
         break;
       }
       JITSTAT(bc, JS_JITRUN, 1);
-      bc->jdepth = 0;  // (a handler may have longjmp'd out of nested calls)
+      bc->ek = j->k;
       ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
+      if (bc->grow) JitGrow(m, bc);
       if (++i == 1024 ||
           atomic_load_explicit(&m->attention, memory_order_acquire) ||
           atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
@@ -2239,8 +2240,7 @@ static dontinline void BlockDispatch(P) {
       }
       pc = GetPc(m);
       j = JitEntryFor(bc, pc);
-      if (!(j->pc == pc && j->slot > 0 && j->gen == bc->gen &&
-            j->jgen == bc->jgen)) {
+      if (!(j->pc == pc && j->slot > 0 && j->gen == bc->gen)) {
         return;
       }
     }
@@ -2257,11 +2257,7 @@ static dontinline void BlockDispatch(P) {
 #ifdef BLINK_WASMJIT
   // hotness is counted by pc, not in the block (block slots get rebuilt too often
   // for a block to reach the threshold)
-  static int hot = -1;  // BLINK_WASMJIT_HOT=N: runs through the interpreter before a block is queued
-  if (hot < 0) hot = getenv("BLINK_WASMJIT_HOT") ? atoi(getenv("BLINK_WASMJIT_HOT")) : BLINK_JIT_HOT;
-  if (hot < 1) hot = 1;
-  if (hot > 65535) hot = 65535;
-  if (b->jit >= 0 && ++bc->heat[j - bc->jit] >= hot) {
+  if (b->jit >= 0 && ++bc->heat[j - bc->jit] >= JitHot()) {
     bc->heat[j - bc->jit] = 0;
     if (g_jitoff || !IsJittable(b)) {
       b->jit = -1;
