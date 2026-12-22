@@ -216,8 +216,10 @@ static bool LinkBuild(struct JitEntry **q, unsigned n) {
   return true;
 }
 static int LinkIndex(u64 pc) {
+  static int nolink = -1;  // BLINK_WASMJIT_NOLINK: no direct calls between regions
   u32 h;
-  if (!g_link.pc) return -1;
+  if (nolink < 0) nolink = !!getenv("BLINK_WASMJIT_NOLINK");
+  if (nolink || !g_link.pc) return -1;
   for (h = LinkHash(pc) & g_link.mask; g_link.pc[h] != (u64)-1;
        h = (h + 1) & g_link.mask) {
     if (g_link.pc[h] == pc) return g_link.ix[h];
@@ -2862,6 +2864,12 @@ static unsigned Successors(struct Block *b, u64 *out) {
 
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   static _Thread_local struct Block tmp[BLINK_REGION];
+  static int mainonly = -1;  // BLINK_WASMJIT_MAINONLY: only the process's first thread translates
+  if (mainonly < 0) mainonly = !!getenv("BLINK_WASMJIT_MAINONLY");
+  if (mainonly && m->tid != m->system->pid) {
+    b->jit = -1;
+    return;
+  }
   struct Block *bl[BLINK_REGION];
   u64 succ[BLINK_BLOCK_INSNS + 1];
   unsigned nb, q, i, k, ns, total;
