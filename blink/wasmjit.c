@@ -143,6 +143,12 @@ enum {
 #define kOffOplen offsetof(struct Machine, oplen)
 #define kOffXedd  offsetof(struct Machine, xedd)
 #define kOffAttn  offsetof(struct Machine, attention)
+
+// for a host that adds a loop check to the modules (Penguin converts them for its shared memory): the check sets
+// m->attention (m is every generated function's first parameter), so the code goes back to the dispatcher
+__attribute__((export_name("walijit_attn"))) int WalijitAttn(void) {
+  return kOffAttn;
+}
 #define kOffFlags offsetof(struct Machine, flags)
 #define kOffStash offsetof(struct Machine, stashaddr)
 #define kOffRegs  offsetof(struct Machine, weg)
@@ -2622,6 +2628,10 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry
 
 static bool EnsureSlots(struct Machine *m, struct BlockCache *bc, unsigned n) {
   if (!bc->slotbase) {
+    if (getenv("BLINK_NOWASMJIT")) {  // interpret only (for comparisons)
+      g_jitoff = true;
+      return false;
+    }
     if ((bc->slotbase = WalijitReserve(BLINK_JIT_SLOTS)) <= 0) {
       bc->slotbase = 0;
       g_jitoff = true;
