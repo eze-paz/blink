@@ -2209,7 +2209,9 @@ static dontinline void BlockDispatch(P) {
 #endif
 #ifdef BLINK_WASMJIT
   j = JitEntryFor(bc, pc);
-  if (j->pc == pc && j->slot > 0 && j->gen == bc->gen && j->jgen == bc->jgen) {
+  static int norun = -1;  // BLINK_WASMJIT_NORUN: translate, but never run the generated code
+  if (norun < 0) norun = !!getenv("BLINK_WASMJIT_NORUN");
+  if (!norun && j->pc == pc && j->slot > 0 && j->gen == bc->gen && j->jgen == bc->jgen) {
     // run translated blocks back to back while the next one is translated too,
     // rather than a trip through Actor/ExecuteInstruction per block
     for (i = 0;;) {

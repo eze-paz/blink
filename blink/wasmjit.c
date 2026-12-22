@@ -340,6 +340,11 @@ static void ClearOplen(struct Em *e) {
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 
+static int JitStep(void) {
+  static int t = -1;
+  if (t < 0) t = !!getenv("BLINK_WASMJIT_STEP");
+  return t;
+}
 static int JitTrace(void) {
   static int t = -1;
   if (t < 0) t = !!getenv("BLINK_WASMJIT_TRACE");
@@ -2561,7 +2566,11 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc,
       e.uimm0 = x->op.uimm0;
       e.len = Oplength(e.rde);
       e.next += e.len;
-      if ((called = !Native(&e, &ends))) Fallback(&e, k + 1 == rg->start[i + 1]);
+      if ((called = !Native(&e, &ends))) {
+        // BLINK_WASMJIT_STEP: back to the dispatcher after each handler call
+        Fallback(&e, JitStep() || k + 1 == rg->start[i + 1]);
+        if (JitStep()) break;
+      }
     }
     if (!ends) {
       if (called) {
@@ -2797,6 +2806,13 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
   unsigned i, n;
   int base, rc;
   struct JitEntry *q[BLINK_JIT_BATCH];
+  static int nocompile = -1;  // BLINK_WASMJIT_NOCOMPILE: queue regions, never build them
+  if (nocompile < 0) nocompile = !!getenv("BLINK_WASMJIT_NOCOMPILE");
+  if (nocompile) {
+    for (i = 0; i < bc->nqueue; ++i) bc->queue[i]->queued = false, bc->queue[i]->pc = -1;
+    bc->nqueue = 0;
+    return;
+  }
   for (n = i = 0; i < bc->nqueue; ++i) {
     if (IsLiveQueued(bc, bc->queue[i]) && IsNoPc(bc->queue[i]->pc)) {
       bc->queue[i]->queued = false;
