@@ -402,6 +402,13 @@ int CopyToUser(struct Machine *m, i64 dst, void *src, u64 n) {
 }
 
 int CopyToUserWrite(struct Machine *m, i64 addr, void *src, u64 n) {
+  // A system call may only write the guest's writable pages, as on Linux:
+  // Chromium's ProtectedMemory checks that getrlimit() into a read-only
+  // page fails with EFAULT.
+  if (n && m->mode.omode == XED_MODE_LONG &&
+      !IsValidMemory(m, addr, n, PROT_WRITE)) {
+    return efault();
+  }
   if (CopyToUser(m, addr, src, n) == -1) return -1;
   SetWriteAddr(m, addr, n);
   return 0;
