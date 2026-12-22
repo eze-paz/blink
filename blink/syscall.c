@@ -1132,7 +1132,45 @@ static int SysMprotect(struct Machine *m, i64 addr, u64 size, int prot) {
   return rc;
 }
 
+// MADV_DONTNEED: a private page that isn't a file's reads as zeros afterwards, as on
+// Linux. PartitionAlloc (Chromium) and V8 decommit with it and count on getting zeroed
+// memory back; leaving the old bytes made their freelist checks fail now and then.
+// Pages not yet given memory are zero already; a private copy of a file keeps its
+// bytes (Linux would read the file again); shared maps keep theirs, as on Linux.
 static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
+  u8 *mi;
+  u64 pt;
+  i64 virt, end, step;
+  unsigned level;
+  struct FileMap *fm;
+  struct System *s = m->system;
+  if (advice != 4 /* MADV_DONTNEED */) return 0;
+  if (addr & 4095) return einval();
+  if (!len) return 0;
+  len = ROUNDUP(len, 4096);
+  if (!IsValidAddrSize(addr, len)) return einval();
+  BEGIN_NO_PAGE_FAULTS;
+  LOCK(&s->mmap_lock);
+  for (virt = addr, end = addr + len; virt < end; virt += step) {
+    step = 4096;
+    for (pt = s->cr3, level = 39;; level -= 9) {
+      mi = GetPageAddress(s, pt, level == 39) + ((virt >> level) & 511) * 8;
+      pt = LoadPte(mi);
+      if (!(pt & PAGE_V)) {  // nothing mapped at this level: skip all of it
+        step = ((i64)1 << level) - (virt & (((i64)1 << level) - 1));
+        break;
+      }
+      if (level == 12) {
+        if (!(pt & (PAGE_RSRV | PAGE_MAP | PAGE_MUG)) && (pt & PAGE_HOST) &&
+            (!(pt & PAGE_FILE) || !(fm = GetFileMap(s, virt)) || fm->offset == -1)) {
+          memset(FindHostPage(pt), 0, 4096);
+        }
+        break;
+      }
+    }
+  }
+  UNLOCK(&s->mmap_lock);
+  END_NO_PAGE_FAULTS;
   return 0;
 }
 
