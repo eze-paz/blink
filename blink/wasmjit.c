@@ -2599,6 +2599,19 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry
   if ((jmax >= 0 && k0 >= jmax) || k0 == jskip) return -1;
   LOGF("jit module %d: %u blocks, first pc %#" PRIx64 ", last pc %#" PRIx64, k0, n, q[0]->pc,
        q[n - 1]->pc);
+  {  // BLINK_WASMJIT_DUMP=K: every block of module K (-1: of every module)
+    static int jdump = -2;
+    unsigned r, b;
+    if (jdump == -2) jdump = getenv("BLINK_WASMJIT_DUMP") ? atoi(getenv("BLINK_WASMJIT_DUMP")) : -3;
+    if (k0 == jdump || jdump == -1) {
+      for (r = 0; r < n; ++r) {
+        for (b = 0; b < q[r]->rg->nb; ++b) {
+          LOGF("jit module %d region %u (entry %#" PRIx64 ") block %u pc %#" PRIx64 " insns %u", k0, r,
+               q[r]->pc, b, q[r]->rg->pc[b], q[r]->rg->start[b + 1] - q[r]->rg->start[b]);
+        }
+      }
+    }
+  }
   if (!LinkBuild(q, n)) return -1;
   g_nfun = n;
   mod.n = sec.n = code.n = 0;
@@ -2687,12 +2700,42 @@ static void Relink(struct Machine *m, struct BlockCache *bc) {
   free(q);
 }
 
+// BLINK_WASMJIT_NOPC=lo-hi,pc,...: regions entered at these guest pcs (hex; lo-hi is lo <= pc < hi)
+// stay interpreted
+static bool IsNoPc(u64 pc) {
+  static u64 lo[64], hi[64];
+  static int nno = -1;
+  int i;
+  if (nno < 0) {
+    const char *v = getenv("BLINK_WASMJIT_NOPC");
+    char *e;
+    nno = 0;
+    while (v && *v && nno < 64) {
+      lo[nno] = strtoull(v, &e, 16);
+      if (e == v) break;
+      hi[nno] = lo[nno] + 1;
+      if (*e == '-') {
+        v = e + 1;
+        hi[nno] = strtoull(v, &e, 16);
+      }
+      ++nno;
+      v = *e == ',' ? e + 1 : e;
+    }
+  }
+  for (i = 0; i < nno; ++i)
+    if (lo[i] <= pc && pc < hi[i]) return true;
+  return false;
+}
+
 void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
   unsigned i, n;
   int base, rc;
   struct JitEntry *q[BLINK_JIT_BATCH];
   for (n = i = 0; i < bc->nqueue; ++i) {
-    if (IsLiveQueued(bc, bc->queue[i])) {
+    if (IsLiveQueued(bc, bc->queue[i]) && IsNoPc(bc->queue[i]->pc)) {
+      bc->queue[i]->queued = false;
+      bc->queue[i]->pc = -1;
+    } else if (IsLiveQueued(bc, bc->queue[i])) {
       q[n++] = bc->queue[i];
     } else {
       bc->queue[i]->queued = false;
