@@ -123,7 +123,9 @@ void OpPextrwGdqpUdqIb(P) {
   u8 i;
   i = uimm0;
   i &= Osz(rde) ? 7 : 3;
-  Put16(RegRexrReg(m, rde), Get16(XmmRexbRm(m, rde) + i * 2));
+  // walios: the word is zero extended to the whole register (only 16 bits were
+  // written, the rest stayed: BoringSSL's ML-KEM, so every TLS 1.3 handshake)
+  Put64(RegRexrReg(m, rde), Get16(XmmRexbRm(m, rde) + i * 2));
 }
 
 void OpPinsrwVdqEwIb(P) {
