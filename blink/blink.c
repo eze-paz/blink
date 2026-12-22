@@ -150,6 +150,8 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
   int syssig;
   struct sigaction sa;
   unassert(!IsSignalIgnoredByDefault(sig));
+  LOGF("tid %d terminating on %s (rip=%#" PRIx64 " code=%d faultaddr=%#" PRIx64 ")",
+       m->tid, DescribeSignal(sig), m->ip, code, m->faultaddr);
   KillOtherThreads(m->system);
 #ifdef HAVE_JIT
   DisableJit(&m->system->jit);  // unmapping exec pages is slow

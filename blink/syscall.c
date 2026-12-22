@@ -377,6 +377,7 @@ static void ClearChildTid(struct Machine *m) {
 
 _Noreturn void SysExitGroup(struct Machine *m, int rc) {
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
+  LOGF("tid %d exit_group(%d)", m->tid, rc);
   ClearChildTid(m);
   if (m->system->isfork) {
 #ifndef NDEBUG

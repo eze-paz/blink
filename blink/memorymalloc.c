@@ -371,7 +371,6 @@ void KillOtherThreads(struct System *s) {
     FreeMachine(g_machine);
     pthread_exit(EXIT_SUCCESS);
   }
-StartOver:
   unassert(s == g_machine->system);
   unassert(!dll_is_empty(s->machines));
   for (t = 0; !IsOrphan(g_machine); ++t) {
@@ -385,11 +384,13 @@ StartOver:
         if (t < 10) {
           pthread_kill(m->thread, SIGSYS);
         } else {
-          LOGF("kill9'd thread after 10 tries");
-          pthread_kill(m->thread, SIGKILL);
-          dll_remove(&s->machines, e);
+          // A thread blocked in the host (e.g. a futex wait the host's
+          // signal can't interrupt) is left alone: exiting the process
+          // ends it anyway, while SIGKILL here would end the process
+          // before the exit status or the fatal signal is reported.
+          LOGF("tid %d didn't stop after 10 tries; leaving it", m->tid);
           UNLOCK(&s->machines_lock);
-          goto StartOver;
+          return;
         }
       }
     }
