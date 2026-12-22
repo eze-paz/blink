@@ -33,6 +33,7 @@
 // goes through JitLoad/JitStore, which use Blink's normal memory path and refill
 // the table. Before such a call the code stores ip/oplen/xedd, so a fault unwinds
 // exactly as from the interpreter.
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,7 @@
 #include "blink/blockcache.h"
 #include "blink/endian.h"
 #include "blink/flags.h"
+#include "blink/log.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/modrm.h"
@@ -2583,6 +2585,20 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitEntry
   static _Thread_local struct Wbuf mod, sec, code, body;
   unsigned i, k;
   char name[12];
+  // for finding a module that is translated wrong: BLINK_WASMJIT_MAX=N builds the first N modules of the
+  // process only (later ones stay interpreted), BLINK_WASMJIT_SKIP=K leaves module K out; -L logs them
+  static _Atomic(int) nmod;
+  static int jmax = -2, jskip = -2;
+  int k0;
+  if (jmax == -2) {
+    const char *v = getenv("BLINK_WASMJIT_MAX"), *w = getenv("BLINK_WASMJIT_SKIP");
+    jmax = v ? atoi(v) : -1;
+    jskip = w ? atoi(w) : -1;
+  }
+  k0 = atomic_fetch_add(&nmod, 1);
+  if ((jmax >= 0 && k0 >= jmax) || k0 == jskip) return -1;
+  LOGF("jit module %d: %u blocks, first pc %#" PRIx64 ", last pc %#" PRIx64, k0, n, q[0]->pc,
+       q[n - 1]->pc);
   if (!LinkBuild(q, n)) return -1;
   g_nfun = n;
   mod.n = sec.n = code.n = 0;
