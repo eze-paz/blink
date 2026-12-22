@@ -720,8 +720,10 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
     u8 *real, *mug;
     pagesize = FLAG_pagesize;
     real = mug = FindHostPage(entry);
-    while ((uintptr_t)mug & (pagesize - 1)) mug -= 4096;
-    unassert(!Munmap(mug, real - mug + size));
+    // only this 4 KiB: a shared page is part of a map of its whole range (above), and walking back to the
+    // host's page size (64 KiB on a wasm host) would unmap its neighbours
+    (void)pagesize;
+    unassert(!Munmap((u8 *)((uintptr_t)real & ~(uintptr_t)4095), 4096));
     if (entry & PAGE_RSRV) {
       s->memstat.reserved -= 1;
     } else {
@@ -1023,6 +1025,10 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     AddFileMapViaMap(s, virt, size, fd, offset);
   }
 
+  // a shared map is ONE host map of the whole range, its guest pages pointing into it: a host map per 4 KiB page
+  // ran out of the host's shared-map slots (Penguin's adapter keeps 56 per process: Chromium's shared memory)
+  u8 *srun = 0;
+  u64 srunvirt = 0;
   // add pml4t entries ensuring intermediary tables exist
   for (result = virt, end = virt + size;;) {
     for (pt = s->cr3, level = 39; level >= 12; level -= 9) {
@@ -1086,7 +1092,23 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           s->memstat.reserved -= 1;
           s->memstat.committed += 1;  // (AllocateAnonymousPage counted the rss)
         } else if (flags & PAGE_MAP) {
-          if (flags & PAGE_MUG) {
+          if ((flags & PAGE_MUG) && shared) {
+            if (!srun) {
+              long skew = fd != -1 ? offset - ROUNDDOWN(offset, pagesize) : 0;
+              srun = AllocateBig(ROUNDUP(end - virt, 4096) + skew, sysprot,
+                                 MAP_SHARED | (fd == -1 ? MAP_ANONYMOUS_ : 0), fd,
+                                 fd != -1 ? ROUNDDOWN(offset, pagesize) : 0);
+              if (!srun) {
+                ERRF("mmap(virt=%" PRIx64 ", size=%" PRIx64 ", shared, fd=%d, offset=%#" PRIx64
+                     ") crisis: %s", virt, end - virt, fd, (u64)offset, DescribeHostErrno(errno));
+                PanicDueToMmap();
+              }
+              srun += skew;
+              srunvirt = virt;
+            }
+            real = TrackHostPage(srun + (virt - srunvirt));
+            if (fd != -1) offset += 4096;
+          } else if (flags & PAGE_MUG) {
             u8 *mug;
             off_t mugoff;
             int mugflags;
