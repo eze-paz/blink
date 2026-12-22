@@ -340,6 +340,28 @@ static void ClearOplen(struct Em *e) {
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 
+#define kJitRegionLive 0x4a524731u
+#define kJitRegionDead 0xdeadbeefu
+// free a region, checking it was a live one: a double free or a stray pointer is logged
+// with what is there and stops (musl's own check only says "free")
+static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg, const char *who, long ji) {
+  const u32 *w = (const u32 *)rg;
+  if (!rg) return;
+  if (rg->magic != kJitRegionLive) {
+    LOGF("FreeRegion %s: entry %ld region %p magic %#x (%s), words %08x %08x %08x %08x %08x %08x %08x %08x",
+         who, ji, (void *)rg, rg->magic, rg->magic == kJitRegionDead ? "freed before" : "not a region",
+         w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    if (ji >= 0) {
+      struct JitEntry *j = bc->jit + ji;
+      LOGF("FreeRegion entry: pc %#" PRIx64 " gen %u jgen %u slot %d queued %d (bc gen %u jgen %u nqueue %u)",
+           j->pc, j->gen, j->jgen, j->slot, j->queued, bc->gen, bc->jgen, bc->nqueue);
+    }
+    abort();
+  }
+  rg->magic = kJitRegionDead;
+  free(rg);
+}
+
 static int JitStep(void) {
   static int t = -1;
   if (t < 0) t = !!getenv("BLINK_WASMJIT_STEP");
@@ -2743,7 +2765,7 @@ static bool EnsureSlots(struct Machine *m, struct BlockCache *bc, unsigned n) {
     bc->slotused = 0;
     while ((rg = bc->dead)) {
       bc->dead = rg->dead;
-      free(rg);
+      FreeRegion(bc, rg, "graveyard", -1);
     }
   }
   return true;
@@ -2914,6 +2936,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   if (!(rg = (struct JitRegion *)malloc(sizeof(*rg) + total * sizeof(rg->ins[0])))) {
     return;
   }
+  rg->magic = kJitRegionLive;
   rg->nb = nb;
   for (total = i = 0; i < nb; ++i) {
     rg->pc[i] = bl[i]->pc;
@@ -2927,7 +2950,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
     j->rg->dead = bc->dead;
     bc->dead = j->rg;
   } else {
-    free(j->rg);
+    FreeRegion(bc, j->rg, "requeue", (long)(j - bc->jit));
   }
   j->rg = rg;
   j->pc = b->pc;
@@ -2936,6 +2959,10 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   j->queued = true;
   b->jit = 1;
   if (!inqueue) {
+    if (bc->nqueue >= BLINK_JIT_BATCH) {  // the queue would overrun into the TLB and entries
+      LOGF("JitQueue: queue full (%u) at pc %#" PRIx64, bc->nqueue, b->pc);
+      abort();
+    }
     bc->queue[bc->nqueue++] = j;
     if (bc->nqueue == BLINK_JIT_BATCH) JitFlushQueue(m, bc);
   }

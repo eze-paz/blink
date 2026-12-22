@@ -51,6 +51,7 @@ struct Block {
 // page (jump targets, fall-throughs) found when it was queued; jumps between them stay
 // inside the function. Owns the decoded instructions fallback calls point m->xedd at.
 struct JitRegion {
+  u32 magic;  // kJitRegionLive while allocated (checked before free)
   u32 nb;
   struct JitRegion *dead;  // next in BlockCache::dead
   u32 start[BLINK_REGION + 1];  // block i is ins[start[i] .. start[i+1])
