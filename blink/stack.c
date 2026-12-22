@@ -307,5 +307,11 @@ void OpPushEvq(P) {
 
 void OpPopEvq(P) {
   unsigned osz = kStackOsz[Osz(rde)][Mode(rde)];
+  // an address based on rsp uses its value after the pop (V8's tail calls do
+  // `pop 0x60(%rsp)`); rsp itself moves only once the address didn't fault
+  if (!IsModrmRegister(rde) && Eamode(rde) != XED_MODE_REAL && SibExists(rde) &&
+      RexbBase(rde) == 4) {
+    disp += osz;
+  }
   WriteMemWord(GetModrmRegisterWordPointerWrite(A, osz), rde, osz, Pop(A, 0));
 }
