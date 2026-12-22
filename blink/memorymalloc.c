@@ -1453,6 +1453,11 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
               goto MemoryDisappeared;
             }
           }
+          // non-exec -> exec: code was written there (a JIT such as V8 writes, then
+          // mprotects to PROT_EXEC); blocks decoded and translated before are stale
+          if ((pt & PAGE_XD) && !(pt2 & PAGE_XD)) {
+            executable_code_was_made_non_executable = true;
+          }
           // check for exec -> non-exec
           if (!(pt & PAGE_XD) && (pt2 & PAGE_XD) && !(pt & PAGE_RSRV)) {
             executable_code_was_made_non_executable = true;
