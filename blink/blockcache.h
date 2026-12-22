@@ -52,6 +52,7 @@ struct Block {
 // inside the function. Owns the decoded instructions fallback calls point m->xedd at.
 struct JitRegion {
   u32 nb;
+  struct JitRegion *dead;  // next in BlockCache::dead
   u32 start[BLINK_REGION + 1];  // block i is ins[start[i] .. start[i+1])
   u64 pc[BLINK_REGION];
   struct BlockInsn ins[];
@@ -90,6 +91,11 @@ struct BlockCache {
   struct JitTlb tlb[BLINK_JIT_TLB];
   struct JitEntry jit[BLINK_JIT_ENTRIES];
   u8 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitEntryFor's index)
+  // regions replaced while their generated code could still run: other functions of its
+  // module (and the relinked module) call it directly, and its handler calls point
+  // m->xedd into the region. Freed when the slots are recycled (jgen), when no such
+  // code can be reached any more.
+  struct JitRegion *dead;
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches

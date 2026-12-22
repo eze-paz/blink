@@ -2668,8 +2668,13 @@ static bool EnsureSlots(struct Machine *m, struct BlockCache *bc, unsigned n) {
     }
   }
   if (bc->slotused + n > BLINK_JIT_SLOTS) {  // recycle every slot
+    struct JitRegion *rg;
     ++bc->jgen;
     bc->slotused = 0;
+    while ((rg = bc->dead)) {
+      bc->dead = rg->dead;
+      free(rg);
+    }
   }
   return true;
 }
@@ -2834,7 +2839,13 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
     total += bl[i]->n;
   }
   rg->start[nb] = total;
-  free(j->rg);
+  rg->dead = 0;
+  if (j->rg && j->slot > 0) {  // its code may still be called directly: keep it
+    j->rg->dead = bc->dead;
+    bc->dead = j->rg;
+  } else {
+    free(j->rg);
+  }
   j->rg = rg;
   j->pc = b->pc;
   j->gen = bc->gen;
