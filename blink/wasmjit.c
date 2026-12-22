@@ -350,7 +350,10 @@ static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg, const char *
   const u32 *w = (const u32 *)rg;
   const u8 *g;
   int k;
+  static int nofree = -1;  // BLINK_WASMJIT_NOFREE: regions are never freed (is one used after it was?)
   if (!rg) return;
+  if (nofree < 0) nofree = !!getenv("BLINK_WASMJIT_NOFREE");
+  if (nofree) return;
   if (ji >= 0 && (bc->jit[ji].rgx ^ kJitShadow) != (uintptr_t)rg) {
     LOGF("FreeRegion %s: entry %ld holds region %p, its shadow says %p", who, ji, (void *)rg,
          (void *)(bc->jit[ji].rgx ^ kJitShadow));
