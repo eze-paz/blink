@@ -88,6 +88,7 @@ struct BlockCache {
   u32 fails;
   u32 ntrans;    // translations so far (relink trigger)
   u32 nextlink;  // relink everything live into one module when ntrans reaches this
+  u32 epoch;     // g_jitepoch last seen: a write to translated code drops every translation
   u32 jdepth;    // direct guest calls nested in generated code (wasm stack guard)
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
@@ -139,6 +140,8 @@ void JitFlushQueue(struct Machine *, struct BlockCache *);
 void JitResetTlb(struct BlockCache *);
 bool JitDecodeBlock(struct Machine *, struct BlockCache *, struct Block *, u64);
 bool JitStale(struct Machine *, struct JitEntry *);
+extern _Atomic(unsigned) g_jitepoch;
+void JitCodeWritten(struct Machine *, long long);
 #endif
 
 #endif /* BLINK_BLOCKCACHE_H_ */

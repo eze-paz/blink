@@ -24,6 +24,7 @@
 
 #include "blink/assert.h"
 #include "blink/biosrom.h"
+#include "blink/blockcache.h"
 #include "blink/bus.h"
 #include "blink/checked.h"
 #include "blink/debug.h"
@@ -286,6 +287,9 @@ u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
       !IsJitDisabled(&m->system->jit) && !IsPageInSmcQueue(m, virt)) {
     AddPageToSmcQueue(m, virt);
   }
+#endif
+#if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
+  if ((need & PAGE_RW) && !(entry & PAGE_XD)) JitCodeWritten(m, virt);
 #endif
   if ((host = GetPageAddress(m->system, entry, false))) {
     return host + (virt & 4095);

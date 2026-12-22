@@ -421,6 +421,59 @@ static void JitCheck(struct Machine *m, const char *where) {
   abort();
 }
 
+// Guest pages that hold translated code, for the whole process (every thread's translations):
+// a write to one of them (V8 writing machine code, a loader patching code) drops every
+// translation of every thread: g_jitepoch goes up, and each thread resets its caches at its
+// next dispatch (the writing thread at once, through opcache->invalidated)
+#define kXpages 4096
+static _Atomic(u64) g_xpage[kXpages];
+static _Atomic(unsigned) g_xcount, g_xfull;
+_Atomic(unsigned) g_jitepoch;
+static void XpageAdd(u64 page) {
+  u64 k = (page >> 12) + 1, v;
+  unsigned h = (unsigned)((k * 0x9E3779B97F4A7C15ull) >> 52), i;
+  for (i = 0; i < 64; ++i) {
+    _Atomic(u64) *s = g_xpage + ((h + i) & (kXpages - 1));
+    v = atomic_load_explicit(s, memory_order_relaxed);
+    if (v == k) return;
+    if (!v) {
+      u64 z = 0;
+      if (atomic_compare_exchange_strong(s, &z, k)) {
+        atomic_fetch_add(&g_xcount, 1);
+        return;
+      }
+      if (z == k) return;
+    }
+  }
+  atomic_store(&g_xfull, 1);  // too many: any write to executable memory drops translations
+}
+static bool XpageHas(u64 page) {
+  u64 k = (page >> 12) + 1, v;
+  unsigned h = (unsigned)((k * 0x9E3779B97F4A7C15ull) >> 52), i;
+  for (i = 0; i < 64; ++i) {
+    v = atomic_load_explicit(g_xpage + ((h + i) & (kXpages - 1)), memory_order_relaxed);
+    if (v == k) return true;
+    if (!v) return false;
+  }
+  return false;
+}
+// called by LookupAddress2 for every write to a page mapped executable
+void JitCodeWritten(struct Machine *m, long long virt) {
+  static _Atomic(unsigned) said;
+  unsigned i;
+  if (!atomic_load_explicit(&g_xcount, memory_order_relaxed) && !atomic_load(&g_xfull)) return;
+  if (!atomic_load(&g_xfull) && !XpageHas((u64)virt & -4096)) return;
+  for (i = 0; i < kXpages; ++i) atomic_store_explicit(g_xpage + i, 0, memory_order_relaxed);
+  atomic_store(&g_xcount, 0);
+  atomic_store(&g_xfull, 0);
+  atomic_fetch_add(&g_jitepoch, 1);
+  atomic_store_explicit(&m->opcache->invalidated, true, memory_order_release);
+  if (atomic_fetch_add(&said, 1) < 20) {
+    LOGF("translated code page %#llx written at ip %#" PRIx64 ": every translation dropped",
+         (unsigned long long)virt & -4096, m->ip);
+  }
+}
+
 // BLINK_WASMJIT_CHECKSTALE: before a region runs, its instructions' bytes are compared with guest
 // memory; a region whose code changed (or is no longer mapped executable) is logged and dropped
 bool JitStale(struct Machine *m, struct JitEntry *j) {
@@ -3020,6 +3073,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   }
   rg->start[nb] = total;
   rg->dead = 0;
+  for (i = 0; i < nb; ++i) XpageAdd(bl[i]->pc & -4096);
   if (j->rg && j->slot > 0) {  // its code may still be called directly: keep it
     j->rg->dead = bc->dead;
     bc->dead = j->rg;
@@ -3063,7 +3117,8 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
     t->wr = 0;
   }
   t->rd = (u32)(uintptr_t)h;
-  if (write) t->wr = (u32)(uintptr_t)h;
+  // stores into executable pages keep taking the slow path, so JitCodeWritten sees them
+  if (write && (FindPageTableEntry(m, page) & PAGE_XD)) t->wr = (u32)(uintptr_t)h;
 }
 
 __attribute__((export_name("walijit_load"))) u64 JitLoad(struct Machine *m, i64 va,

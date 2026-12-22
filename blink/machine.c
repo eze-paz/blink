@@ -2199,6 +2199,12 @@ static dontinline void BlockDispatch(P) {
     for (i = 0; i < BLINK_JIT_ENTRIES; ++i) bc->jit[i].pc = -1;
 #endif
   }
+#ifdef BLINK_WASMJIT
+  if (bc->epoch != atomic_load_explicit(&g_jitepoch, memory_order_acquire)) {
+    bc->epoch = atomic_load_explicit(&g_jitepoch, memory_order_acquire);
+    atomic_store_explicit(&m->opcache->invalidated, true, memory_order_relaxed);
+  }
+#endif
   if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
     ResetInstructionCache(m);
     atomic_store_explicit(&m->opcache->invalidated, false, memory_order_relaxed);
