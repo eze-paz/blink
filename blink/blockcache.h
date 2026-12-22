@@ -68,6 +68,7 @@ struct JitEntry {
   i32 slot;  // function-table slot; 0 = not callable (queued, or dead)
   bool queued;
   struct JitRegion *rg;
+  uintptr_t rgx;  // rg ^ kJitShadow, to tell a bad entry from an overwritten region
 };
 
 struct JitTlb {  // read by generated code: keep the layout in step with wasmjit.c

@@ -340,13 +340,38 @@ static void ClearOplen(struct Em *e) {
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 
+#define kJitShadow ((uintptr_t)0x5a3c96e1u)
+#define kJitGuard 64  // bytes of 0xc3 before and after each region
 #define kJitRegionLive 0x4a524731u
 #define kJitRegionDead 0xdeadbeefu
 // free a region, checking it was a live one: a double free or a stray pointer is logged
 // with what is there and stops (musl's own check only says "free")
 static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg, const char *who, long ji) {
   const u32 *w = (const u32 *)rg;
+  const u8 *g;
+  int k;
   if (!rg) return;
+  if (ji >= 0 && (bc->jit[ji].rgx ^ kJitShadow) != (uintptr_t)rg) {
+    LOGF("FreeRegion %s: entry %ld holds region %p, its shadow says %p", who, ji, (void *)rg,
+         (void *)(bc->jit[ji].rgx ^ kJitShadow));
+  }
+  g = (const u8 *)rg - kJitGuard;
+  for (k = 0; k < kJitGuard; ++k) {
+    if (g[k] != 0xc3) {
+      LOGF("FreeRegion %s: guard before region %p overwritten at -%d: %02x%02x%02x%02x %02x%02x%02x%02x",
+           who, (void *)rg, kJitGuard - k, g[k], g[k + 1], g[k + 2], g[k + 3], g[k + 4], g[k + 5], g[k + 6], g[k + 7]);
+      break;
+    }
+  }
+  if (rg->magic == kJitRegionLive) {
+    g = (const u8 *)rg + sizeof(*rg) + rg->start[rg->nb] * sizeof(rg->ins[0]);
+    for (k = 0; k < kJitGuard; ++k) {
+      if (g[k] != 0xc3) {
+        LOGF("FreeRegion %s: guard after region %p overwritten at +%d", who, (void *)rg, k);
+        break;
+      }
+    }
+  }
   if (rg->magic != kJitRegionLive) {
     LOGF("FreeRegion %s: entry %ld region %p magic %#x (%s), words %08x %08x %08x %08x %08x %08x %08x %08x",
          who, ji, (void *)rg, rg->magic, rg->magic == kJitRegionDead ? "freed before" : "not a region",
@@ -359,7 +384,7 @@ static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg, const char *
     abort();
   }
   rg->magic = kJitRegionDead;
-  free(rg);
+  free((u8 *)rg - kJitGuard);
 }
 
 static int JitStep(void) {
@@ -2936,8 +2961,12 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
       ++nb;
     }
   }
-  if (!(rg = (struct JitRegion *)malloc(sizeof(*rg) + total * sizeof(rg->ins[0])))) {
-    return;
+  {
+    u8 *mem = (u8 *)malloc(kJitGuard * 2 + sizeof(*rg) + total * sizeof(rg->ins[0]));
+    if (!mem) return;
+    memset(mem, 0xc3, kJitGuard);
+    memset(mem + kJitGuard + sizeof(*rg) + total * sizeof(rg->ins[0]), 0xc3, kJitGuard);
+    rg = (struct JitRegion *)(mem + kJitGuard);
   }
   rg->magic = kJitRegionLive;
   rg->nb = nb;
@@ -2956,6 +2985,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
     FreeRegion(bc, j->rg, "requeue", (long)(j - bc->jit));
   }
   j->rg = rg;
+  j->rgx = (uintptr_t)rg ^ kJitShadow;
   j->pc = b->pc;
   j->gen = bc->gen;
   j->slot = 0;
