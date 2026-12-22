@@ -1800,11 +1800,37 @@ static bool StringOp(struct Em *e, unsigned op) {
   return true;
 }
 
+// BLINK_WASMJIT_OPS=lo-hi,op,... (hex Mopcode): only these may be translated natively, the
+// others call Blink's handler (to find a wrongly translated instruction by bisection)
+static bool OpAllowed(unsigned op) {
+  static int init;
+  static unsigned char ok[1024];
+  if (!init) {
+    const char *v = getenv("BLINK_WASMJIT_OPS");
+    unsigned i, lo, hi;
+    char *q;
+    if (!v) {
+      memset(ok, 1, sizeof(ok));
+    } else {
+      while (*v) {
+        lo = hi = strtoul(v, &q, 16);
+        if (*q == '-') hi = strtoul(q + 1, &q, 16);
+        for (i = lo; i <= hi && i < 1024; ++i) ok[i] = 1;
+        if (*q != ',') break;
+        v = q + 1;
+      }
+    }
+    init = 1;
+  }
+  return ok[op & 1023];
+}
+
 static bool Native(struct Em *e, bool *ends) {
   u64 rde = e->rde;
   unsigned lg = Lg(rde), op = Mopcode(rde), alu;
   u64 cnt;
   *ends = false;
+  if (!OpAllowed(op)) return false;
   switch (op) {
     case 0x001: case 0x009: case 0x021: case 0x029: case 0x031: case 0x039:
       // alu Ev, Gv
