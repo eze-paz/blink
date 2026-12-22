@@ -2247,7 +2247,11 @@ static dontinline void BlockDispatch(P) {
 #ifdef BLINK_WASMJIT
   // hotness is counted by pc, not in the block (block slots get rebuilt too often
   // for a block to reach the threshold)
-  if (b->jit >= 0 && ++bc->heat[j - bc->jit] >= BLINK_JIT_HOT) {
+  static int hot = -1;  // BLINK_WASMJIT_HOT=N: runs through the interpreter before a block is queued
+  if (hot < 0) hot = getenv("BLINK_WASMJIT_HOT") ? atoi(getenv("BLINK_WASMJIT_HOT")) : BLINK_JIT_HOT;
+  if (hot < 1) hot = 1;
+  if (hot > 65535) hot = 65535;
+  if (b->jit >= 0 && ++bc->heat[j - bc->jit] >= hot) {
     bc->heat[j - bc->jit] = 0;
     if (g_jitoff || !IsJittable(b)) {
       b->jit = -1;

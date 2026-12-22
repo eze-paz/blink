@@ -92,7 +92,7 @@ struct BlockCache {
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
   struct JitEntry jit[BLINK_JIT_ENTRIES];
-  u8 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitEntryFor's index)
+  u16 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitEntryFor's index)
   // regions replaced while their generated code could still run: other functions of its
   // module (and the relinked module) call it directly, and its handler calls point
   // m->xedd into the region. Freed when the slots are recycled (jgen), when no such
