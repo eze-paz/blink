@@ -1115,7 +1115,9 @@ static int SysMprotect(struct Machine *m, i64 addr, u64 size, int prot) {
   _Static_assert(PROT_EXEC == 4, "");
   int rc;
   int unsupported;
-  if (size > NUMERIC_MAX(size_t)) return eoverflow();
+  // No size_t limit: ProtectVirtual() walks the guest's page tables with
+  // 64-bit sizes, and a 32-bit host must let a 64-bit guest protect a 4 GB
+  // reservation (PartitionAlloc and V8 do) as Linux does.
   if (!IsValidAddrSize(addr, size)) return einval();
   if ((unsupported = prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))) {
     LOGF("unsupported mprotect() protection: %#x", unsupported);
