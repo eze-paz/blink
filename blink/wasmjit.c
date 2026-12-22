@@ -2900,8 +2900,11 @@ static unsigned Successors(struct Block *b, u64 *out) {
   return n;
 }
 
+void QuarantineCheck(const char *);
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   static _Thread_local struct Block tmp[BLINK_REGION];
+  static _Thread_local unsigned nq;
+  if (!(++nq & 63)) QuarantineCheck("JitQueue");
   static int mainonly = -1;  // BLINK_WASMJIT_MAINONLY: only the process's first thread translates
   if (mainonly < 0) mainonly = !!getenv("BLINK_WASMJIT_MAINONLY");
   if (mainonly && m->tid != m->system->pid) {

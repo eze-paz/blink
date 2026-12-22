@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include "blink/assert.h"
@@ -769,6 +770,58 @@ static long ScanPtes(struct System *s, u64 pt, int level, i64 base, u8 *lo, u8 *
   }
   return n;
 }
+// BLINK_QUARANTINE: host memory behind guest pages is not unmapped but filled with 0xa5 and
+// kept; QuarantineCheck() reports the first one written to afterwards (a stale translation)
+static struct Quarantined {
+  u8 *p;
+  long len;
+  i64 virt;
+  int tid;
+  bool reported;
+} g_quar[4096];
+static int g_nquar;
+static pthread_mutex_t g_quar_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool Quarantine(u8 *p, long len, i64 virt) {
+  static int on = -1;
+  bool ok = false;
+  if (on < 0) on = !!getenv("BLINK_QUARANTINE");
+  if (!on) return false;
+  pthread_mutex_lock(&g_quar_lock);
+  if (g_nquar < (int)ARRAYLEN(g_quar)) {
+    memset(p, 0xa5, len);
+    g_quar[g_nquar].p = p;
+    g_quar[g_nquar].len = len;
+    g_quar[g_nquar].virt = virt;
+    g_quar[g_nquar].tid = g_machine ? g_machine->tid : -1;
+    g_quar[g_nquar].reported = false;
+    ++g_nquar;
+    ok = true;
+  }
+  pthread_mutex_unlock(&g_quar_lock);
+  return ok;
+}
+void QuarantineCheck(const char *where) {
+  int i, n;
+  long k;
+  pthread_mutex_lock(&g_quar_lock);
+  n = g_nquar;
+  pthread_mutex_unlock(&g_quar_lock);
+  for (i = 0; i < n; ++i) {
+    if (g_quar[i].reported) continue;
+    for (k = 0; k < g_quar[i].len; ++k) {
+      if (g_quar[i].p[k] != 0xa5) {
+        const u8 *b = g_quar[i].p + (k & ~15);
+        g_quar[i].reported = true;
+        LOGF("Quarantine (%s): host %p (guest %#" PRIx64 ", unmapped by tid %d, %ld bytes) written at +%#lx: "
+             "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+             where, (void *)g_quar[i].p, g_quar[i].virt, g_quar[i].tid, g_quar[i].len, k,
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        break;
+      }
+    }
+  }
+}
+
 static void CheckNoPteInto(struct System *s, u8 *lo, u8 *hi, i64 except, const char *who) {
   static int on = -1;
   if (on < 0) on = !!getenv("BLINK_CHECKPTE");
@@ -784,6 +837,10 @@ static bool PutSharedRunPage(struct System *s, i64 virt, u8 *real) {
         real < g_sruns[i].host + g_sruns[i].len) {
       if (!--g_sruns[i].pages) {
         CheckNoPteInto(s, g_sruns[i].base, g_sruns[i].base + g_sruns[i].baselen, virt, "shared run");
+        if (Quarantine(g_sruns[i].base, g_sruns[i].baselen, virt)) {
+          g_sruns[i].host = 0;
+          return true;
+        }
         unassert(!Munmap(g_sruns[i].base, g_sruns[i].baselen));
         g_sruns[i].host = 0;
       }
@@ -826,6 +883,7 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
     if (!PutSharedRunPage(s, virt, real)) {
       CheckNoPteInto(s, (u8 *)((uintptr_t)real & ~(uintptr_t)4095),
                      (u8 *)((uintptr_t)real & ~(uintptr_t)4095) + 4096, virt, "page");
+      if (!Quarantine((u8 *)((uintptr_t)real & ~(uintptr_t)4095), 4096, virt))
       unassert(!Munmap((u8 *)((uintptr_t)real & ~(uintptr_t)4095), 4096));
     }
     if (entry & PAGE_RSRV) {
