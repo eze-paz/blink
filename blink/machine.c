@@ -2219,6 +2219,10 @@ static dontinline void BlockDispatch(P) {
         ResetTlb(m);  // generated code trusts bc->tlb: drop it too
         atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
       }
+      if (JitStale(m, j)) {
+        j->pc = -1;  // translated from code that has changed since: interpret, and translate again
+        break;
+      }
       JITSTAT(bc, JS_JITRUN, 1);
       bc->jdepth = 0;  // (a handler may have longjmp'd out of nested calls)
       ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);

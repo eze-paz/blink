@@ -418,6 +418,45 @@ static void JitCheck(struct Machine *m, const char *where) {
   abort();
 }
 
+// BLINK_WASMJIT_CHECKSTALE: before a region runs, its instructions' bytes are compared with guest
+// memory; a region whose code changed (or is no longer mapped executable) is logged and dropped
+bool JitStale(struct Machine *m, struct JitEntry *j) {
+  static int on = -1, said;
+  struct JitRegion *rg = j->rg;
+  unsigned b, k, n, i;
+  u64 p;
+  u8 *h, *h2, cur[15];
+  const struct XedDecodedInst *x;
+  if (on < 0) on = !!getenv("BLINK_WASMJIT_CHECKSTALE");
+  if (!on || !rg) return false;
+  for (b = 0; b < rg->nb; ++b) {
+    for (p = rg->pc[b], k = rg->start[b]; k < rg->start[b + 1]; ++k, p += n) {
+      x = (const struct XedDecodedInst *)rg->ins[k].xedd;
+      n = x->length;
+      if (!n || n > 15) break;
+      if (!(h = LookupAddress2(m, p & -4096, PAGE_XD, 0))) goto stale;
+      i = 4096 - (p & 4095);
+      if (i >= n) {
+        memcpy(cur, h + (p & 4095), n);
+      } else {
+        if (!(h2 = LookupAddress2(m, (p & -4096) + 4096, PAGE_XD, 0))) goto stale;
+        memcpy(cur, h + (p & 4095), i);
+        memcpy(cur + i, h2, n - i);
+      }
+      if (memcmp(cur, x->bytes, n)) goto stale;
+    }
+  }
+  return false;
+stale:
+  if (said++ < 40) {
+    LOGF("stale translation: region at %#" PRIx64 ", instruction %u at %#" PRIx64
+         " was %02x %02x %02x %02x, now %s%02x %02x %02x %02x",
+         j->pc, k, p, x->bytes[0], x->bytes[1], x->bytes[2], x->bytes[3],
+         LookupAddress2(m, p & -4096, PAGE_XD, 0) ? "" : "(not executable) ", cur[0], cur[1], cur[2], cur[3]);
+  }
+  return true;
+}
+
 __attribute__((export_name("walijit_op"))) void WalijitOp(P, nexgen32e_f f) {
   JitCheck(m, "op");
 #ifdef BLINK_JITSTATS

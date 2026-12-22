@@ -138,6 +138,7 @@ void JitQueue(struct Machine *, struct BlockCache *, struct Block *);
 void JitFlushQueue(struct Machine *, struct BlockCache *);
 void JitResetTlb(struct BlockCache *);
 bool JitDecodeBlock(struct Machine *, struct BlockCache *, struct Block *, u64);
+bool JitStale(struct Machine *, struct JitEntry *);
 #endif
 
 #endif /* BLINK_BLOCKCACHE_H_ */
