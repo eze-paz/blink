@@ -31,7 +31,11 @@
 void AssertFailed(const char *file, int line, const char *msg) {
   _Thread_local static bool noreentry;
   _Thread_local static char bp[20000];
-  WriteErrorString("assertion failed\n");
+  // where, first: the backtrace below may itself fail (and a second failure prints nothing more)
+  snprintf(bp, sizeof(bp), "%s:%d:%d assertion failed: %s (%s)\n", file, line,
+           g_machine ? g_machine->tid : 666, msg, DescribeHostErrno(errno));
+  WriteErrorString(bp);
+  LOGF("%s", bp);
   if (!noreentry) {
     noreentry = true;
     FLAG_nologstderr = false;
