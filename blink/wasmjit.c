@@ -338,7 +338,34 @@ static void ClearOplen(struct Em *e) {
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 
+static int JitTrace(void) {
+  static int t = -1;
+  if (t < 0) t = !!getenv("BLINK_WASMJIT_TRACE");
+  return t;
+}
+// BLINK_WASMJIT_TRACE: at each call from generated code, Blink's own state must be as it
+// was: the first difference logs the regions entered last and stops
+static void JitCheck(struct Machine *m, const char *where) {
+  static _Thread_local struct System *sys;
+  static _Thread_local u64 cr3;
+  struct BlockCache *bc = m->bcache;
+  unsigned i;
+  if (!JitTrace() || !bc) return;
+  if (!sys) {
+    sys = m->system, cr3 = sys->cr3;
+    return;
+  }
+  if (m->system == sys && sys->cr3 == cr3) return;
+  LOGF("JitCheck at %s: system %p (was %p) cr3 %#" PRIx64 " (was %#" PRIx64 "), ip %#" PRIx64,
+       where, (void *)m->system, (void *)sys, m->system == sys ? sys->cr3 : 0, cr3, m->ip);
+  for (i = 0; i < 64; ++i) {
+    LOGF("JitCheck ring -%u: %#" PRIx64, 64 - i, bc->ring[(bc->ringi + i) & 63]);
+  }
+  abort();
+}
+
 __attribute__((export_name("walijit_op"))) void WalijitOp(P, nexgen32e_f f) {
+  JitCheck(m, "op");
 #ifdef BLINK_JITSTATS
   ++m->bcache->sfop[Mopcode(rde) & 1023];
 #endif
@@ -2480,6 +2507,12 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc,
   Get(&e, L_M);
   Mem(&e, 0x29, 3, kOffIp);
   Set(&e, L_IP0);
+  if (JitTrace()) {  // bc->ring[bc->ringi++ & 63] = entry pc
+    u32 ri = (u32)(uintptr_t)&bc->ringi;
+    I32(&e, (i32)(uintptr_t)bc->ring), I32(&e, ri), Mem(&e, 0x28, 2, 0), I32(&e, 63), Op(&e, 0x71);
+    I32(&e, 3), Op(&e, 0x74), Op(&e, 0x6a), I64(&e, (i64)j->pc), Mem(&e, 0x37, 3, 0);
+    I32(&e, ri), I32(&e, ri), Mem(&e, 0x28, 2, 0), I32(&e, 1), Op(&e, 0x6a), Mem(&e, 0x36, 2, 0);
+  }
   WB(c, 0x03), WB(c, 0x40);  // loop
   e.loopdepth = ++e.depth;
   for (i = 0; i < nb; ++i) WB(c, 0x02), WB(c, 0x40), ++e.depth;
@@ -2883,6 +2916,7 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
 
 __attribute__((export_name("walijit_load"))) u64 JitLoad(struct Machine *m, i64 va,
                                                           u32 lg) {
+  JitCheck(m, "load");
   u8 b[8], *p;
   u64 x;
   p = Load(m, va, 1u << lg, b);
@@ -2907,6 +2941,7 @@ __attribute__((export_name("walijit_load"))) u64 JitLoad(struct Machine *m, i64 
 
 __attribute__((export_name("walijit_store"))) void JitStore(struct Machine *m, i64 va,
                                                             u32 lg, u64 x) {
+  JitCheck(m, "store");
   u8 b[8], *q;
   void *p[2];
   q = BeginStore(m, va, 1u << lg, p, b);
@@ -2933,6 +2968,7 @@ __attribute__((export_name("walijit_store"))) void JitStore(struct Machine *m, i
 // miss; this refills the page table afterwards so the next run takes the fast path
 __attribute__((export_name("walijit_touch"))) u64 WalijitTouch(struct Machine *m,
                                                                 i64 va, u32 write) {
+  JitCheck(m, "touch");
   JitTlbFill(m, va, write);
   return 0;
 }

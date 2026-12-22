@@ -96,6 +96,8 @@ struct BlockCache {
   // m->xedd into the region. Freed when the slots are recycled (jgen), when no such
   // code can be reached any more.
   struct JitRegion *dead;
+  u64 ring[64];  // BLINK_WASMJIT_TRACE: entry pcs of the last regions generated code entered
+  u32 ringi;
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
