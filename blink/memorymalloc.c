@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "blink/assert.h"
@@ -694,6 +695,68 @@ static void WaitForPageToNotBeLocked(struct System *s, i64 virt, u8 *pte) {
   UNLOCK(&s->pagelocks_lock);
 }
 
+// Shared file maps of one process, by file and range. A second guest map of a range already mapped points its pages into the
+// same host memory, as Linux's page cache does: two host maps of one file are separate memories on a host whose shared maps
+// are copies merged at system calls (Penguin's adapter), so one map did not see what the other wrote (Chromium in one process
+// maps each Mojo shared buffer twice, once per end). A host map is unmapped when its last guest page goes. Under mmap_lock.
+static struct SharedRun {
+  dev_t dev;
+  ino_t ino;
+  i64 off, len;  // file range of host[0, len)
+  u8 *host, *base;
+  long baselen, pages;
+} g_sruns[256];
+
+static struct SharedRun *FindSharedRun(int fd, i64 off, i64 len) {
+  int i;
+  struct stat st;
+  if (fd == -1 || VfsFstat(fd, &st) == -1) return 0;
+  for (i = 0; i < ARRAYLEN(g_sruns); ++i) {
+    if (g_sruns[i].host && g_sruns[i].dev == st.st_dev &&
+        g_sruns[i].ino == st.st_ino && off >= g_sruns[i].off &&
+        off + len <= g_sruns[i].off + g_sruns[i].len) {
+      return g_sruns + i;
+    }
+  }
+  return 0;
+}
+
+static void AddSharedRun(int fd, i64 off, i64 len, u8 *host, u8 *base,
+                         long baselen, long pages) {
+  int i;
+  struct stat st;
+  if (fd == -1 || VfsFstat(fd, &st) == -1) return;
+  for (i = 0; i < ARRAYLEN(g_sruns); ++i) {
+    if (!g_sruns[i].host) {
+      g_sruns[i].dev = st.st_dev;
+      g_sruns[i].ino = st.st_ino;
+      g_sruns[i].off = off;
+      g_sruns[i].len = len;
+      g_sruns[i].host = host;
+      g_sruns[i].base = base;
+      g_sruns[i].baselen = baselen;
+      g_sruns[i].pages = pages;
+      return;
+    }
+  }
+}
+
+// true if the page belonged to a shared run (unmapped with its last page)
+static bool PutSharedRunPage(u8 *real) {
+  int i;
+  for (i = 0; i < ARRAYLEN(g_sruns); ++i) {
+    if (g_sruns[i].host && real >= g_sruns[i].host &&
+        real < g_sruns[i].host + g_sruns[i].len) {
+      if (!--g_sruns[i].pages) {
+        unassert(!Munmap(g_sruns[i].base, g_sruns[i].baselen));
+        g_sruns[i].host = 0;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
                      bool *executable_code_was_made_non_executable,
                      long *rss_delta) {
@@ -724,7 +787,9 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
     // only this 4 KiB: a shared page is part of a map of its whole range (above), and walking back to the
     // host's page size (64 KiB on a wasm host) would unmap its neighbours
     (void)pagesize;
-    unassert(!Munmap((u8 *)((uintptr_t)real & ~(uintptr_t)4095), 4096));
+    if (!PutSharedRunPage(real)) {
+      unassert(!Munmap((u8 *)((uintptr_t)real & ~(uintptr_t)4095), 4096));
+    }
     if (entry & PAGE_RSRV) {
       s->memstat.reserved -= 1;
     } else {
@@ -1094,6 +1159,12 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           s->memstat.committed += 1;  // (AllocateAnonymousPage counted the rss)
         } else if (flags & PAGE_MAP) {
           if ((flags & PAGE_MUG) && shared) {
+            struct SharedRun *sr;
+            if (!srun && (sr = FindSharedRun(fd, offset, ROUNDUP(end - virt, 4096)))) {
+              srun = sr->host + (offset - sr->off);
+              srunvirt = virt;
+              sr->pages += ROUNDUP(end - virt, 4096) / 4096;
+            }
             if (!srun) {
               long skew = fd != -1 ? offset - ROUNDDOWN(offset, pagesize) : 0;
               srun = AllocateBig(ROUNDUP(end - virt, 4096) + skew, sysprot,
@@ -1104,6 +1175,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
                      ") crisis: %s", virt, end - virt, fd, (u64)offset, DescribeHostErrno(errno));
                 PanicDueToMmap();
               }
+              AddSharedRun(fd, offset, ROUNDUP(end - virt, 4096), srun + skew, srun,
+                           ROUNDUP(end - virt, 4096) + skew, ROUNDUP(end - virt, 4096) / 4096);
               srun += skew;
               srunvirt = virt;
             }
