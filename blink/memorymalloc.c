@@ -741,13 +741,49 @@ static void AddSharedRun(int fd, i64 off, i64 len, u8 *host, u8 *base,
   }
 }
 
+// BLINK_CHECKPTE: before host memory behind guest pages is unmapped, no other guest page may
+// still point into it (else the guest writes into whatever the host reuses it for)
+static long ScanPtes(struct System *s, u64 pt, int level, i64 base, u8 *lo, u8 *hi,
+                     i64 except, const char *who) {
+  long n = 0;
+  unsigned i;
+  u64 e;
+  i64 v;
+  u8 *t = GetPageAddress(s, pt, level == 39), *h;
+  for (i = 0; i < 512; ++i) {
+    e = LoadPte(t + i * 8);
+    if (!(e & PAGE_V)) continue;
+    v = base | ((i64)i << level);
+    if (level > 12) {
+      n += ScanPtes(s, e, level - 9, v, lo, hi, except, who);
+    } else if ((e & PAGE_HOST) && !(e & PAGE_RSRV) && v != except) {
+      h = FindHostPage(e);
+      if (h >= lo && h < hi) {
+        if (n < 8) {
+          LOGF("CheckPte %s: guest page %#" PRIx64 " (pte %#" PRIx64 ") -> host %p, in [%p,%p) being unmapped (freeing %#" PRIx64 ")",
+               who, v, e, (void *)h, (void *)lo, (void *)hi, except);
+        }
+        ++n;
+      }
+    }
+  }
+  return n;
+}
+static void CheckNoPteInto(struct System *s, u8 *lo, u8 *hi, i64 except, const char *who) {
+  static int on = -1;
+  if (on < 0) on = !!getenv("BLINK_CHECKPTE");
+  if (!on) return;
+  if (ScanPtes(s, s->cr3, 39, 0, lo, hi, except, who)) abort();
+}
+
 // true if the page belonged to a shared run (unmapped with its last page)
-static bool PutSharedRunPage(u8 *real) {
+static bool PutSharedRunPage(struct System *s, i64 virt, u8 *real) {
   int i;
   for (i = 0; i < ARRAYLEN(g_sruns); ++i) {
     if (g_sruns[i].host && real >= g_sruns[i].host &&
         real < g_sruns[i].host + g_sruns[i].len) {
       if (!--g_sruns[i].pages) {
+        CheckNoPteInto(s, g_sruns[i].base, g_sruns[i].base + g_sruns[i].baselen, virt, "shared run");
         unassert(!Munmap(g_sruns[i].base, g_sruns[i].baselen));
         g_sruns[i].host = 0;
       }
@@ -787,7 +823,9 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
     // only this 4 KiB: a shared page is part of a map of its whole range (above), and walking back to the
     // host's page size (64 KiB on a wasm host) would unmap its neighbours
     (void)pagesize;
-    if (!PutSharedRunPage(real)) {
+    if (!PutSharedRunPage(s, virt, real)) {
+      CheckNoPteInto(s, (u8 *)((uintptr_t)real & ~(uintptr_t)4095),
+                     (u8 *)((uintptr_t)real & ~(uintptr_t)4095) + 4096, virt, "page");
       unassert(!Munmap((u8 *)((uintptr_t)real & ~(uintptr_t)4095), 4096));
     }
     if (entry & PAGE_RSRV) {
