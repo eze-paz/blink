@@ -1158,7 +1158,7 @@ static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
     for (pt = s->cr3, level = 39;; level -= 9) {
       mi = GetPageAddress(s, pt, level == 39) + ((virt >> level) & 511) * 8;
       pt = LoadPte(mi);
-      if (!(pt & PAGE_V)) {  // nothing mapped at this level: skip all of it
+      if (!(pt & PAGE_V) || (level == 21 && IsReserve2M(pt))) {  // nothing mapped (or touched) at this level: skip all of it
         step = ((i64)1 << level) - (virt & (((i64)1 << level) - 1));
         break;
       }

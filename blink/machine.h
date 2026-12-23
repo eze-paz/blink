@@ -491,6 +491,16 @@ u64 ReadLazyPage(struct System *, u8 *, u64);
 void DropLazyPage(struct System *, u64);
 void PutLazyPages(u64, u64);
 void LockLazyFiles(bool);
+u64 SplitReserve(struct System *, u8 *, u64);
+
+// A 2 MiB stretch of reserved anonymous memory nobody has touched is one page directory entry
+// with these bits and the protection, not 512 equal page table entries: a browser reserves
+// hundreds of GB of addresses, which took hundreds of MB of tables. SplitReserve makes it the
+// table when a part of it is touched, protected or unmapped.
+#define kReserve2M (PAGE_V | PAGE_PS | PAGE_RSRV)
+static inline bool IsReserve2M(u64 entry) {
+  return (entry & kReserve2M) == kReserve2M;
+}
 u64 FindPageTableEntry(struct Machine *, u64);
 bool CheckMemoryInvariants(struct System *) nosideeffect dontdiscard;
 i64 ReserveVirtual(struct System *, i64, i64, u64, int, i64, bool, bool);

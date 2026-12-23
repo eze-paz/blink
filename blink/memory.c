@@ -235,6 +235,13 @@ TryAgain:
     if (!pslot) goto MapError;
     entry = LoadPte(pslot);
     if (!(entry & PAGE_V)) goto MapError;
+    if (level == 21 && IsReserve2M(entry) && !m->metal) {
+      if ((entry = SplitReserve(m->system, pslot, entry)) == (u64)-1) {
+        m->segvcode = SEGV_MAPERR_LINUX;
+        return 0;
+      }
+      if (!(entry & PAGE_V)) goto MapError;
+    }
     if (m->metal) {
       entry &= ~(u64)(PAGE_RSRV | PAGE_HOST | PAGE_MAP | PAGE_GROW | PAGE_MUG |
                       PAGE_FILE);

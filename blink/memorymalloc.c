@@ -305,6 +305,29 @@ static void FreePageTable(struct System *s, u8 *page) {
   s->rss -= 1;
 }
 
+// turn the 2 MiB reservation `entry` found in pslot into a page table that says the same. The
+// new entry; or what another thread put there meanwhile; -1 = no memory
+u64 SplitReserve(struct System *s, u8 *pslot, u64 entry) {
+  int i;
+  u8 *page;
+  u64 table;
+  do {
+    if ((table = AllocatePageTable(s)) == (u64)-1) return -1;
+    page = FindHostPage(table);
+    for (i = 0; i < 512; ++i) StorePte(page + i * 8, entry & ~(u64)PAGE_PS);
+    if (CasPte(pslot, entry, table)) return table;
+    ClearPage(page);
+    FreePageTable(s, page);
+    entry = LoadPte(pslot);
+  } while (IsReserve2M(entry));
+  return entry;
+}
+
+// true if [virt, end) has all of the 2 MiB that virt is in
+static bool IsWhole2M(i64 virt, i64 end) {
+  return !(virt & 0x1fffff) && end - virt >= 0x200000;
+}
+
 static bool FreeEmptyPageTables(struct System *s, u64 pt, long level) {
   u8 *mi;
   long i;
@@ -866,6 +889,7 @@ static long ScanPtes(struct System *s, u64 pt, int level, i64 base, u8 *lo, u8 *
     e = LoadPte(t + i * 8);
     if (!(e & PAGE_V)) continue;
     v = base | ((i64)i << level);
+    if (level == 21 && IsReserve2M(e)) continue;
     if (level > 12) {
       n += ScanPtes(s, e, level - 9, v, lo, hi, except, who);
     } else if ((e & PAGE_HOST) && !(e & PAGE_RSRV) && v != except) {
@@ -1052,12 +1076,29 @@ static void RemoveVirtual(struct System *s, i64 virt, i64 size,
   unsigned pi, p1;
   unassert(!(virt & 4095));
   MEM_LOGF("RemoveVirtual(%#" PRIx64 ", %#" PRIx64 ")", virt, size);
-  for (pde = 0, end = virt + size; virt < end; virt += (u64)1 << i) {
+  // (virt goes to the start of the next entry: it may be in the middle of an empty one)
+  for (pde = 0, end = virt + size; virt < end;
+       virt = (virt & -((i64)1 << i)) + ((i64)1 << i)) {
     for (pt = s->cr3, i = 39;; i -= 9) {
       pi = p1 = (virt >> i) & 511;
       pp = GetPageAddress(s, pt, i == 39) + pi * 8;
       if (i == 12 + 9) pde = pp;
       pt = LoadPte(pp);
+      while (i == 21 && IsReserve2M(pt)) {
+        if (!IsWhole2M(virt, end)) {
+          if ((pt = SplitReserve(s, pp, pt)) == (u64)-1) {
+            WriteErrorString("munmap() crisis: ran out of page table memory\n");
+            exit(250);
+          }
+        } else if (CasPte(pp, pt, 0)) {
+          pt = 0;
+          s->memstat.reserved -= 512;
+          *vss_delta -= 512;
+          *address_space_was_mutated = true;
+        } else {
+          pt = LoadPte(pp);
+        }
+      }
       if (i > 12 && !(pt & PAGE_V)) break;
       if (i > 12) continue;
     LastLevel:
@@ -1316,6 +1357,13 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       mi = GetPageAddress(s, pt, level == 39) + ti * 8;
       if (level > 12) {
         pt = LoadPte(mi);
+        if (level == 21 && !(pt & PAGE_V) && IsWhole2M(virt, end) &&
+            (flags & PAGE_RSRV) &&
+            !(flags & (PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_FILE))) {
+          StorePte(mi, flags | kReserve2M);
+          virt += 0x200000;
+          goto Mapped;
+        }
         if (!(pt & PAGE_V)) {
           if ((pt = AllocatePageTable(s)) == -1) {
             WriteErrorString("mmap() crisis: ran out of page table memory\n");
@@ -1450,7 +1498,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           FreePage(s, virt, pt, 4096, &executable_code_was_made_non_executable,
                    &rss_delta);
         }
-        if ((virt += 4096) >= end) {
+        virt += 4096;
+      Mapped:
+        if (virt >= end) {
           s->rss += rss_delta;
           s->vss += vss_delta;
 #ifndef DISABLE_JIT
@@ -1463,7 +1513,10 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
                            executable_code_was_made_non_executable);
           return result;
         }
-        if (++ti == 512) break;
+        if (level != 12 || ++ti == 512) {
+          level = 12;  // on to the next table (or directory entry), from the top
+          break;
+        }
         mi += 8;
       }
     }
@@ -1485,9 +1538,10 @@ StartOver:
     for (i = 39, pt = s->cr3;; i -= 9) {
       pt = LoadPte(GetPageAddress(s, pt, i == 39) +
                    (((virt + got) >> i) & 511) * 8);
-      if (i == 12 || !(pt & PAGE_V)) break;
+      if (i == 12 || !(pt & PAGE_V) || (i == 21 && IsReserve2M(pt))) break;
     }
-    got += (u64)1 << i;
+    // (up to the next entry: virt + got may be in the middle of this one)
+    got = ((virt + got) & -((u64)1 << i)) + ((u64)1 << i) - virt;
     if ((pt & PAGE_V)) {
       virt += got;
       goto StartOver;
@@ -1563,6 +1617,11 @@ bool IsFullyMapped(struct System *s, i64 virt, i64 size) {
         if (!(pt & PAGE_V)) {
           return false;
         }
+        if (level == 21 && IsReserve2M(pt)) {
+          virt = (virt & -(i64)0x200000) + 0x200000;
+          if (virt >= end) return true;
+          break;
+        }
         continue;
       }
       for (;;) {
@@ -1583,13 +1642,14 @@ bool IsFullyUnmapped(struct System *s, i64 virt, i64 size) {
   u8 *mi;
   i64 end;
   u64 i, pt;
-  for (end = virt + size; virt < end; virt += (u64)1 << i) {
+  for (end = virt + size; virt < end;
+       virt = (virt & -((i64)1 << i)) + ((i64)1 << i)) {
     for (pt = s->cr3, i = 39;; i -= 9) {
       mi = GetPageAddress(s, pt, i == 39) + ((virt >> i) & 511) * 8;
       pt = LoadPte(mi);
       if (!(pt & PAGE_V)) {
         break;
-      } else if (i == 12) {
+      } else if (i == 12 || (i == 21 && IsReserve2M(pt))) {
         return false;
       }
     }
@@ -1643,6 +1703,23 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
       if (level > 12) {
         if (!(pt & PAGE_V)) {
           goto MemoryDisappeared;
+        }
+        if (level == 21 && IsReserve2M(pt)) {
+          while (IsReserve2M(pt)) {
+            if (hostonly) break;
+            if (IsWhole2M(virt, end)) {
+              if (CasPte(mi, pt, (pt & ~(PAGE_U | PAGE_RW | PAGE_XD)) | key)) break;
+              pt = LoadPte(mi);
+            } else if ((pt = SplitReserve(s, mi, pt)) == (u64)-1) {
+              goto MemoryDisappeared;
+            }
+          }
+          if (IsReserve2M(pt)) {
+            virt = (virt & -(i64)0x200000) + 0x200000;
+            if (virt >= end) goto FinishedCrawling;
+            break;
+          }
+          if (!(pt & PAGE_V)) goto MemoryDisappeared;
         }
         continue;
       }
@@ -1767,6 +1844,11 @@ int SyncVirtual(struct System *s, i64 virt, i64 size, int sysflags) {
         if (!(pt & PAGE_V)) {
           goto MemoryDisappeared;
         }
+        if (level == 21 && IsReserve2M(pt)) {  // nothing there to write back
+          virt = (virt & -(i64)0x200000) + 0x200000;
+          if (virt >= end) goto FinishedCrawling;
+          break;
+        }
         continue;
       }
       for (;;) {
@@ -1830,6 +1912,7 @@ static i64 FindGuestAddr(struct System *s, uintptr_t hp, u64 pt, long lvl,
   if ((mi = GetPageAddress(s, pt, lvl == 1))) {
     for (i = 0; i < 512; ++i) {
       if ((pte = LoadPte(mi + i * 8)) & PAGE_V) {
+        if (lvl == 3 && IsReserve2M(pte)) continue;
         if (lvl == 4) {
           if ((pte & PAGE_HOST) && (uintptr_t)FindHostPage(pte) == hp) {
             if (out_pte) {

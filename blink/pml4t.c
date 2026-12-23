@@ -48,6 +48,8 @@ static void FindContiguousMemoryRangesImpl(
       } else {
         AppendContiguousMemoryRange(ranges, page, page + 4096);
       }
+    } else if (level == 21 && IsReserve2M(entry)) {
+      AppendContiguousMemoryRange(ranges, page, page + 0x200000);
     } else {
       FindContiguousMemoryRangesImpl(m, ranges, page, level - 9, entry, 0, 512);
     }
