@@ -16,6 +16,7 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -146,6 +147,132 @@ void FreeAnonymousPage(struct System *s, u8 *page) {
   h->next = g_allocator.pages;
   g_allocator.pages = h;
   UNLOCK(&g_allocator.lock);
+}
+
+// Private file maps are read a page at a time, when a page is first touched: a browser maps
+// hundreds of MB of program and touches a part. Until then the page table entry has PAGE_RSRV
+// and PAGE_LAZY, and its address bits hold a slot of g_lazy and the page number in that file.
+// Each such entry holds a reference on the slot, whose descriptor is our own: the guest may
+// close its one, and it is out of the way of the numbers the guest uses.
+#define kLazyPageBits 26
+#define kLazyFd       0x10000000
+static struct LazyFile {
+  int fd;
+  u64 refs;  // 0 = free
+  struct stat st;
+} g_lazy[1024];
+static pthread_mutex_t_ g_lazy_lock = PTHREAD_MUTEX_INITIALIZER_;
+
+void LockLazyFiles(bool lock) {  // around fork
+  if (lock) {
+    LOCK(&g_lazy_lock);
+    LOCK(&g_allocator.lock);
+  } else {
+    UNLOCK(&g_allocator.lock);
+    UNLOCK(&g_lazy_lock);
+  }
+}
+
+static bool IsSameFile(const struct stat *a, const struct stat *b) {
+  return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+         a->st_size == b->st_size && a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+         a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+         a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
+         a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+// the slot for `pages` pages of fd's file, with a reference for each; -1 = read them now
+static int GetLazyFile(int fd, i64 offset, i64 pages) {
+  int i, slot = -1, err = errno;
+  struct stat st;
+  if (HasLinearMapping()) return -1;
+  if ((offset >> 12) + pages >= (i64)1 << kLazyPageBits) return -1;
+  if (VfsFstat(fd, &st) || !S_ISREG(st.st_mode)) {
+    errno = err;
+    return -1;
+  }
+  LOCK(&g_lazy_lock);
+  for (i = 0; i < ARRAYLEN(g_lazy); ++i) {
+    if (!g_lazy[i].refs) {
+      if (slot == -1) slot = i;
+    } else if (IsSameFile(&g_lazy[i].st, &st)) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot != -1 && !g_lazy[slot].refs) {
+    if ((g_lazy[slot].fd = VfsFcntl(fd, F_DUPFD_CLOEXEC, kLazyFd)) == -1) {
+      slot = -1;
+    } else {
+      g_lazy[slot].st = st;
+    }
+  }
+  if (slot != -1) g_lazy[slot].refs += pages;
+  UNLOCK(&g_lazy_lock);
+  errno = err;
+  return slot;
+}
+
+static int LazySlot(u64 entry) {
+  return (entry & PAGE_TA) >> (12 + kLazyPageBits);
+}
+
+// give back n references of entry's slot
+void PutLazyPages(u64 entry, u64 n) {
+  int fd = -1, err = errno;
+  struct LazyFile *f = g_lazy + LazySlot(entry);
+  LOCK(&g_lazy_lock);
+  unassert(f->refs >= n);
+  if (!(f->refs -= n)) fd = f->fd;
+  UNLOCK(&g_lazy_lock);
+  if (fd != -1) VfsClose(fd);
+  errno = err;
+}
+
+// a new page with the bytes that entry (found in pslot) stands for; 0 = the entry has
+// changed, -1 = no memory
+u64 ReadLazyPage(struct System *s, u8 *pslot, u64 entry) {
+  u8 *pg;
+  u64 page;
+  ssize_t rc;
+  int fd, err = errno;
+  long got = 0;
+  struct LazyFile *f = g_lazy + LazySlot(entry);
+  i64 offset = (i64)(((entry & PAGE_TA) >> 12) & (((u64)1 << kLazyPageBits) - 1)) << 12;
+  // while the entry is there so is its reference; one of our own keeps the file open after
+  // that, whoever else resolves or unmaps the page meanwhile
+  LOCK(&g_lazy_lock);
+  if (LoadPte(pslot) != entry) {
+    UNLOCK(&g_lazy_lock);
+    return 0;
+  }
+  ++f->refs;
+  fd = f->fd;
+  UNLOCK(&g_lazy_lock);
+  if ((page = AllocateAnonymousPage(s)) != (u64)-1) {
+    pg = FindHostPage(page);
+    while (got < 4096) {
+      rc = VfsPread(fd, pg + got, 4096 - got, offset + got);
+      if (rc > 0) {
+        got += rc;
+      } else if (rc == -1 && errno == EINTR) {
+        continue;
+      } else {
+        if (rc == -1) LOGF("reading a mapped page: %s", DescribeHostErrno(errno));
+        break;
+      }
+    }
+    // (past the end of the file: zeros, as pages of the pool are)
+  }
+  PutLazyPages(entry, 1);
+  errno = err;
+  return page;
+}
+
+void DropLazyPage(struct System *s, u64 page) {
+  ClearPage(FindHostPage(page));
+  FreeAnonymousPage(s, FindHostPage(page));
+  s->rss -= 1;
 }
 
 static size_t GetBigSize(size_t n) {
@@ -325,10 +452,7 @@ static void FreeMachineUnlocked(struct Machine *m) {
   free(m->pagelocks.p);
   free(m->freelist.p);
 #ifdef BLINK_BLOCKCACHE
-#if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
-  FreeWasmJit(m);
-#endif
-  free(m->bcache);
+  FreeBlockCache(m);
 #endif
   free(m);
   if (g_machine == m) {
@@ -888,6 +1012,7 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
     return true;  // call is responsible for freeing
   } else if (entry & PAGE_RSRV) {
     s->memstat.reserved -= 1;
+    if (entry & PAGE_LAZY) PutLazyPages(entry, 1);
     return false;
   } else {
     unassert(!"impossible memory");
@@ -1174,6 +1299,11 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     AddFileMapViaMap(s, virt, size, fd, offset);
   }
 
+  int lazy = -1;
+#ifndef BLINK_WINDOW
+  if (fd != -1 && !shared) lazy = GetLazyFile(fd, offset, pages);
+#endif
+
   // a shared map is ONE host map of the whole range, its guest pages pointing into it: a host map per 4 KiB page
   // ran out of the host's shared-map slots (Penguin's adapter keeps 56 per process: Chromium's shared memory)
   u8 *srun = 0;
@@ -1209,7 +1339,11 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           ++rss_delta;
         } else
 #endif
-        if ((flags & PAGE_MAP) && (flags & PAGE_MUG) && !shared) {
+        if (lazy != -1) {
+          entry = (u64)lazy << (12 + kLazyPageBits) | (u64)offset | PAGE_LAZY |
+                  PAGE_V | (flags & ~(PAGE_MAP | PAGE_MUG | PAGE_HOST));
+          offset += 4096;
+        } else if ((flags & PAGE_MAP) && (flags & PAGE_MUG) && !shared) {
           // A private page (file or anonymous) is a copy: one 4 KiB page of the pool, the
           // file's bytes read in. Not a host mmap of its own per guest page: a wasm host
           // (walios) rounds every mmap to its 64 KiB page, so a 125 MB binary needed ~2 GB

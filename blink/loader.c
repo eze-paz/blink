@@ -56,6 +56,63 @@
 
 static bool CanEmulateImpl(struct Machine *, char **, char ***, bool);
 
+// The start of an executable, as far as its headers go (a script's first line, the program
+// headers, the interpreter's name), in a private map of *len bytes. Not all of the file: the
+// segments are mapped from fd, and on a wasm host this map is a copy, of memory that never
+// goes back (a browser's program is 200 MB). The linear mapping mode does copy from it.
+static void *MapHead(int fd, i64 size, size_t *len) {
+  u8 *p;
+  int i;
+  ssize_t rc;
+  u64 need, x;
+  size_t got, want = 65536;
+  const Elf64_Ehdr_ *eh;
+  const Elf64_Phdr_ *ph;
+  if (size <= 0) {
+    errno = EINVAL;
+    return MAP_FAILED;
+  }
+  if (HasLinearMapping()) {
+    *len = size;
+    return Mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0, "loader");
+  }
+  for (;;) {
+    p = (u8 *)Mmap(0, want, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS_,
+                   -1, 0, "loader");
+    if (p == MAP_FAILED) return MAP_FAILED;
+    for (got = 0; got < want; got += rc) {
+      if ((rc = VfsPread(fd, p + got, want - got, got)) == -1) {
+        if (errno == EINTR) {
+          rc = 0;
+          continue;
+        }
+        i = errno;
+        VfsMunmap(p, want);
+        errno = i;
+        return MAP_FAILED;
+      }
+      if (!rc) break;
+    }
+    *len = want;
+    if (got < sizeof(*eh) || READ32(p) != READ32("\177ELF")) return p;
+    eh = (const Elf64_Ehdr_ *)p;
+    need = Read64(eh->phoff) + (u64)Read16(eh->phnum) * Read16(eh->phentsize);
+    if (need <= want) {
+      for (i = 0; i < Read16(eh->phnum); ++i) {
+        ph = (const Elf64_Phdr_ *)(p + Read64(eh->phoff) +
+                                   Read16(eh->phentsize) * i);
+        if (Read32(ph->type) == PT_INTERP_) {
+          x = Read64(ph->offset) + Read64(ph->filesz);
+          need = MAX(need, x);
+        }
+      }
+    }
+    if (need <= want || want >= (u64)size) return p;  // (or a broken file: as before)
+    unassert(!VfsMunmap(p, want));
+    want = ROUNDUP(MIN(need, (u64)size), 65536);
+  }
+}
+
 static void LoaderCopy(struct Machine *m, i64 vaddr, size_t amt, void *image,
                        i64 offset, int prot) {
   i64 base;
@@ -701,7 +758,7 @@ void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
   char tmp[64];
   bool isfirst;
   long pagesize;
-  size_t mapsize;
+  size_t mapsize, maplen;
   bool execstack;
   struct stat st;
   struct Elf *elf;
@@ -726,8 +783,7 @@ void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
     SYS_LOGF("LoadProgram %s", prog);
     if ((fd = VfsOpen(AT_FDCWD, prog, O_RDONLY, 0)) == -1 ||
         VfsFstat(fd, &st) == -1 || CheckExecutableFile(prog, &st) == -1 ||
-        (map = Mmap(0, (mapsize = st.st_size), PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE, fd, 0, "loader")) == MAP_FAILED) {
+        (map = MapHead(fd, (mapsize = st.st_size), &maplen)) == MAP_FAILED) {
       WriteErrorString(prog);
       WriteErrorString(": failed to load executable (errno ");
       FormatInt64(tmp, errno);
@@ -750,7 +806,7 @@ error: unsupported executable; we need:\n\
       // turns out it's a shell script
       if (isfirst) {
         // start over using the shebang interpreter instead
-        unassert(!VfsMunmap(map, mapsize));
+        unassert(!VfsMunmap(map, maplen));
         unassert(!VfsClose(fd));
         isfirst = false;
       } else {
@@ -839,7 +895,7 @@ error: unsupported executable; we need:\n\
   unassert(CheckMemoryInvariants(m->system));
   elf->execfn = strdup(elf->execfn);
   elf->prog = strdup(elf->prog);
-  unassert(!VfsMunmap(map, mapsize));
+  unassert(!VfsMunmap(map, maplen));
   unassert(!VfsClose(fd));
   m->system->loaded = true;
 #ifndef DISABLE_VFS
@@ -852,6 +908,7 @@ static bool CanEmulateImpl(struct Machine *m, char **prog, char ***argv,
   int fd;
   bool res;
   void *img;
+  size_t imglen;
   struct stat st;
   if ((fd = VfsOpen(AT_FDCWD, *prog, O_RDONLY | O_CLOEXEC, 0)) == -1) {
   CantEmulate:
@@ -863,11 +920,11 @@ static bool CanEmulateImpl(struct Machine *m, char **prog, char ***argv,
     VfsClose(fd);
     return false;
   }
-  img = VfsMmap(0, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+  img = MapHead(fd, st.st_size, &imglen);
   VfsClose(fd);
   if (img == MAP_FAILED) goto CantEmulate;
   res = !!CanEmulateData(m, prog, argv, isfirst, (char *)img, st.st_size);
-  unassert(!VfsMunmap(img, st.st_size));
+  unassert(!VfsMunmap(img, imglen));
   return res;
 }
 

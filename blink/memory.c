@@ -79,7 +79,29 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
     return 0;
   }
   do {
-    if (entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) {
+    if (entry & PAGE_LAZY) {
+      // a private page of a file is being accessed for the first time
+      if ((page = ReadLazyPage(m->system, pslot, entry)) == (u64)-1) {
+        m->segvcode = SEGV_MAPERR_LINUX;
+        entry = 0;
+        break;
+      }
+      if (!page) {  // another thread was faster, or unmapped it
+        entry = LoadPte(pslot);
+        continue;
+      }
+      x = (page & (PAGE_TA | PAGE_HOST)) |
+          (entry & ~(PAGE_TA | PAGE_RSRV | PAGE_LAZY));
+      if (CasPte(pslot, entry, x)) {
+        m->system->memstat.committed += 1;
+        m->system->memstat.reserved -= 1;
+        PutLazyPages(entry, 1);
+        entry = x;
+      } else {
+        DropLazyPage(m->system, page);
+        entry = LoadPte(pslot);
+      }
+    } else if (entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) {
       // a file-mapped page is being accessed for the first time
       unassert((entry & (PAGE_HOST | PAGE_MAP)) == (PAGE_HOST | PAGE_MAP));
       x = entry & ~PAGE_RSRV;

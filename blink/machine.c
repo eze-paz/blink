@@ -2145,6 +2145,29 @@ static bool IsJittable(struct Block *b) {
 }
 #endif
 
+// make room for n instructions in b
+bool BlockRoom(struct Block *b, unsigned n) {
+  struct BlockInsn *p;
+  if (n <= b->cap) return true;
+  n = ROUNDUP(n, 4);
+  if (!(p = (struct BlockInsn *)malloc(n * sizeof(*p)))) return false;
+  free(b->i);
+  b->i = p;
+  b->cap = n;
+  return true;
+}
+
+void FreeBlockCache(struct Machine *m) {
+  unsigned i;
+  if (!m->bcache) return;
+#ifdef BLINK_WASMJIT
+  FreeWasmJit(m);
+#endif
+  for (i = 0; i < BLINK_BLOCKS; ++i) free(m->bcache->b[i].i);
+  free(m->bcache);
+  m->bcache = 0;
+}
+
 // spec: decoding ahead of execution (translator regions): no instruction may reach the
 // next page, which could be unmapped. Otherwise only the first instruction (about to
 // run) may cross a page; it then makes a block of its own.
@@ -2152,6 +2175,7 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
                        u64 pc, bool spec) {
   u64 p, rde;
   unsigned n;
+  struct BlockInsn t[BLINK_BLOCK_INSNS];
   b->jit = 0;
   b->hits = 0;
   b->pc = -1;
@@ -2160,13 +2184,14 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
     if ((n || spec) && (p & 4095) + 15 > 4096) break;
     if (LoadInstruction2(m, p)) break;
     rde = m->xedd->op.rde;
-    memcpy(b->i[n].xedd, m->xedd, kInstructionBytes);
-    b->i[n].op = GetOp(Mopcode(rde));
+    memcpy(t[n].xedd, m->xedd, kInstructionBytes);
+    t[n].op = GetOp(Mopcode(rde));
     ++n;
     p += Oplength(rde);
     if (EndsBlock(rde)) break;
   }
-  if (!n) return false;
+  if (!n || !BlockRoom(b, n)) return false;
+  memcpy(b->i, t, n * sizeof(*t));
   b->n = n;
   b->gen = bc->gen;
   b->pc = pc;
@@ -2196,7 +2221,12 @@ static dontinline void BlockDispatch(P) {
     }
 #ifdef BLINK_WASMJIT
     JitResetTlb(bc);
-    for (i = 0; i < BLINK_JIT_ENTRIES; ++i) bc->jit[i].pc = -1;
+    if (!NewJitTable(bc)) {
+      free(bc);
+      m->bcache = 0;
+      JitlessDispatch(A);
+      return;
+    }
 #endif
   }
 #ifdef BLINK_WASMJIT
@@ -2257,8 +2287,8 @@ static dontinline void BlockDispatch(P) {
 #ifdef BLINK_WASMJIT
   // hotness is counted by pc, not in the block (block slots get rebuilt too often
   // for a block to reach the threshold)
-  if (b->jit >= 0 && ++bc->heat[j - bc->jit] >= JitHot()) {
-    bc->heat[j - bc->jit] = 0;
+  if (b->jit >= 0 && ++*JitHeatFor(bc, pc) >= JitHot()) {
+    *JitHeatFor(bc, pc) = 0;
     if (g_jitoff || !IsJittable(b)) {
       b->jit = -1;
     } else if (j->pc == pc && j->queued && j->gen == bc->gen) {

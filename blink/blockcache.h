@@ -15,10 +15,16 @@
 #define BLINK_JIT_HOT 1000  // a block run this often is queued for translation (32: 14,700 modules for one page, slower than not translating)
 #endif
 #ifndef BLINK_JIT_ENTRIES
-#define BLINK_JIT_ENTRIES 65536  // translated blocks kept per thread (power of 2)
+#define BLINK_JIT_ENTRIES 65536  // most translated blocks kept per thread (power of 2)
+#endif
+#ifndef BLINK_JIT_ENTRIES0
+#define BLINK_JIT_ENTRIES0 1024  // ... and what the table starts with (it grows by 4)
 #endif
 #ifndef BLINK_JIT_SLOTS
 #define BLINK_JIT_SLOTS 65536  // function-table slots per thread; full = flush all
+#endif
+#ifndef BLINK_JIT_CHUNK
+#define BLINK_JIT_CHUNK 1024  // slots are taken from the host this many at a time
 #endif
 #ifndef BLINK_JIT_BATCH
 #define BLINK_JIT_BATCH 32  // blocks per generated module
@@ -65,7 +71,8 @@ struct Block {
   u32 n;
   i32 jit;  // 0 not yet; 1 queued or translated; -1 never
   u32 hits;
-  struct BlockInsn i[BLINK_BLOCK_INSNS];
+  u32 cap;              // instructions there is room for in i
+  struct BlockInsn *i;  // (its own memory: most blocks are far shorter than BLINK_BLOCK_INSNS)
 };
 
 struct JitRegion;
@@ -89,6 +96,8 @@ struct JitRegion {
   i32 slot;   // function-table slot
   u64 head;   // the block it was made for
   struct JitRegion *next, *prev;  // in BlockCache::regions
+  struct JitRegion *old;  // the region it replaces once compiled, or 0
+  struct JitRegion *neu;  // the region waiting to replace this one, or 0
   struct JitSite *sites;
   u64 *pc;                // [nb]
   struct JitDyn *dyn;     // [ndyn]
@@ -123,15 +132,19 @@ struct BlockCache {
   u32 ek;        // which block of the region about to be called to start at
   struct JitSite *grow;  // set by generated code: this exit has been taken often (JitGrow)
   struct JitRegion *regions;
-  i32 slotbase;  // first of BLINK_JIT_SLOTS reserved table slots, 0 = none yet
+  i32 slots[BLINK_JIT_SLOTS / BLINK_JIT_CHUNK];  // first slot of each chunk taken, 0 = not yet
   u32 slotused;
   u32 nqueue;
   u32 fails;
   u32 epoch;     // g_jitepoch last seen: a write to translated code drops every translation
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
-  struct JitEntry jit[BLINK_JIT_ENTRIES];
-  u16 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitEntryFor's index)
+  struct JitEntry *jit;  // [jmask + 1], zeroed: an entry with slot 0 is not callable
+  u32 jmask;
+  u32 njit;              // entries in use
+  u32 ngrown;
+  struct JitRegion *grown[BLINK_JIT_BATCH];  // made anew by JitGrow, not compiled yet
+  u16 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitHeatFor)
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
@@ -166,9 +179,14 @@ void JitStatFlush(struct BlockCache *);
 #define JITSTAT(bc, k, v) ((void)0)
 #endif
 
+bool BlockRoom(struct Block *, unsigned);
+void FreeBlockCache(struct Machine *);
+
 #ifdef BLINK_WASMJIT
 extern bool g_jitoff;
 struct JitEntry *JitEntryFor(struct BlockCache *, u64);
+u16 *JitHeatFor(struct BlockCache *, u64);
+bool NewJitTable(struct BlockCache *);
 int JitHot(void);
 void JitQueue(struct Machine *, struct BlockCache *, struct Block *);
 void JitGrow(struct Machine *, struct BlockCache *);
