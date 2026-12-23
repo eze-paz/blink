@@ -340,7 +340,9 @@ static bool FreeEmptyPageTables(struct System *s, u64 pt, long level) {
       }
     } else {
       pt = LoadPte(mi + i * 8);
-      if (pt & PAGE_V) {
+      if (level == 3 && IsReserve2M(pt)) {
+        isempty = false;  // in use, and there is no table below it
+      } else if (pt & PAGE_V) {
         if (FreeEmptyPageTables(s, pt, level + 1)) {
           StorePte(mi + i * 8, 0);
         } else {
