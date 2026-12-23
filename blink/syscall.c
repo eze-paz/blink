@@ -2775,6 +2775,14 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
     off = -1;
 #endif
     if (!(ent = VfsReaddir(fd->dirstream))) break;
+    // the files Blink holds open for itself are not the program's: snmpd lists /proc/self/fd
+    // and closes every number from the highest down
+    if (ent->d_name[0] >= '1' && ent->d_name[0] <= '9' && fd->path &&
+        (len = strlen(fd->path)) >= 2 && !strcmp(fd->path + len - 2, "fd") &&
+        IsLazyFd(atoi(ent->d_name))) {
+      reclen = 0;
+      continue;
+    }
     len = strlen(ent->d_name);
     if (len + 1 > sizeof(rec.name)) {
       LOGF("ignoring %zu byte d_name: %s", len, ent->d_name);

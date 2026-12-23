@@ -213,6 +213,19 @@ static int GetLazyFile(int fd, i64 offset, i64 pages) {
   return slot;
 }
 
+// is this descriptor one of ours (not the guest's)?
+bool IsLazyFd(int fd) {
+  int i;
+  bool res = false;
+  if (fd < kLazyFd) return false;
+  LOCK(&g_lazy_lock);
+  for (i = 0; i < ARRAYLEN(g_lazy) && !res; ++i) {
+    res = g_lazy[i].refs && g_lazy[i].fd == fd;
+  }
+  UNLOCK(&g_lazy_lock);
+  return res;
+}
+
 static int LazySlot(u64 entry) {
   return (entry & PAGE_TA) >> (12 + kLazyPageBits);
 }

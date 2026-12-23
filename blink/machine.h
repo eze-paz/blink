@@ -491,6 +491,7 @@ u64 ReadLazyPage(struct System *, u8 *, u64);
 void DropLazyPage(struct System *, u64);
 void PutLazyPages(u64, u64);
 void LockLazyFiles(bool);
+bool IsLazyFd(int);
 u64 SplitReserve(struct System *, u8 *, u64);
 
 // A 2 MiB stretch of reserved anonymous memory nobody has touched is one page directory entry
