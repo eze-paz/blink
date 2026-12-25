@@ -319,6 +319,11 @@ static void Classify(const struct XedDecodedInst *x, struct FastInsn *e) {
   }
 }
 
+// may FastRun leave it to the handler?
+bool FastFull(const struct FastInsn *e) {
+  return e->k == K_SLOW || e->k == K_X_LD || e->k == K_X_LDA || e->k == K_X_ST || e->k == K_X_STA;
+}
+
 void FastClassify(const struct XedDecodedInst *x, struct FastInsn *e) {
   memset(e, 0, sizeof(*e));
   if (!FastOn()) return;
@@ -427,7 +432,8 @@ static inline u64 Mask(u64 x, u32 lg) {
 }
 
 // Runs from instruction i of *pb. Returns the index (in *pb) of one it doesn't know, with
-// m->ip there; or -1: m->ip is elsewhere, or something wants the dispatcher's attention.
+// m->ip there; or -1: m->ip is elsewhere, or something wants the dispatcher's attention;
+// or -2: m->ip is at a block that is translated, or not decoded yet, and nothing else is up.
 int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigned i) {
   static int sorder = -1;
   struct Block *b = *pb;
@@ -695,10 +701,12 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
                  bc->epoch != atomic_load_explicit(&g_jitepoch, memory_order_relaxed))) {
       return -1;
     }
-    j = bc->jit + ((ip ^ (ip >> 13)) & bc->jmask);
-    if (j->pc == ip && j->slot > 0 && j->gen == bc->gen) return -1;
     b = BlockSlot(bc, ip);
-    if (b->pc != ip || b->gen != bc->gen) return -1;
+    if (b->pc != ip || b->gen != bc->gen) return -2;
+    if (b->jit) {  // queued once: translated by now?
+      j = bc->jit + ((ip ^ (ip >> 13)) & bc->jmask);
+      if (j->pc == ip && j->slot > 0 && j->gen == bc->gen) return -2;
+    }
     if (b->jit >= 0) {
       heat = bc->heat + ((ip ^ (ip >> 13)) & (BLINK_JIT_ENTRIES - 1));
       if (*heat + 1u >= hot) return -1;  // the dispatcher counts this run, and queues it

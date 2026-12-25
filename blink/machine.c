@@ -2204,10 +2204,13 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
 #ifdef BLINK_WASMJIT
     FastClassify((const struct XedDecodedInst *)t[i].xedd, f + i);
 #else
-    f[i].k = 0;
+    memset(f + i, 0, sizeof(*f));
 #endif
-    if (!f[i].k) {
-      f[i].disp = ns;
+#ifdef BLINK_WASMJIT
+    if (FastFull(f + i))
+#endif
+    {
+      f[i].cc = ns;
       if (ns != i) t[ns] = t[i];
       ++ns;
     }
@@ -2301,6 +2304,9 @@ static dontinline void BlockDispatch(P) {
     ResetInstructionCache(m);
   }
 #endif
+#ifdef BLINK_WASMJIT
+again:
+#endif
   pc = GetPc(m);
 #ifdef BLINK_JITSTATS
   if (!(++bc->st[JS_DISPATCH] & ((1 << 20) - 1))) JitStatFlush(bc);
@@ -2325,15 +2331,15 @@ static dontinline void BlockDispatch(P) {
       bc->ek = j->k;
       ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
       if (bc->grow) JitGrow(m, bc);
-      if (++i == 1024 ||
-          atomic_load_explicit(&m->attention, memory_order_acquire) ||
+      if (atomic_load_explicit(&m->attention, memory_order_acquire) ||
           atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
         return;
       }
       pc = GetPc(m);
       j = JitEntryFor(bc, pc);
       if (!(j->pc == pc && j->slot > 0 && j->gen == bc->gen)) {
-        return;
+        if (bc->epoch != atomic_load_explicit(&g_jitepoch, memory_order_acquire)) return;
+        break;  // on to the interpreter
       }
     }
   }
@@ -2369,13 +2375,14 @@ static dontinline void BlockDispatch(P) {
 #ifdef BLINK_WASMJIT
     if (i < b->n && b->f[i].k) {
       int k = FastRun(m, bc, &b, i);
+      if (k == -2) goto again;
       if (k < 0) return;
       i = k;
       pc = b->pc;
     }
 #endif
     if (i >= b->n) return;
-    e = b->s + b->f[i].disp;
+    e = b->s + b->f[i].cc;
     m->xedd = (struct XedDecodedInst *)e->xedd;
     rde = m->xedd->op.rde;
 #ifdef BLINK_JITSTATS

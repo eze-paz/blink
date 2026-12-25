@@ -69,11 +69,11 @@ struct BlockInsn {  // decoded, with its handler
 };
 
 struct FastInsn {  // an instruction of a block, as FastRun (fastint.c) reads it
-  u8 k;             // what it is; 0: disp is the index in Block::s of its handler's form
+  u8 k;             // what it is; 0: one for its handler
   u8 r, base, sx;   // operands
   u8 len;
   u8 seg;           // 1 + segment register, if any
-  u8 cc;
+  u8 cc;            // condition; if FastFull: index in Block::s of the handler's form
   union {
     struct {
       i32 disp, imm;
@@ -89,7 +89,7 @@ struct Block {
   i32 jit;  // 0 not yet; 1 queued or translated; -1 never
   u32 cap;              // bytes there are at f
   struct FastInsn *f;   // [n] (its own memory: most blocks are far shorter than BLINK_BLOCK_INSNS)
-  struct BlockInsn *s;  // those with k = 0, after them
+  struct BlockInsn *s;  // those a handler may be needed for (FastFull), after them
 };
 
 struct SrcBlock {  // decoded for the translator
@@ -234,6 +234,7 @@ bool JitHostReorders(void);
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 u64 WalijitTouch(struct Machine *, i64, u32);
+bool FastFull(const struct FastInsn *);
 void FastClassify(const struct XedDecodedInst *, struct FastInsn *);
 int FastRun(struct Machine *, struct BlockCache *, struct Block **, unsigned);
 int FastOn(void);
