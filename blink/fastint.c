@@ -721,3 +721,4 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
 }
 
 #endif /* BLINK_BLOCKCACHE && BLINK_WASMJIT */
+
