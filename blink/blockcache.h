@@ -9,7 +9,10 @@
 #define BLINK_BLOCK_INSNS 32
 #endif
 #ifndef BLINK_BLOCKS
-#define BLINK_BLOCKS 4096
+#define BLINK_BLOCKS 65536  // most decoded blocks kept per thread (power of 2)
+#endif
+#ifndef BLINK_BLOCKS0
+#define BLINK_BLOCKS0 1024  // ... and what the table starts with (it grows by 4): most threads run little code
 #endif
 #ifndef BLINK_JIT_HOT
 #define BLINK_JIT_HOT 2000  // a block run this often is queued for translation (1000: a page 0.7 s of 14 sooner, for 290 MB more; 32: 14,700 modules for one page, slower than not translating)
@@ -128,7 +131,9 @@ struct JitTlb {  // read by generated code: keep the layout in step with wasmjit
 
 struct BlockCache {
   u32 gen;  // first member: ResetInstructionCache bumps it
-  struct Block b[BLINK_BLOCKS];
+  struct Block *b;  // [bmask + 1], by BlockSlot
+  u32 bmask;
+  u32 evicted;      // blocks that made room for another since the table last grew
 #ifdef BLINK_WASMJIT
   u32 rgen;      // generation the regions were made in
   u32 ek;        // which block of the region about to be called to start at
@@ -183,6 +188,9 @@ void JitStatFlush(struct BlockCache *);
 #define JITSTAT(bc, k, v) ((void)0)
 #endif
 
+static inline struct Block *BlockSlot(struct BlockCache *bc, u64 pc) {
+  return bc->b + ((pc ^ (pc >> 12)) & bc->bmask);
+}
 bool BlockRoom(struct Block *, unsigned);
 void FreeBlockCache(struct Machine *);
 

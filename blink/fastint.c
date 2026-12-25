@@ -682,7 +682,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
     }
     j = bc->jit + ((ip ^ (ip >> 13)) & bc->jmask);
     if (j->pc == ip && j->slot > 0 && j->gen == bc->gen) return -1;
-    b = bc->b + ((ip ^ (ip >> 12)) & (BLINK_BLOCKS - 1));
+    b = BlockSlot(bc, ip);
     if (b->pc != ip || b->gen != bc->gen) return -1;
     if (b->jit >= 0) {
       heat = bc->heat + ((ip ^ (ip >> 13)) & (BLINK_JIT_ENTRIES - 1));

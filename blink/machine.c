@@ -2163,9 +2163,31 @@ void FreeBlockCache(struct Machine *m) {
 #ifdef BLINK_WASMJIT
   FreeWasmJit(m);
 #endif
-  for (i = 0; i < BLINK_BLOCKS; ++i) free(m->bcache->b[i].i);
+  for (i = 0; i <= m->bcache->bmask; ++i) free(m->bcache->b[i].i);
+  free(m->bcache->b);
   free(m->bcache);
   m->bcache = 0;
+}
+
+// 4 times as many slots: blocks keep apart that were (a slot's blocks spread over 4 new ones)
+static bool GrowBlocks(struct Machine *m, struct BlockCache *bc) {
+  unsigned i;
+  struct Block *b, *old = bc->b;
+  u32 n = bc->bmask + 1;
+  bc->evicted = 0;
+  if (!(b = (struct Block *)calloc(n * 4, sizeof(*b)))) return false;
+  bc->b = b;
+  bc->bmask = n * 4 - 1;
+  for (i = 0; i < n; ++i) {
+    if (old[i].n && old[i].pc != (u64)-1 && old[i].gen == bc->gen) {
+      *BlockSlot(bc, old[i].pc) = old[i];
+    } else {
+      free(old[i].i);
+    }
+  }
+  free(old);
+  m->xedd = (struct XedDecodedInst *)m->opcache->icache;  // (it may point into one)
+  return true;
 }
 
 // spec: decoding ahead of execution (translator regions): no instruction may reach the
@@ -2227,10 +2249,18 @@ static dontinline void BlockDispatch(P) {
       JitlessDispatch(A);
       return;
     }
+    bc->bmask = BLINK_BLOCKS0 - 1;
+    if (!(bc->b = (struct Block *)calloc(BLINK_BLOCKS0, sizeof(*bc->b)))) {
+      free(bc);
+      m->bcache = 0;
+      JitlessDispatch(A);
+      return;
+    }
 #ifdef BLINK_WASMJIT
     JitResetTlb(bc);
     bc->epoch = atomic_load_explicit(&g_jitepoch, memory_order_acquire);
     if (!NewJitTable(bc)) {
+      free(bc->b);
       free(bc);
       m->bcache = 0;
       JitlessDispatch(A);
@@ -2294,8 +2324,12 @@ static dontinline void BlockDispatch(P) {
     }
   }
 #endif
-  b = bc->b + ((pc ^ (pc >> 12)) & (BLINK_BLOCKS - 1));
+  b = BlockSlot(bc, pc);
   if (b->pc != pc || b->gen != bc->gen) {
+    if (b->n && b->pc != (u64)-1 && b->gen == bc->gen && bc->bmask + 1 < BLINK_BLOCKS &&
+        ++bc->evicted > (bc->bmask + 1) / 4 && GrowBlocks(m, bc)) {
+      b = BlockSlot(bc, pc);
+    }
     JITSTAT(bc, JS_BUILD, 1);
     if (!BuildBlock(m, bc, b, pc, false)) {
       JitlessDispatch(A);  // fault or page-crossing instruction: the slow path

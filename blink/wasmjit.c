@@ -3558,7 +3558,7 @@ void JitCodeChanged(struct Machine *m, struct BlockCache *bc, bool all) {
   if (atomic_load(&g_jitepoch) - bc->epoch >= kWritten) w.all = true;  // too far behind
   if (w.all) w.n = 0, w.mask = -1, atomic_fetch_add(&alls, 1);
   bc->epoch = e;
-  for (i = 0, b = bc->b; i < BLINK_BLOCKS; ++i, ++b) {
+  for (i = 0, b = bc->b; i <= bc->bmask; ++i, ++b) {
     if (b->gen == bc->gen && b->pc != (u64)-1 &&
         (InWritten(&w, b->pc) || ((b->pc & 4095) + 15 > 4096 && InWritten(&w, b->pc + 14)))) {
       b->pc = -1;
@@ -4017,7 +4017,7 @@ void ForgetWasmJit(struct Machine *m) {
   DropRegions(m, bc);
   memset(bc->slots, 0, sizeof(bc->slots));
   memset(bc->jit, 0, (bc->jmask + 1) * sizeof(*bc->jit));
-  for (i = 0; i < BLINK_BLOCKS; ++i) {
+  for (i = 0; i <= bc->bmask; ++i) {
     bc->b[i].jit = 0;
     bc->b[i].hits = 0;
   }
