@@ -261,6 +261,8 @@ struct OpCache {
   u32 stashsize;  // for writes that overlap page
   bool writable;
   _Atomic(bool) invalidated;
+  _Atomic(bool) resetall;  // with invalidated: mappings changed, forget all (else: only code was written, see JitCodeWritten)
+  u32 nwritten, written[64];  // pages of code this thread wrote to since its last dispatch
   u64 icache[BLINK_ICACHE_ENTRIES][kInstructionBytes / 8];
 };
 
@@ -480,6 +482,7 @@ void ResetCpu(struct Machine *);
 void ResetTlb(struct Machine *);
 void CollectGarbage(struct Machine *, size_t);
 void ResetInstructionCache(struct Machine *);
+void ResetOpcodes(struct Machine *);
 nexgen32e_f GetOp(long);
 void LoadInstruction(struct Machine *, u64);
 int LoadInstruction2(struct Machine *, u64);

@@ -103,6 +103,7 @@ struct JitRegion {
   struct JitDyn *dyn;     // [ndyn]
   struct BlockInsn *ins;  // block i is ins[start[i] .. start[i+1])
   u32 *start;             // [nb + 1]
+  u64 pages;              // which pages its code is on: bit (JitPageBucket & 63) of each
   u32 nmap;               // power of two
   u64 *map;               // [nmap] pc << 8 | block, by JitMapSlot: for rets and indirect jumps
 };
@@ -136,7 +137,9 @@ struct BlockCache {
   u32 slotused;
   u32 nqueue;
   u32 fails;
-  u32 epoch;     // g_jitepoch last seen: a write to translated code drops every translation
+  u32 epoch;     // g_jitepoch last seen: writes to decoded code since are looked at (JitCodeChanged)
+  u32 nfree, capfree;
+  i32 *freeslots;  // slots of regions dropped since, for new ones
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
   struct JitEntry *jit;  // [jmask + 1], zeroed: an entry with slot 0 is not callable
@@ -197,6 +200,9 @@ bool JitDecodeBlock(struct Machine *, struct BlockCache *, struct Block *, u64);
 bool JitStale(struct Machine *, struct JitEntry *);
 extern _Atomic(unsigned) g_jitepoch;
 void JitCodeWritten(struct Machine *, long long);
+void JitCodeChanged(struct Machine *, struct BlockCache *, bool);
+void JitArmPage(u64);
+void JitAnnounce(struct Machine *);
 #endif
 
 #endif /* BLINK_BLOCKCACHE_H_ */

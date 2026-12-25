@@ -405,57 +405,102 @@ void JitStore(struct Machine *, i64, u32, u64);
 #define kJitRegionLive 0x4a524731u
 #define kJitRegionDead 0xdeadbeefu
 
-// Guest pages that hold translated code, for the whole process (every thread's translations):
-// a write to one of them (V8 writing machine code, a loader patching code) drops every
-// translation of every thread: g_jitepoch goes up, and each thread resets its caches at its
-// next dispatch (the writing thread at once, through opcache->invalidated)
-#define kXpages 4096
-static _Atomic(u64) g_xpage[kXpages];
-static _Atomic(unsigned) g_xcount, g_xfull;
+// Writes to code. A page some thread has decoded code of (blocks, translations) is armed: one bit
+// for the whole process, by a hash of the page. A write to an armed page (V8 writing machine
+// code, a loader patching code) disarms it and puts it in g_written; each thread catches up at its
+// next dispatch (the writing thread at once, through opcache->invalidated): it forgets the decoded
+// blocks of those pages, and the translations there whose bytes are not what they were made from.
+// V8 puts new functions next to running ones all the time: those stay (2026-12-25; every write
+// used to drop every translation of every thread).
+#define kXbits 17
+#define kWritten 256
+static _Atomic(u32) g_xbit[(1 << kXbits) / 32];
+static _Atomic(u32) g_written[kWritten];  // the last buckets written to, by epoch
+static _Atomic(int) g_wlock;
 _Atomic(unsigned) g_jitepoch;
-static void XpageAdd(u64 page) {
-  u64 k = (page >> 12) + 1, v;
-  unsigned h = (unsigned)((k * 0x9E3779B97F4A7C15ull) >> 52), i;
-  for (i = 0; i < 64; ++i) {
-    _Atomic(u64) *s = g_xpage + ((h + i) & (kXpages - 1));
-    v = atomic_load_explicit(s, memory_order_relaxed);
-    if (v == k) return;
-    if (!v) {
-      u64 z = 0;
-      if (atomic_compare_exchange_strong(s, &z, k)) {
-        atomic_fetch_add(&g_xcount, 1);
-        return;
-      }
-      if (z == k) return;
+static u32 JitPageBucket(u64 va) {
+  return (u32)(((va >> 12) * 0x9E3779B97F4A7C15ull) >> (64 - kXbits));
+}
+static void ArmBucket(u32 h) {
+  if (!(atomic_load_explicit(g_xbit + h / 32, memory_order_relaxed) >> (h & 31) & 1)) {
+    atomic_fetch_or(g_xbit + h / 32, 1u << (h & 31));
+  }
+}
+void JitArmPage(u64 va) {
+  ArmBucket(JitPageBucket(va));
+}
+// called by LookupAddress2 for every write to a page mapped executable, before the write: the page
+// is announced when it is done, at this thread's next dispatch (else another thread could compare
+// the bytes in between)
+void JitCodeWritten(struct Machine *m, long long virt) {
+  u32 i, h = JitPageBucket((u64)virt);
+  struct OpCache *o = m->opcache;
+  if (!(atomic_load_explicit(g_xbit + h / 32, memory_order_relaxed) >> (h & 31) & 1)) return;
+  for (i = 0; i < o->nwritten; ++i) {
+    if (i < ARRAYLEN(o->written) && o->written[i] == h) return;
+  }
+  if (i < ARRAYLEN(o->written)) o->written[i] = h;
+  if (i <= ARRAYLEN(o->written)) o->nwritten = i + 1;  // (one more than there is room for: too many)
+  atomic_store_explicit(&o->invalidated, true, memory_order_release);
+}
+void JitAnnounce(struct Machine *m) {
+  struct OpCache *o = m->opcache;
+  u32 i, e, n = o->nwritten;
+  o->nwritten = 0;
+  while (atomic_exchange_explicit(&g_wlock, 1, memory_order_acquire)) {
+  }
+  e = atomic_load_explicit(&g_jitepoch, memory_order_relaxed);
+  if (n > ARRAYLEN(o->written)) {
+    e += kWritten;  // every thread is too far behind: it looks at everything
+  } else {
+    for (i = 0; i < n; ++i, ++e) {
+      atomic_fetch_and(g_xbit + o->written[i] / 32, ~(1u << (o->written[i] & 31)));
+      atomic_store_explicit(g_written + e % kWritten, o->written[i], memory_order_relaxed);
     }
   }
-  atomic_store(&g_xfull, 1);  // too many: any write to executable memory drops translations
+  atomic_store_explicit(&g_jitepoch, e, memory_order_release);
+  atomic_store_explicit(&g_wlock, 0, memory_order_release);
 }
-static bool XpageHas(u64 page) {
-  u64 k = (page >> 12) + 1, v;
-  unsigned h = (unsigned)((k * 0x9E3779B97F4A7C15ull) >> 52), i;
-  for (i = 0; i < 64; ++i) {
-    v = atomic_load_explicit(g_xpage + ((h + i) & (kXpages - 1)), memory_order_relaxed);
-    if (v == k) return true;
-    if (!v) return false;
+
+struct Written {
+  bool all;  // any page may have been written to, or unmapped
+  u32 n, h[kWritten];
+  u64 mask;  // bit (h & 63) of each
+};
+static bool InWritten(const struct Written *w, u64 va) {
+  u32 i, h = JitPageBucket(va);
+  if (w->all) return true;
+  if (!(w->mask >> (h & 63) & 1)) return false;
+  for (i = 0; i < w->n; ++i) {
+    if (w->h[i] == h) return true;
   }
   return false;
 }
-// called by LookupAddress2 for every write to a page mapped executable
-void JitCodeWritten(struct Machine *m, long long virt) {
-  static _Atomic(unsigned) said;
-  unsigned i;
-  if (!atomic_load_explicit(&g_xcount, memory_order_relaxed) && !atomic_load(&g_xfull)) return;
-  if (!atomic_load(&g_xfull) && !XpageHas((u64)virt & -4096)) return;
-  for (i = 0; i < kXpages; ++i) atomic_store_explicit(g_xpage + i, 0, memory_order_relaxed);
-  atomic_store(&g_xcount, 0);
-  atomic_store(&g_xfull, 0);
-  atomic_fetch_add(&g_jitepoch, 1);
-  atomic_store_explicit(&m->opcache->invalidated, true, memory_order_release);
-  if (atomic_fetch_add(&said, 1) < 20) {
-    LOGF("translated code page %#llx written at ip %#" PRIx64 ": every translation dropped",
-         (unsigned long long)virt & -4096, m->ip);
+// are the bytes this region was made from, on the pages in w, still there?
+static bool RegionChanged(struct Machine *m, struct JitRegion *rg, const struct Written *w) {
+  unsigned b, k, n, i;
+  const struct XedDecodedInst *x;
+  u8 *h, *h2;
+  u64 p;
+  if (!(rg->pages & w->mask)) return false;
+  for (b = 0; b < rg->nb; ++b) {
+    p = rg->pc[b];
+    if (!InWritten(w, p) && ((p & 4095) + 15 <= 4096 || !InWritten(w, p + 14))) continue;
+    JitArmPage(p);  // it may stay: before its bytes are read
+    if ((p & 4095) + 15 > 4096) JitArmPage(p + 14);
+    if (!(h = LookupAddress2(m, p & -4096, PAGE_XD, 0))) return true;
+    for (k = rg->start[b]; k < rg->start[b + 1]; ++k, p += n) {
+      x = (const struct XedDecodedInst *)rg->ins[k].xedd;
+      n = Oplength(x->op.rde);
+      i = 4096 - (p & 4095);
+      if (memcmp(h + (p & 4095), x->bytes, MIN(i, n))) return true;
+      if (n > i) {  // (only a block's one instruction reaches the next page)
+        if (!(h2 = LookupAddress2(m, (p & -4096) + 4096, PAGE_XD, 0))) return true;
+        if (memcmp(h2, x->bytes + i, n - i)) return true;
+      }
+    }
   }
+  return false;
 }
 
 // BLINK_WASMJIT_CHECKSTALE: before a region runs, its instructions' bytes are compared with guest
@@ -3155,6 +3200,7 @@ static struct JitRegion *MakeRegion(struct BlockCache *bc, struct Src *s, unsign
   rg->map = (u64 *)(rg->ins + total);
   rg->start = (u32 *)(rg->map + nmap);
   rg->nmap = nmap;
+  rg->pages = 0;
   memset(rg->map, 0, nmap * sizeof(u64));
   memcpy(rg->dyn, dyn, ndyn * sizeof(*dyn));
   for (total = i = 0; i < nb; ++i) {
@@ -3165,7 +3211,8 @@ static struct JitRegion *MakeRegion(struct BlockCache *bc, struct Src *s, unsign
     if (!rg->map[JitMapSlot(rg, b->pc)]) rg->map[JitMapSlot(rg, b->pc)] = b->pc << 8 | i;
     memcpy(rg->ins + total, b->ins, b->n * sizeof(rg->ins[0]));
     total += b->n;
-    XpageAdd(b->pc & -4096);
+    rg->pages |= 1ull << (JitPageBucket(b->pc) & 63);
+    if ((b->pc & 4095) + 15 > 4096) rg->pages |= 1ull << (JitPageBucket(b->pc + 14) & 63);
   }
   rg->start[nb] = total;
   rg->head = s[0].pc;
@@ -3461,9 +3508,104 @@ static void DropRegions(struct Machine *m, struct BlockCache *bc) {
   bc->njit = 0;
   while (bc->regions) FreeRegion(bc, bc->regions);
   bc->slotused = 0;
+  bc->nfree = 0;
   bc->grow = 0;
   bc->rgen = bc->gen;
   m->xedd = (struct XedDecodedInst *)m->opcache->icache;
+}
+
+// one region goes: nothing leads to it any more, and its slot is free
+static void DropRegion(struct BlockCache *bc, struct JitRegion *rg) {
+  unsigned i;
+  i32 *p;
+  struct JitEntry *j;
+  for (i = 0; i < rg->nb; ++i) {
+    j = JitEntryFor(bc, rg->pc[i]);
+    if (j->rg != rg || j->queued) continue;
+    if (j->pc == rg->pc[i] && j->slot > 0 && j->gen == bc->gen) --bc->njit;
+    j->pc = -1;
+    j->slot = 0;
+    j->rg = 0;
+  }
+  if (bc->nfree == bc->capfree &&
+      (p = (i32 *)realloc(bc->freeslots, (bc->capfree * 2 + 64) * sizeof(*p)))) {
+    bc->freeslots = p;
+    bc->capfree = bc->capfree * 2 + 64;
+  }
+  if (bc->nfree < bc->capfree) bc->freeslots[bc->nfree++] = rg->slot;
+  FreeRegion(bc, rg);
+}
+
+// code was written since this thread last looked (JitCodeWritten). Only the dispatcher comes
+// here, so no generated code is running.
+void JitCodeChanged(struct Machine *m, struct BlockCache *bc, bool all) {
+  static _Atomic(unsigned) looks, drops, alls;
+  struct Written w;
+  struct JitRegion *rg, *next;
+  struct JitEntry *j;
+  struct Block *b;
+  unsigned i, n, e, dropped = 0;
+  e = atomic_load_explicit(&g_jitepoch, memory_order_acquire);
+  w.n = w.mask = 0;
+  w.all = all;
+  if (!all && e - bc->epoch < kWritten) {
+    for (i = bc->epoch; i != e; ++i) {
+      w.h[w.n++] = atomic_load_explicit(g_written + i % kWritten, memory_order_relaxed);
+      w.mask |= 1ull << (w.h[w.n - 1] & 63);
+    }
+  }
+  if (atomic_load(&g_jitepoch) - bc->epoch >= kWritten) w.all = true;  // too far behind
+  if (w.all) w.n = 0, w.mask = -1, atomic_fetch_add(&alls, 1);
+  bc->epoch = e;
+  for (i = 0, b = bc->b; i < BLINK_BLOCKS; ++i, ++b) {
+    if (b->gen == bc->gen && b->pc != (u64)-1 &&
+        (InWritten(&w, b->pc) || ((b->pc & 4095) + 15 > 4096 && InWritten(&w, b->pc + 14)))) {
+      b->pc = -1;
+    }
+  }
+  if (bc->rgen == bc->gen) {
+    for (rg = bc->regions; rg; rg = rg->next) {
+      if (rg->pages & w.mask) break;
+    }
+    if (rg) {
+      for (n = i = 0; i < bc->nqueue; ++i) {
+        j = bc->queue[i];
+        if (RegionChanged(m, j->rg, &w)) {
+          FreeRegion(bc, j->rg);
+          j->queued = false, j->pc = -1, j->slot = 0, j->rg = 0;
+          ++dropped;
+        } else {
+          bc->queue[n++] = j;
+        }
+      }
+      bc->nqueue = n;
+      for (n = i = 0; i < bc->ngrown; ++i) {
+        rg = bc->grown[i];
+        if (RegionChanged(m, rg, &w) || RegionChanged(m, rg->old, &w)) {
+          rg->old->neu = 0;
+          FreeRegion(bc, rg);
+          ++dropped;
+        } else {
+          bc->grown[n++] = rg;
+        }
+      }
+      bc->ngrown = n;
+      for (rg = bc->regions; rg; rg = next) {
+        next = rg->next;
+        if (rg->slot && RegionChanged(m, rg, &w)) {
+          DropRegion(bc, rg);
+          ++dropped;
+        }
+      }
+      if (dropped) m->xedd = (struct XedDecodedInst *)m->opcache->icache;  // (it may point into one)
+    }
+  }
+  n = atomic_fetch_add(&looks, 1) + 1;
+  atomic_fetch_add(&drops, dropped);
+  if (!(n & (n - 1))) {
+    LOGF("code written: looked %u times, %u translations dropped, everything looked at %u times", n,
+         atomic_load(&drops), atomic_load(&alls));
+  }
 }
 
 // room for n (at most BLINK_JIT_CHUNK) slots after the ones used
@@ -3534,7 +3676,7 @@ static bool IsNoPc(u64 pc) {
 }
 
 void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
-  unsigned i, n, fresh, s;
+  unsigned i, n, fresh, nf, s;
   int rc;
   struct JitEntry *j;
   i32 slot[2 * BLINK_JIT_BATCH];
@@ -3557,21 +3699,23 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
   for (i = 0; i < bc->ngrown; ++i) q[n++] = bc->grown[i];
   bc->ngrown = 0;
   if (!n) return;
-  if (bc->slotused + fresh <= BLINK_JIT_SLOTS && fresh && !EnsureSlots(bc, fresh)) {
+  nf = MIN(bc->nfree, fresh);  // so many of them in slots of dropped regions
+  if (bc->slotused + fresh - nf <= BLINK_JIT_SLOTS && fresh > nf && !EnsureSlots(bc, fresh - nf)) {
     for (i = 0; i < n; ++i) {
       if (q[i]->old) q[i]->old->neu = 0;
       FreeRegion(bc, q[i]);
     }
     return;
   }
-  if (bc->slotused + fresh > BLINK_JIT_SLOTS) {
+  if (bc->slotused + fresh - nf > BLINK_JIT_SLOTS) {
     ++bc->gen;
     DropRegions(m, bc);
     return;
   }
   for (i = 0; i < n; ++i) {
-    s = bc->slotused + i;
-    slot[i] = i < fresh ? bc->slots[s / BLINK_JIT_CHUNK] + (i32)(s % BLINK_JIT_CHUNK) : q[i]->old->slot;
+    s = bc->slotused + i - nf;
+    slot[i] = i < nf      ? bc->freeslots[bc->nfree - 1 - i]
+              : i < fresh ? bc->slots[s / BLINK_JIT_CHUNK] + (i32)(s % BLINK_JIT_CHUNK) : q[i]->old->slot;
   }
   rc = BuildModule(m, bc, q, n, slot);
   m->xedd = (struct XedDecodedInst *)m->opcache->icache;  // (it may point into a region that goes)
@@ -3587,7 +3731,8 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
     }
   }
   if (!rc) {
-    bc->slotused += fresh;
+    bc->slotused += fresh - nf;
+    bc->nfree -= nf;
   } else if (++bc->fails >= 3) {
     g_jitoff = true;
   }
@@ -3884,6 +4029,8 @@ void FreeWasmJit(struct Machine *m) {  // the thread ends
   while (m->bcache->regions) FreeRegion(m->bcache, m->bcache->regions);
   free(m->bcache->jit);
   m->bcache->jit = 0;
+  free(m->bcache->freeslots);
+  m->bcache->freeslots = 0;
   if (m != g_machine) return;  // (the decoding buffers are this thread's own)
   for (i = 0; i < BLINK_REGION_FIRST; ++i) free(g_tmp[i].i);
   memset(g_tmp, 0, sizeof(g_tmp));

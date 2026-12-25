@@ -78,7 +78,9 @@ int LoadInstruction2(struct Machine *m, u64 pc) {
   u8 *addr, *page;
   if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
     atomic_exchange(&m->opcache->invalidated, false);  // before the reset (see memory.c)
-    ResetInstructionCache(m);
+    // (written code alone: the bytes are compared below, the dispatcher sees to the blocks)
+    // (resetall stays set for the dispatcher)
+    if (atomic_load(&m->opcache->resetall)) ResetOpcodes(m);
   }
   key = pc & (ARRAYLEN(m->opcache->icache) - 1);
   m->xedd = (struct XedDecodedInst *)m->opcache->icache[key];

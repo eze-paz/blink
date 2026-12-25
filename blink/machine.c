@@ -2179,6 +2179,10 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   b->jit = 0;
   b->hits = 0;
   b->pc = -1;
+#ifdef BLINK_WASMJIT
+  JitArmPage(pc);  // before its bytes are read
+  if ((pc & 4095) + 15 > 4096) JitArmPage(pc + 14);
+#endif
   for (n = 0, p = pc; n < BLINK_BLOCK_INSNS;) {
     if ((p ^ pc) & -4096) break;
     if ((n || spec) && (p & 4095) + 15 > 4096) break;
@@ -2221,6 +2225,7 @@ static dontinline void BlockDispatch(P) {
     }
 #ifdef BLINK_WASMJIT
     JitResetTlb(bc);
+    bc->epoch = atomic_load_explicit(&g_jitepoch, memory_order_acquire);
     if (!NewJitTable(bc)) {
       free(bc);
       m->bcache = 0;
@@ -2230,15 +2235,24 @@ static dontinline void BlockDispatch(P) {
 #endif
   }
 #ifdef BLINK_WASMJIT
-  if (bc->epoch != atomic_load_explicit(&g_jitepoch, memory_order_acquire)) {
-    bc->epoch = atomic_load_explicit(&g_jitepoch, memory_order_acquire);
-    atomic_store_explicit(&m->opcache->invalidated, true, memory_order_relaxed);
-  }
-#endif
+  if (m->opcache->nwritten) JitAnnounce(m);
   if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
     atomic_exchange(&m->opcache->invalidated, false);  // before the reset (see memory.c)
+  }
+  if (atomic_load_explicit(&m->opcache->resetall, memory_order_acquire)) {  // mappings changed
+    atomic_exchange(&m->opcache->resetall, false);
+    ResetOpcodes(m);
+    JitCodeChanged(m, bc, true);
+  } else if (bc->epoch != atomic_load_explicit(&g_jitepoch, memory_order_acquire)) {
+    JitCodeChanged(m, bc, false);
+  }
+#else
+  if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
+    atomic_exchange(&m->opcache->invalidated, false);  // before the reset (see memory.c)
+    atomic_exchange(&m->opcache->resetall, false);
     ResetInstructionCache(m);
   }
+#endif
   pc = GetPc(m);
 #ifdef BLINK_JITSTATS
   if (!(++bc->st[JS_DISPATCH] & ((1 << 20) - 1))) JitStatFlush(bc);

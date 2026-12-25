@@ -735,6 +735,7 @@ void InvalidateSystem(struct System *s, bool tlb, bool icache) {
         atomic_store_explicit(&m->invalidated, true, memory_order_release);
       }
       if (icache) {
+        atomic_store_explicit(&m->opcache->resetall, true, memory_order_release);
         atomic_store_explicit(&m->opcache->invalidated, true,
                               memory_order_release);
       }

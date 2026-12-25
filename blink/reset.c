@@ -118,11 +118,15 @@ void ResetTlb(struct Machine *m) {
 #endif
 }
 
-void ResetInstructionCache(struct Machine *m) {
-  STATISTIC(++icache_resets);
+void ResetOpcodes(struct Machine *m) {  // the decoded instructions, not the blocks made of them
   memset(m->opcache->icache, 0, sizeof(m->opcache->icache));
   m->opcache->codevirt = 0;
   m->opcache->codehost = 0;
+}
+
+void ResetInstructionCache(struct Machine *m) {
+  STATISTIC(++icache_resets);
+  ResetOpcodes(m);
 #ifdef BLINK_BLOCKCACHE
   if (m->bcache) {
     ++*(u32 *)m->bcache;  // generation: drops every cached block
