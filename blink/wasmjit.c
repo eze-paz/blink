@@ -3444,7 +3444,7 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
   }
   k0 = atomic_fetch_add(&nmod, 1);
   if ((jmax >= 0 && k0 >= jmax) || k0 == jskip) return -1;
-  LOGF("jit module %d: %u regions, first %#" PRIx64 " (%u blocks), last %#" PRIx64, k0, n,
+  if (jmax >= 0 || jskip >= 0) LOGF("jit module %d: %u regions, first %#" PRIx64 " (%u blocks), last %#" PRIx64, k0, n,
        q[0]->head, q[0]->nb, q[n - 1]->head);
   g_nfun = n;
   mod.n = sec.n = code.n = 0;
@@ -3539,7 +3539,7 @@ static void DropRegion(struct BlockCache *bc, struct JitRegion *rg) {
 
 // code was written since this thread last looked (JitCodeWritten). Only the dispatcher comes
 // here, so no generated code is running.
-void JitCodeChanged(struct Machine *m, struct BlockCache *bc, bool all) {
+dontinline void JitCodeChanged(struct Machine *m, struct BlockCache *bc, bool all) {
   static _Atomic(unsigned) looks, drops, alls;
   struct Written w;
   struct JitRegion *rg, *next;

@@ -242,14 +242,33 @@ void PutLazyPages(u64 entry, u64 n) {
   errno = err;
 }
 
+// The pages around a touched one come with it, as Linux's fault-around does (64 KB there too):
+// code and data are touched in runs, and each read is a call to the kernel.
+#define kLazyAround 16
+
+// the neighbours in pslot's page table that are the file's next pages, not read yet: -> their
+// range [*lo, *hi) in pages from pslot's
+static void LazyAround(u8 *pslot, u64 entry, i64 pgno, i64 size, int *lo, int *hi) {
+  int i, slot = ((uintptr_t)pslot & 4095) / 8, first = slot & -kLazyAround;
+  for (i = slot - 1; i >= first && pgno - (slot - i) >= 0; --i) {
+    if (LoadPte(pslot - (slot - i) * 8) != entry - ((u64)(slot - i) << 12)) break;
+  }
+  *lo = i + 1 - slot;
+  for (i = slot + 1; i < first + kLazyAround && (pgno + (i - slot)) << 12 < size; ++i) {
+    if (LoadPte(pslot + (i - slot) * 8) != entry + ((u64)(i - slot) << 12)) break;
+  }
+  *hi = i - slot;
+}
+
 // a new page with the bytes that entry (found in pslot) stands for; 0 = the entry has
 // changed, -1 = no memory
 u64 ReadLazyPage(struct System *s, u8 *pslot, u64 entry) {
   u8 *pg;
-  u64 page;
   ssize_t rc;
-  int fd, err = errno;
+  int i, n, lo, hi, fd, err = errno;
   long got = 0;
+  u64 e, x, page, pages[kLazyAround];
+  struct iovec iov[kLazyAround];
   struct LazyFile *f = g_lazy + LazySlot(entry);
   i64 offset = (i64)(((entry & PAGE_TA) >> 12) & (((u64)1 << kLazyPageBits) - 1)) << 12;
   // while the entry is there so is its reference; one of our own keeps the file open after
@@ -261,7 +280,35 @@ u64 ReadLazyPage(struct System *s, u8 *pslot, u64 entry) {
   }
   ++f->refs;
   fd = f->fd;
+  LazyAround(pslot, entry, offset >> 12, f->st.st_size, &lo, &hi);
   UNLOCK(&g_lazy_lock);
+  if (hi - lo > 1) {
+    for (n = 0; n < hi - lo; ++n) {
+      if ((pages[n] = AllocateAnonymousPage(s)) == (u64)-1) break;
+      iov[n].iov_base = FindHostPage(pages[n]);
+      iov[n].iov_len = 4096;
+    }
+    // all of it (but the end of the file) in one read, or a page at a time below
+    x = MIN((i64)n << 12, f->st.st_size - (offset + ((i64)lo << 12)));
+    if (n == hi - lo && VfsPreadv(fd, iov, n, offset + ((i64)lo << 12)) == (ssize_t)x) {
+      for (i = 0; i < n; ++i) {
+        if (i == -lo) continue;
+        e = entry + ((u64)(i64)(lo + i) << 12);
+        if (CasPte(pslot + (lo + i) * 8, e,
+                   (pages[i] & (PAGE_TA | PAGE_HOST)) | (e & ~(PAGE_TA | PAGE_RSRV | PAGE_LAZY)))) {
+          s->memstat.committed += 1;
+          s->memstat.reserved -= 1;
+          PutLazyPages(e, 1);
+        } else {
+          DropLazyPage(s, pages[i]);
+        }
+      }
+      PutLazyPages(entry, 1);
+      errno = err;
+      return pages[-lo];
+    }
+    for (i = 0; i < n; ++i) DropLazyPage(s, pages[i]);
+  }
   if ((page = AllocateAnonymousPage(s)) != (u64)-1) {
     pg = FindHostPage(page);
     while (got < 4096) {

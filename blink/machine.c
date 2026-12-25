@@ -2145,7 +2145,7 @@ void FreeBlockCache(struct Machine *m) {
 }
 
 // 4 times as many slots: blocks keep apart that were (a slot's blocks spread over 4 new ones)
-static bool GrowBlocks(struct Machine *m, struct BlockCache *bc) {
+static dontinline bool GrowBlocks(struct Machine *m, struct BlockCache *bc) {
   unsigned i;
   struct Block *b, *old = bc->b;
   u32 n = bc->bmask + 1;
