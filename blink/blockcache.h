@@ -152,11 +152,11 @@ struct BlockCache {
   u32 gen;  // first member: ResetInstructionCache bumps it
   struct Block *b;  // [bmask + 1], by BlockSlot
   u32 bmask;
-  // memory for the blocks' instructions: pieces of chunks of our own, not malloc's (one lock for
-  // all threads, and each decodes tens of thousands of blocks); by size, those free again
+  // memory for the blocks' instructions: pieces of chunks mapped for this thread, not malloc's (one
+  // lock for all threads, held while it maps more, and each decodes tens of thousands of blocks); by size, those free again
   struct BlockChunk {
     struct BlockChunk *next;
-    u64 unused;
+    u64 size;
   } *chunks;
   u8 *room;
   u32 roomleft, chunksize;

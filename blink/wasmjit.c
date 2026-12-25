@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "blink/assert.h"
 #include "blink/atomic.h"
@@ -47,8 +48,10 @@
 #include "blink/log.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
+#include "blink/map.h"
 #include "blink/modrm.h"
 #include "blink/rde.h"
+#include "blink/thread.h"
 #include "blink/x86.h"
 
 #if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
@@ -84,11 +87,47 @@ struct Wbuf {
   u32 n, c;
 };
 
-static void WB(struct Wbuf *b, u8 x) {
-  if (b->n == b->c) {
-    b->c = b->c ? b->c * 2 : 32768;
-    unassert((b->p = (u8 *)realloc(b->p, b->c)));
+// A module is written into four of these and forgotten: a few are kept for the next one, of
+// whichever thread, instead of growing new ones each time under malloc's lock.
+static struct Wbuf g_wbufs[16];
+static pthread_mutex_t_ g_wbufs_lock = PTHREAD_MUTEX_INITIALIZER_;
+
+static void WFree(struct Wbuf *b) {
+  int i;
+  if (!b->c) return;
+  LOCK(&g_wbufs_lock);
+  for (i = 0; i < ARRAYLEN(g_wbufs) && g_wbufs[i].c; ++i) {
   }
+  if (i < ARRAYLEN(g_wbufs)) g_wbufs[i] = *b;
+  UNLOCK(&g_wbufs_lock);
+  if (i == ARRAYLEN(g_wbufs)) FreeBig(b->p, b->c);
+  b->p = 0, b->n = b->c = 0;
+}
+
+static dontinline void WGrow(struct Wbuf *b) {
+  int i;
+  struct Wbuf old = *b;
+  b->p = 0, b->c = 0;
+  LOCK(&g_wbufs_lock);
+  for (i = 0; i < ARRAYLEN(g_wbufs); ++i) {
+    if (g_wbufs[i].c > old.c) {
+      b->p = g_wbufs[i].p, b->c = g_wbufs[i].c;
+      g_wbufs[i].c = 0;
+      break;
+    }
+  }
+  UNLOCK(&g_wbufs_lock);
+  if (!b->c) {
+    b->c = old.c ? old.c * 2 : 65536;
+    unassert((b->p = (u8 *)AllocateBig(b->c, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS_, -1, 0)));
+  }
+  memcpy(b->p, old.p, old.n);
+  WFree(&old);
+}
+
+static void WB(struct Wbuf *b, u8 x) {
+  if (b->n == b->c) WGrow(b);
   b->p[b->n++] = x;
 }
 
@@ -3346,7 +3385,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   Get(&e, L_M);
   WB(c, 0x12), WUleb(c, F_IMPORTS + g_nfun);
   End(&e);  // function
-  free(body.p);
+  WFree(&body);
 }
 
 // ---- modules ----
@@ -3494,8 +3533,7 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
   JitStatFlush(bc);
 #endif
   rc = WalijitCompile(mod.p, mod.n, n | kSlotList, (int)(uintptr_t)slot);
-  // (kept for the next module, every thread held on to its largest)
-  free(mod.p), free(sec.p), free(code.p), free(body.p);
+  WFree(&mod), WFree(&sec), WFree(&code), WFree(&body);
   return rc;
 }
 
@@ -4016,6 +4054,8 @@ void JitResetTlb(struct BlockCache *bc) {
 void ForgetWasmJit(struct Machine *m) {
   unsigned i;
   struct BlockCache *bc;
+  // (another thread of the parent's may have held it)
+  unassert(!pthread_mutex_init(&g_wbufs_lock, 0));
   if (!(bc = m->bcache)) return;
   ++bc->gen;
   DropRegions(m, bc);

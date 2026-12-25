@@ -5588,6 +5588,8 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
   struct epoll_event *events;
   struct timespec now, waitfor;
   struct epoll_event_linux *gevents;
+  struct epoll_event few[64];
+  struct epoll_event_linux gfew[ARRAYLEN(few)];
   const struct sigset_linux *sigmaskp_guest = 0;
   if (maxevents <= 0) return einval();
   if (sigmaskaddr) {
@@ -5599,10 +5601,15 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
   }
   if (!IsValidMemory(m, eventsaddr,
                      maxevents * sizeof(struct epoll_event_linux),
-                     PROT_WRITE) ||
-      !(events = (struct epoll_event *)AddToFreeList(
+                     PROT_WRITE)) {
+    return -1;
+  }
+  if (maxevents <= ARRAYLEN(few)) {
+    events = few;
+    gevents = gfew;
+  } else if (!(events = (struct epoll_event *)AddToFreeList(
             m, calloc(maxevents, sizeof(struct epoll_event)))) ||
-      !(gevents = (struct epoll_event_linux *)AddToFreeList(
+             !(gevents = (struct epoll_event_linux *)AddToFreeList(
             m, calloc(maxevents, sizeof(struct epoll_event_linux))))) {
     return -1;
   }

@@ -2138,7 +2138,7 @@ void FreeBlockCache(struct Machine *m) {
 #ifdef BLINK_WASMJIT
   FreeWasmJit(m);
 #endif
-  for (c = m->bcache->chunks; c; c = next) next = c->next, free(c);
+  for (c = m->bcache->chunks; c; c = next) next = c->next, FreeBig(c, c->size);
   free(m->bcache->b);
   free(m->bcache);
   m->bcache = 0;
@@ -2158,10 +2158,13 @@ static bool GetRoom(struct BlockCache *bc, struct Block *b, u32 z) {  // z: a mu
     bc->freed[z / 64] = *(void **)p;
   } else {
     if (bc->roomleft < z) {  // (what is left of the old chunk is lost)
-      bc->chunksize = MIN(MAX(bc->chunksize * 2, 16384), 262144);
-      if (!(c = (struct BlockChunk *)malloc(sizeof(*c) + bc->chunksize))) return false;
-      c->next = bc->chunks, bc->chunks = c;
-      bc->room = (u8 *)(c + 1), bc->roomleft = bc->chunksize;
+      bc->chunksize = MIN(MAX(bc->chunksize * 2, 65536), 262144);
+      if (!(c = (struct BlockChunk *)AllocateBig(bc->chunksize, PROT_READ | PROT_WRITE,
+                                                 MAP_PRIVATE | MAP_ANONYMOUS_, -1, 0))) {
+        return false;
+      }
+      c->next = bc->chunks, c->size = bc->chunksize, bc->chunks = c;
+      bc->room = (u8 *)(c + 1), bc->roomleft = bc->chunksize - sizeof(*c);
     }
     p = bc->room;
     bc->room += z, bc->roomleft -= z;
