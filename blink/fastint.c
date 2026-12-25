@@ -35,6 +35,17 @@ enum { B_NONE = 16, B_RIP = 17, B_SEG = 0x20, SX_NONE = 0xff };
   X(n, RR, 2) X(n, RM, 2) X(n, MR, 2) X(n, RI, 2) X(n, MI, 2) X(n, RR, 3)       \
       X(n, RM, 3) X(n, MR, 3) X(n, RI, 3) X(n, MI, 3)
 #define ENUM(n, f, lg) K_##n##_##f##lg,
+// those there also is a form for that leaves the flags alone (FastFinish)
+#define NOFLAGS(X)                                                              \
+  X(ADD, RM) X(SUB, RR) X(SUB, RM) X(AND, RR) X(AND, RI) X(AND, RM) X(OR, RR)   \
+  X(OR, RI) X(OR, RM) X(XOR, RR) X(XOR, RI)
+#define ENUM_N(n, f) K_##n##_##f##2N, K_##n##_##f##3N,
+// compare and jump if (not) equal, in one
+#define PAIRS(X)                                                                \
+  X(TEST, RR, 0) X(TEST, RR, 2) X(TEST, RR, 3) X(TEST, RI, 0) X(TEST, MI, 0)    \
+  X(CMP, RR, 2) X(CMP, RR, 3) X(CMP, RI, 0) X(CMP, RI, 2) X(CMP, RI, 3)         \
+  X(CMP, MI, 0) X(CMP, MI, 2) X(CMP, MI, 3) X(CMP, RM, 2) X(CMP, RM, 3)
+#define ENUM_J(n, f, lg) K_##n##_##f##lg##J,
 
 enum Kind {
   K_SLOW,
@@ -54,6 +65,8 @@ enum Kind {
   K_CMOV_R2, K_CMOV_R3, K_CMOV_M2, K_CMOV_M3, K_SETCC, K_SETCC_M,
   K_CDQ, K_CQO, K_CWDE, K_CDQE, K_NOP,
   K_X_LD, K_X_LDA, K_X_ST, K_X_STA, K_X_RR, K_X_XOR,
+  NOFLAGS(ENUM_N) K_SHL2N, K_SHL3N, K_SHR2N, K_SHR3N, K_SAR2N, K_SAR3N,
+  PAIRS(ENUM_J)
   K_JCC,  // + condition
   K_JCC_END = K_JCC + 15,
   K_COUNT
@@ -340,6 +353,78 @@ void FastClassify(const struct XedDecodedInst *x, struct FastInsn *e) {
   }
 }
 
+// e's work without its flags, if there is a form for that
+static void DropFlags(struct FastInsn *e) {
+  u8 r;
+  switch (e->k) {
+#define DROP(n, f)                                                              \
+  case K_##n##_##f##2: e->k = K_##n##_##f##2N; return;                          \
+  case K_##n##_##f##3: e->k = K_##n##_##f##3N; return;
+    NOFLAGS(DROP)
+#undef DROP
+#define DROP(k_) case k_: e->k = k_##N; return;
+    DROP(K_SHL2) DROP(K_SHL3) DROP(K_SHR2) DROP(K_SHR3) DROP(K_SAR2) DROP(K_SAR3)
+#undef DROP
+    case K_ADD_RR2: case K_ADD_RR3:
+      r = e->base;
+      e->sx = e->r << 2;
+      e->disp = 0;
+      break;
+    case K_ADD_RI2: case K_ADD_RI3:
+      r = e->base;
+      e->sx = SX_NONE;
+      e->disp = e->imm;
+      break;
+    case K_SUB_RI2: case K_SUB_RI3:
+      if (e->imm == INT32_MIN) return;
+      r = e->base;
+      e->sx = SX_NONE;
+      e->disp = -e->imm;
+      break;
+    case K_INC_R2: case K_INC_R3: case K_DEC_R2: case K_DEC_R3:
+      r = e->base;
+      e->sx = SX_NONE;
+      e->disp = e->k <= K_INC_R3 ? 1 : -1;
+      break;
+    default:
+      return;
+  }
+  e->k = e->k == K_ADD_RR2 || e->k == K_ADD_RI2 || e->k == K_SUB_RI2 || e->k == K_INC_R2 ||
+                 e->k == K_DEC_R2
+             ? K_LEA2
+             : K_LEA3;
+  e->r = r;
+}
+
+// Looks at a whole block: flags that are set again before anything can read them needn't be
+// computed, and a comparison runs with the jump after it.
+void FastFinish(struct FastInsn *f, unsigned n) {
+  unsigned i;
+  bool cf = true, rest = true;  // wanted by what follows
+  struct FastInsn *e;
+  for (i = n; i--;) {
+    e = f + i;
+    if (e->k >= K_INC_R2 && e->k <= K_DEC_M3) {  // (they leave CF)
+      if (!rest) DropFlags(e);
+      rest = false;
+    } else if ((e->k >= K_ADD_RR2 && e->k <= K_TEST_MI0) || e->k == K_NEG2 || e->k == K_NEG3 ||
+               (e->k >= K_SHL2 && e->k <= K_SAR3)) {
+      if (!rest && !cf) DropFlags(e);
+      rest = cf = false;
+    } else if (e->k == K_SLOW || e->k >= K_JCC || (e->k >= K_CMOV_R2 && e->k <= K_SETCC_M)) {
+      rest = cf = true;
+    }
+    if (i + 1 < n && (e[1].k == K_JCC + 4 || e[1].k == K_JCC + 5)) {
+      switch (e->k) {
+#define PAIR(n_, f_, lg) case K_##n_##_##f_##lg: e->k = K_##n_##_##f_##lg##J; break;
+        PAIRS(PAIR)
+#undef PAIR
+        default: break;
+      }
+    }
+  }
+}
+
 // ---- running them ----
 
 #define REG(i)   (((a64 *)m->beg)[i])
@@ -543,6 +628,31 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       FORMS(WR, XOR)
       FORMS(RD, CMP)
       FORMS(RD, TEST)
+#define PUT_NRR(lg) REG(e->base) = z
+#define PUT_NRI(lg) REG(e->base) = z
+#define PUT_NRM(lg) REG(e->r) = z
+#define V_ADD x + y
+#define V_SUB x - y
+#define V_AND x & y
+#define V_OR  x | y
+#define V_XOR x ^ y
+#define NOFLAG(n, form)                                                         \
+  case K_##n##_##form##2N: GET_##form(2); z = (u32)(V_##n); PUT_N##form(2); NEXT; \
+  case K_##n##_##form##3N: GET_##form(3); z = V_##n; PUT_N##form(3); NEXT;
+      NOFLAGS(NOFLAG)
+#define PAIR(n, form, lg)                                                       \
+  case K_##n##_##form##lg##J:                                                   \
+    GET_##form(lg);                                                             \
+    F_##n(lg);                                                                  \
+    m->flags = f;                                                               \
+    ++e;                                                                        \
+    ip += e->len;                                                               \
+    if (!z ^ (e->cc & 1)) {                                                     \
+      ip += (i64)e->disp;                                                       \
+      goto next_block;                                                          \
+    }                                                                           \
+    NEXT;
+      PAIRS(PAIR)
       RD(CMP, RR, 0) RD(CMP, RM, 0) RD(CMP, MR, 0) RD(CMP, RI, 0) RD(CMP, MI, 0)
       RD(TEST, RR, 0) RD(TEST, RM, 0) RD(TEST, MR, 0) RD(TEST, RI, 0) RD(TEST, MI, 0)
       case K_MOV_RR2: REG(e->base) = (u32)REG(e->r); NEXT;
@@ -623,6 +733,14 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       SHIFT(K_SHR3, 3, x >> y, x >> (y - 1), (z << 1 ^ z) >> 63)
       SHIFT(K_SAR2, 2, (u64)((i64)(i32)x >> y), (u64)((i64)(i32)x >> (y - 1)), 0)
       SHIFT(K_SAR3, 3, (u64)((i64)x >> y), (u64)((i64)x >> (y - 1)), 0)
+#define SHIFTN(K, lg, Z)                                                        \
+  case K: x = Mask(REG(e->base), lg), y = e->r; REG(e->base) = Mask(Z, lg); NEXT;
+      SHIFTN(K_SHL2N, 2, x << y)
+      SHIFTN(K_SHL3N, 3, x << y)
+      SHIFTN(K_SHR2N, 2, x >> y)
+      SHIFTN(K_SHR3N, 3, x >> y)
+      SHIFTN(K_SAR2N, 2, (u64)((i64)(i32)x >> y))
+      SHIFTN(K_SAR3N, 3, (u64)((i64)x >> y))
 #define CC() Cond(m->flags, e->cc)
       case K_CMOV_R2: REG(e->r) = (u32)(CC() ? REG(e->base) : REG(e->r)); NEXT;
       case K_CMOV_R3: if (CC()) REG(e->r) = REG(e->base); NEXT;
