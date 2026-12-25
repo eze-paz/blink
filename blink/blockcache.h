@@ -63,6 +63,7 @@
 struct BlockInsn {
   u64 xedd[kInstructionBytes / 8];
   nexgen32e_f op;
+  u8 k, r, base, sx;  // for FastRun (fastint.c): what it is, its operands; k = 0: call op
 };
 
 struct Block {
@@ -203,6 +204,13 @@ void JitCodeWritten(struct Machine *, long long);
 void JitCodeChanged(struct Machine *, struct BlockCache *, bool);
 void JitArmPage(u64);
 void JitAnnounce(struct Machine *);
+bool JitHostReorders(void);
+u64 JitLoad(struct Machine *, i64, u32);
+void JitStore(struct Machine *, i64, u32, u64);
+u64 WalijitTouch(struct Machine *, i64, u32);
+void FastClassify(struct BlockInsn *);
+int FastRun(struct Machine *, struct BlockCache *, struct Block **, unsigned);
+int FastOn(void);
 #endif
 
 #endif /* BLINK_BLOCKCACHE_H_ */

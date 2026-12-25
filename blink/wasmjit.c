@@ -399,8 +399,6 @@ static void ClearOplen(struct Em *e) {
 
 // ---- guest memory ----
 
-u64 JitLoad(struct Machine *, i64, u32);
-void JitStore(struct Machine *, i64, u32, u64);
 
 #define kJitRegionLive 0x4a524731u
 #define kJitRegionDead 0xdeadbeefu
@@ -870,6 +868,9 @@ static bool HostReorders(void) {
 }
 static const u8 kAtomicLoadOp[4] = {0x14, 0x15, 0x16, 0x11};   // i64.atomic.load8_u..
 static const u8 kAtomicStoreOp[4] = {0x1b, 0x1c, 0x1d, 0x18};  // i64.atomic.store8..
+bool JitHostReorders(void) {
+  return HostReorders();
+}
 static void AtomicMem(struct Em *e, u8 op, unsigned lg) {
   WB(e->c, 0xfe);
   Mem(e, op, lg, 0);

@@ -2190,6 +2190,10 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
     rde = m->xedd->op.rde;
     memcpy(t[n].xedd, m->xedd, kInstructionBytes);
     t[n].op = GetOp(Mopcode(rde));
+#ifdef BLINK_WASMJIT
+    t[n].k = 0;
+    if (!spec && FastOn()) FastClassify(t + n);
+#endif
     ++n;
     p += Oplength(rde);
     if (EndsBlock(rde)) break;
@@ -2313,7 +2317,17 @@ static dontinline void BlockDispatch(P) {
   }
 #endif
   JITSTAT(bc, JS_BLOCKRUN, 1);
-  for (i = 0, e = b->i; i < b->n; ++i, ++e) {
+  for (i = 0;; ++i) {
+#ifdef BLINK_WASMJIT
+    if (i < b->n && b->i[i].k) {
+      int k = FastRun(m, bc, &b, i);
+      if (k < 0) return;
+      i = k;
+      pc = b->pc;
+    }
+#endif
+    if (i >= b->n) return;
+    e = b->i + i;
     m->xedd = (struct XedDecodedInst *)e->xedd;
     rde = m->xedd->op.rde;
 #ifdef BLINK_JITSTATS
@@ -2329,7 +2343,11 @@ static dontinline void BlockDispatch(P) {
     if (m->ip != next ||
         atomic_load_explicit(&m->attention, memory_order_acquire) ||
         atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire) ||
-        b->gen != bc->gen || b->pc != pc) {
+        b->gen != bc->gen || b->pc != pc
+#ifdef BLINK_WASMJIT
+        || atomic_load_explicit(&m->invalidated, memory_order_acquire)  // (FastRun trusts bc->tlb)
+#endif
+    ) {
       return;
     }
   }
