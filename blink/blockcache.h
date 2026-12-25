@@ -63,10 +63,23 @@
 // of the table's reach apart, and would keep evicting each other
 #define BLINK_JIT_TLB_MIX 9
 
-struct BlockInsn {
+struct BlockInsn {  // decoded, with its handler
   u64 xedd[kInstructionBytes / 8];
   nexgen32e_f op;
-  u8 k, r, base, sx;  // for FastRun (fastint.c): what it is, its operands; k = 0: call op
+};
+
+struct FastInsn {  // an instruction of a block, as FastRun (fastint.c) reads it
+  u8 k;             // what it is; 0: disp is the index in Block::s of its handler's form
+  u8 r, base, sx;   // operands
+  u8 len;
+  u8 seg;           // 1 + segment register, if any
+  u8 cc;
+  union {
+    struct {
+      i32 disp, imm;
+    };
+    u64 imm64;
+  };
 };
 
 struct Block {
@@ -74,9 +87,15 @@ struct Block {
   u32 gen;
   u32 n;
   i32 jit;  // 0 not yet; 1 queued or translated; -1 never
-  u32 hits;
-  u32 cap;              // instructions there is room for in i
-  struct BlockInsn *i;  // (its own memory: most blocks are far shorter than BLINK_BLOCK_INSNS)
+  u32 cap;              // bytes there are at f
+  struct FastInsn *f;   // [n] (its own memory: most blocks are far shorter than BLINK_BLOCK_INSNS)
+  struct BlockInsn *s;  // those with k = 0, after them
+};
+
+struct SrcBlock {  // decoded for the translator
+  u64 pc;
+  u32 n, cap;
+  struct BlockInsn *i;
 };
 
 struct JitRegion;
@@ -191,7 +210,6 @@ void JitStatFlush(struct BlockCache *);
 static inline struct Block *BlockSlot(struct BlockCache *bc, u64 pc) {
   return bc->b + ((pc ^ (pc >> 12)) & bc->bmask);
 }
-bool BlockRoom(struct Block *, unsigned);
 void FreeBlockCache(struct Machine *);
 
 #ifdef BLINK_WASMJIT
@@ -205,7 +223,7 @@ void JitGrow(struct Machine *, struct BlockCache *);
 void FreeWasmJit(struct Machine *);
 void JitFlushQueue(struct Machine *, struct BlockCache *);
 void JitResetTlb(struct BlockCache *);
-bool JitDecodeBlock(struct Machine *, struct BlockCache *, struct Block *, u64);
+bool JitDecodeBlock(struct Machine *, struct SrcBlock *, u64, bool);
 bool JitStale(struct Machine *, struct JitEntry *);
 extern _Atomic(unsigned) g_jitepoch;
 void JitCodeWritten(struct Machine *, long long);
@@ -216,7 +234,7 @@ bool JitHostReorders(void);
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 u64 WalijitTouch(struct Machine *, i64, u32);
-void FastClassify(struct BlockInsn *);
+void FastClassify(const struct XedDecodedInst *, struct FastInsn *);
 int FastRun(struct Machine *, struct BlockCache *, struct Block **, unsigned);
 int FastOn(void);
 #endif

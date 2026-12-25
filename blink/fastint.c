@@ -3,7 +3,7 @@
 // Most of a program's code runs too few times to be worth translating (wasmjit.c), and going
 // through Blink's handlers costs an indirect call, operand decoding and a page walk per
 // instruction. FastClassify picks the common instructions when a block is built (their
-// operands go in BlockInsn's k, r, base, sx); FastRun runs them in one loop, from block to
+// operands go in a FastInsn); FastRun runs them in one loop, from block to
 // block, with the translator's page table for memory. Anything else is left to BlockDispatch:
 // FastRun returns its index, before any effect of it. What an instruction does here is what
 // wasmjit.c generates for it.
@@ -58,9 +58,16 @@ enum Kind {
   K_JCC_END = K_JCC + 15,
   K_COUNT
 };
-_Static_assert(K_COUNT <= 256, "BlockInsn::k is a byte");
+_Static_assert(K_COUNT <= 256, "FastInsn::k is a byte");
 
 // ---- which instructions ----
+
+int FastOn(void) {
+  static int on = -1;
+  if (on < 0) on = !getenv("BLINK_FASTINT") || atoi(getenv("BLINK_FASTINT"));
+  return on;
+}
+
 
 static u8 AluKind(int alu, unsigned form, unsigned lg) {  // form: RR RM MR RI MI
   unsigned n = form + (lg == 3 ? 5 : 0);
@@ -77,7 +84,7 @@ static u8 AluKind(int alu, unsigned form, unsigned lg) {  // form: RR RM MR RI M
 }
 enum { RR, RM, MR, RI, MI };
 
-static void MemOperand(struct BlockInsn *e, u64 rde) {
+static void MemOperand(struct FastInsn *e, u64 rde) {
   e->sx = SX_NONE;
   if (IsRipRelative(rde)) {
     e->base = B_RIP;
@@ -89,11 +96,10 @@ static void MemOperand(struct BlockInsn *e, u64 rde) {
       e->sx = (Rexx(rde) << 3 | SibIndex(rde)) << 2 | SibScale(rde);
     }
   }
-  if (Sego(rde)) e->base |= B_SEG;
+  if (Sego(rde)) e->base |= B_SEG, e->seg = Sego(rde);
 }
 
-void FastClassify(struct BlockInsn *e) {
-  const struct XedDecodedInst *x = (const struct XedDecodedInst *)e->xedd;
+static void Classify(const struct XedDecodedInst *x, struct FastInsn *e) {
   u64 rde = x->op.rde;
   unsigned op = Mopcode(rde), lg = Rexw(rde) ? 3 : 2, r, rm, w = lg - 2, cnt, sub;
   bool reg, okr, okm;
@@ -313,10 +319,25 @@ void FastClassify(struct BlockInsn *e) {
   }
 }
 
+void FastClassify(const struct XedDecodedInst *x, struct FastInsn *e) {
+  memset(e, 0, sizeof(*e));
+  if (!FastOn()) return;
+  Classify(x, e);
+  if (!e->k) return;
+  e->len = Oplength(x->op.rde);
+  e->cc = Opcode(x->op.rde) & 15;
+  if (e->k == K_MOV_RI2 || e->k == K_MOV_RI3) {
+    e->imm64 = x->op.uimm0;
+  } else {
+    e->disp = x->op.disp;
+    e->imm = x->op.uimm0;
+    if (e->disp != x->op.disp || (u64)(i64)e->imm != x->op.uimm0) e->k = K_SLOW;
+  }
+}
+
 // ---- running them ----
 
 #define REG(i)   (((a64 *)m->beg)[i])
-#define OP(e)    (&((struct XedDecodedInst *)(e)->xedd)->op)
 #define LIKELY(x)   __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
@@ -324,17 +345,17 @@ static inline struct JitTlb *Tlb(struct BlockCache *bc, u64 va) {
   return bc->tlb + ((va >> 12 ^ va >> (12 + BLINK_JIT_TLB_MIX)) & (BLINK_JIT_TLB - 1));
 }
 
-static dontinline u64 LoadMiss(struct Machine *m, struct BlockInsn *e, u64 ip, u64 va, u32 lg) {
+static dontinline u64 LoadMiss(struct Machine *m, struct FastInsn *e, u64 ip, u64 va, u32 lg) {
   m->ip = ip;  // as the interpreter has them, for a fault
-  m->xedd = (struct XedDecodedInst *)e->xedd;
-  m->oplen = Oplength(OP(e)->rde);
+  m->xedd = (struct XedDecodedInst *)m->opcache->icache;  // (some instruction)
+  m->oplen = e->len;
   return JitLoad(m, va, lg);
 }
-static dontinline void StoreMiss(struct Machine *m, struct BlockInsn *e, u64 ip, u64 va, u32 lg,
+static dontinline void StoreMiss(struct Machine *m, struct FastInsn *e, u64 ip, u64 va, u32 lg,
                                  u64 x) {
   m->ip = ip;
-  m->xedd = (struct XedDecodedInst *)e->xedd;
-  m->oplen = Oplength(OP(e)->rde);
+  m->xedd = (struct XedDecodedInst *)m->opcache->icache;  // (some instruction)
+  m->oplen = e->len;
   JitStore(m, va, lg, x);
 }
 
@@ -405,18 +426,12 @@ static inline u64 Mask(u64 x, u32 lg) {
   return lg == 3 ? x : lg == 2 ? (u32)x : lg == 1 ? (u16)x : (u8)x;
 }
 
-int FastOn(void) {
-  static int on = -1;
-  if (on < 0) on = !getenv("BLINK_FASTINT") || atoi(getenv("BLINK_FASTINT"));
-  return on;
-}
-
 // Runs from instruction i of *pb. Returns the index (in *pb) of one it doesn't know, with
 // m->ip there; or -1: m->ip is elsewhere, or something wants the dispatcher's attention.
 int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigned i) {
   static int sorder = -1;
   struct Block *b = *pb;
-  struct BlockInsn *e = b->i + i, *end = b->i + b->n;
+  struct FastInsn *e = b->f + i, *end = b->f + b->n;
   struct JitTlb *t;
   struct JitEntry *j;
   u64 ip, va, x, y, z;
@@ -435,11 +450,11 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
 #define EA()                                                                    \
   do {                                                                          \
     unsigned b_ = e->base & 31;                                                 \
-    va = OP(e)->disp;                                                           \
+    va = (i64)e->disp;                                                           \
     if (LIKELY(b_ < 16)) va += REG(b_);                                         \
     else if (b_ == B_RIP) va += ip;                                             \
     if (e->sx != SX_NONE) va += REG(e->sx >> 2) << (e->sx & 3);                 \
-    if (UNLIKELY(e->base & B_SEG)) va += m->seg[Sego(OP(e)->rde) - 1].base;     \
+    if (UNLIKELY(e->base & B_SEG)) va += m->seg[e->seg - 1].base;     \
   } while (0)
 #define LOAD(dst, lg)                                                           \
   do {                                                                          \
@@ -484,10 +499,10 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
 #define F_XOR(lg)  z = x ^ y, f = FlLogic(m->flags, z, lg)
 
 #define GET_RR(lg) x = Mask(REG(e->base), lg), y = Mask(REG(e->r), lg)
-#define GET_RI(lg) x = Mask(REG(e->base), lg), y = Mask(OP(e)->uimm0, lg)
+#define GET_RI(lg) x = Mask(REG(e->base), lg), y = Mask((u64)(i64)e->imm, lg)
 #define GET_RM(lg) EA(); LOAD(y, lg); x = Mask(REG(e->r), lg)
 #define GET_MR(lg) EA(); LOAD(x, lg); y = Mask(REG(e->r), lg)
-#define GET_MI(lg) EA(); LOAD(x, lg); y = Mask(OP(e)->uimm0, lg)
+#define GET_MI(lg) EA(); LOAD(x, lg); y = Mask((u64)(i64)e->imm, lg)
 #define PUT_RR(lg) m->flags = f, REG(e->base) = z
 #define PUT_RI(lg) PUT_RR(lg)
 #define PUT_RM(lg) m->flags = f, REG(e->r) = z
@@ -511,9 +526,9 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
     if (e->k == K_SLOW) {
       m->ip = ip;
       *pb = b;
-      return e - b->i;
+      return e - b->f;
     }
-    ip += Oplength(OP(e)->rde);
+    ip += e->len;
     switch (e->k) {
       FORMS(WR, ADD)
       FORMS(WR, OR)
@@ -533,13 +548,13 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       case K_ST1: EA(); STORE(1, REG(e->r), ); NEXT;
       case K_ST2: EA(); STORE(2, REG(e->r), ); NEXT;
       case K_ST3: EA(); STORE(3, REG(e->r), ); NEXT;
-      case K_MOV_RI2: REG(e->base) = (u32)OP(e)->uimm0; NEXT;
-      case K_MOV_RI3: REG(e->base) = OP(e)->uimm0; NEXT;
-      case K_STI0: EA(); STORE(0, OP(e)->uimm0, ); NEXT;
-      case K_STI2: EA(); STORE(2, OP(e)->uimm0, ); NEXT;
-      case K_STI3: EA(); STORE(3, OP(e)->uimm0, ); NEXT;
+      case K_MOV_RI2: REG(e->base) = (u32)e->imm64; NEXT;
+      case K_MOV_RI3: REG(e->base) = e->imm64; NEXT;
+      case K_STI0: EA(); STORE(0, (u64)(i64)e->imm, ); NEXT;
+      case K_STI2: EA(); STORE(2, (u64)(i64)e->imm, ); NEXT;
+      case K_STI3: EA(); STORE(3, (u64)(i64)e->imm, ); NEXT;
       case K_MOVB_RR: SETB(e->base, REG(e->r)); NEXT;
-      case K_MOVB_RI: SETB(e->base, OP(e)->uimm0); NEXT;
+      case K_MOVB_RI: SETB(e->base, (u64)(i64)e->imm); NEXT;
       case K_ZXB_R: REG(e->r) = (u8)REG(e->base); NEXT;
       case K_ZXW_R: REG(e->r) = (u16)REG(e->base); NEXT;
       case K_ZXB_M: EA(); LOAD(x, 0); REG(e->r) = x; NEXT;
@@ -560,8 +575,8 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       case K_PUSH_M: EA(); LOAD(x, 3); PUSH(x, ); NEXT;
       case K_POP: va = REG(4); LOAD(x, 3); REG(4) = va + 8; REG(e->r) = x; NEXT;
       case K_LEAVE: va = REG(5); LOAD(x, 3); REG(4) = va + 8; REG(5) = x; NEXT;
-      case K_CALL: PUSH(ip, ip += OP(e)->disp); goto next_block;
-      case K_JMP: ip += OP(e)->disp; goto next_block;
+      case K_CALL: PUSH(ip, ip += (i64)e->disp); goto next_block;
+      case K_JMP: ip += (i64)e->disp; goto next_block;
       case K_RET: va = REG(4); LOAD(x, 3); REG(4) = va + 8; ip = x; goto next_block;
       case K_CALL_R: x = REG(e->base); PUSH(ip, ip = x); goto next_block;
       case K_CALL_M: EA(); LOAD(x, 3); PUSH(ip, ip = x); goto next_block;
@@ -602,7 +617,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       SHIFT(K_SHR3, 3, x >> y, x >> (y - 1), (z << 1 ^ z) >> 63)
       SHIFT(K_SAR2, 2, (u64)((i64)(i32)x >> y), (u64)((i64)(i32)x >> (y - 1)), 0)
       SHIFT(K_SAR3, 3, (u64)((i64)x >> y), (u64)((i64)x >> (y - 1)), 0)
-#define CC() Cond(m->flags, Opcode(OP(e)->rde) & 15)
+#define CC() Cond(m->flags, e->cc)
       case K_CMOV_R2: REG(e->r) = (u32)(CC() ? REG(e->base) : REG(e->r)); NEXT;
       case K_CMOV_R3: if (CC()) REG(e->r) = REG(e->base); NEXT;
       case K_CMOV_M2: EA(); LOAD(x, 2); REG(e->r) = CC() ? x : (u32)REG(e->r); NEXT;
@@ -651,7 +666,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
 #define JCC(cc)                                                                 \
   case K_JCC + cc:                                                              \
     if (Cond(m->flags, cc)) {                                                   \
-      ip += OP(e)->disp;                                                        \
+      ip += (i64)e->disp;                                                        \
       goto next_block;                                                          \
     }                                                                           \
     NEXT;
@@ -661,17 +676,17 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
         __builtin_unreachable();
     }
   miss_r:  // the handler does this one; the table has the page next time
-    ip -= Oplength(OP(e)->rde);
+    ip -= e->len;
     m->ip = ip;
     if ((va & 4095) <= 4080) WalijitTouch(m, va, false);
     *pb = b;
-    return e - b->i;
+    return e - b->f;
   miss_w:
-    ip -= Oplength(OP(e)->rde);
+    ip -= e->len;
     m->ip = ip;
     if ((va & 4095) <= 4080) WalijitTouch(m, va, true);
     *pb = b;
-    return e - b->i;
+    return e - b->f;
   next_block:
     m->ip = ip;
     if (UNLIKELY(atomic_load_explicit(&m->attention, memory_order_acquire) ||
@@ -689,7 +704,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       if (*heat + 1u >= hot) return -1;  // the dispatcher counts this run, and queues it
       ++*heat;
     }
-    e = b->i, end = e + b->n;
+    e = b->f, end = e + b->n;
     continue;
   leave:
     m->ip = ip;

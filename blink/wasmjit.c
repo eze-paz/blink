@@ -3781,23 +3781,23 @@ int JitHot(void) {
 }
 
 // decode the block at pc for a region; false if it can't be part of one
-static bool TakeBlock(struct Machine *m, struct BlockCache *bc, u64 pc, u64 page, struct Block *b) {
+static bool TakeBlock(struct Machine *m, struct BlockCache *bc, u64 pc, u64 page, struct SrcBlock *b) {
   if ((pc ^ page) & -4096) {  // another page: only if mapped executable now
     u64 pte = FindPageTableEntry(m, pc & -4096);
     if ((pte & (PAGE_V | PAGE_U | PAGE_XD)) != (PAGE_V | PAGE_U)) return false;
   }
-  return JitDecodeBlock(m, bc, b, pc) && b->n;
+  return JitDecodeBlock(m, b, pc, true);
 }
 
 // add to s[0..nb) up to `more` blocks reached from s[from..), breadth first, that have been
 // run often enough to be worth it (or are translated elsewhere, if `copies`)
 static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s, unsigned nb,
-                        unsigned from, unsigned more, bool copies, struct Block *tmp,
+                        unsigned from, unsigned more, bool copies, struct SrcBlock *tmp,
                         unsigned ntmp) {
   u64 out[BLINK_BLOCK_INSNS + 2], last;
   unsigned q, k, n, total = 0;
   struct JitEntry *j;
-  struct Block *b;
+  struct SrcBlock *b;
   for (q = 0; q < nb; ++q) total += s[q].n;
   for (q = from; q < nb; ++q) {
     n = Successors(s + q, out, &last);
@@ -3820,10 +3820,10 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
   return nb;
 }
 
-static _Thread_local struct Block g_tmp[BLINK_REGION_FIRST];  // blocks decoded for a region
+static _Thread_local struct SrcBlock g_tmp[BLINK_REGION_FIRST];  // blocks decoded for a region
 
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
-  struct Block *tmp = g_tmp;
+  struct SrcBlock *tmp = g_tmp;
   struct Src s[BLINK_REGION_FIRST];
   unsigned nb;
   struct JitRegion *rg;
@@ -3835,8 +3835,12 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   }
   j = JitEntryFor(bc, b->pc);
   if (j->queued) JitFlushQueue(m, bc);  // the entry is wanted for another block
-  s[0].pc = b->pc, s[0].ins = b->i, s[0].n = b->n;
-  nb = AddWarm(m, bc, s, 1, 0, BLINK_REGION_FIRST - 1, false, tmp, 0);
+  if (!JitDecodeBlock(m, tmp, b->pc, false)) {  // it has a system call
+    b->jit = -1;
+    return;
+  }
+  s[0].pc = b->pc, s[0].ins = tmp->i, s[0].n = tmp->n;
+  nb = AddWarm(m, bc, s, 1, 0, BLINK_REGION_FIRST - 1, false, tmp, 1);
   if (!(rg = MakeRegion(bc, s, nb, 0, 0))) return;
   j->rg = rg;
   j->pc = b->pc;
@@ -3852,7 +3856,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
 // goes: translate the region again with a copy of the block there, and of a few warm ones
 // after it. The block's own region stays as it is.
 void JitGrow(struct Machine *m, struct BlockCache *bc) {
-  struct Block *tmp = g_tmp;
+  struct SrcBlock *tmp = g_tmp;
   static _Thread_local struct Src s[BLINK_REGION];
   struct JitDyn dyn[BLINK_REGION_DYN];
   struct JitSite *site = bc->grow;
@@ -4019,7 +4023,6 @@ void ForgetWasmJit(struct Machine *m) {
   memset(bc->jit, 0, (bc->jmask + 1) * sizeof(*bc->jit));
   for (i = 0; i <= bc->bmask; ++i) {
     bc->b[i].jit = 0;
-    bc->b[i].hits = 0;
   }
   JitResetTlb(bc);
 }

@@ -2132,38 +2132,13 @@ static bool EndsBlock(u64 rde) {
   }
 }
 
-#ifdef BLINK_WASMJIT
-static bool IsJittable(struct Block *b) {
-  unsigned i;
-  for (i = 0; i < b->n; ++i) {
-    if (ClassifyOp(((struct XedDecodedInst *)b->i[i].xedd)->op.rde) ==
-        kOpPrecious) {
-      return false;
-    }
-  }
-  return true;
-}
-#endif
-
-// make room for n instructions in b
-bool BlockRoom(struct Block *b, unsigned n) {
-  struct BlockInsn *p;
-  if (n <= b->cap) return true;
-  n = ROUNDUP(n, 4);
-  if (!(p = (struct BlockInsn *)malloc(n * sizeof(*p)))) return false;
-  free(b->i);
-  b->i = p;
-  b->cap = n;
-  return true;
-}
-
 void FreeBlockCache(struct Machine *m) {
   unsigned i;
   if (!m->bcache) return;
 #ifdef BLINK_WASMJIT
   FreeWasmJit(m);
 #endif
-  for (i = 0; i <= m->bcache->bmask; ++i) free(m->bcache->b[i].i);
+  for (i = 0; i <= m->bcache->bmask; ++i) free(m->bcache->b[i].f);
   free(m->bcache->b);
   free(m->bcache);
   m->bcache = 0;
@@ -2182,7 +2157,7 @@ static bool GrowBlocks(struct Machine *m, struct BlockCache *bc) {
     if (old[i].n && old[i].pc != (u64)-1 && old[i].gen == bc->gen) {
       *BlockSlot(bc, old[i].pc) = old[i];
     } else {
-      free(old[i].i);
+      free(old[i].f);
     }
   }
   free(old);
@@ -2190,17 +2165,14 @@ static bool GrowBlocks(struct Machine *m, struct BlockCache *bc) {
   return true;
 }
 
+// The straight run of instructions at pc -> t, their number.
 // spec: decoding ahead of execution (translator regions): no instruction may reach the
 // next page, which could be unmapped. Otherwise only the first instruction (about to
 // run) may cross a page; it then makes a block of its own.
-static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b,
-                       u64 pc, bool spec) {
+static unsigned DecodeRun(struct Machine *m, u64 pc, bool spec,
+                          struct BlockInsn t[BLINK_BLOCK_INSNS]) {
   u64 p, rde;
   unsigned n;
-  struct BlockInsn t[BLINK_BLOCK_INSNS];
-  b->jit = 0;
-  b->hits = 0;
-  b->pc = -1;
 #ifdef BLINK_WASMJIT
   JitArmPage(pc);  // before its bytes are read
   if ((pc & 4095) + 15 > 4096) JitArmPage(pc + 14);
@@ -2212,16 +2184,44 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
     rde = m->xedd->op.rde;
     memcpy(t[n].xedd, m->xedd, kInstructionBytes);
     t[n].op = GetOp(Mopcode(rde));
-#ifdef BLINK_WASMJIT
-    t[n].k = 0;
-    if (!spec && FastOn()) FastClassify(t + n);
-#endif
     ++n;
     p += Oplength(rde);
     if (EndsBlock(rde)) break;
   }
-  if (!n || !BlockRoom(b, n)) return false;
-  memcpy(b->i, t, n * sizeof(*t));
+  return n;
+}
+
+static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b, u64 pc) {
+  u32 z;
+  void *p;
+  unsigned i, n, ns;
+  struct BlockInsn t[BLINK_BLOCK_INSNS];
+  struct FastInsn f[BLINK_BLOCK_INSNS];
+  b->jit = 0;
+  b->pc = -1;
+  if (!(n = DecodeRun(m, pc, false, t))) return false;
+  for (ns = i = 0; i < n; ++i) {
+#ifdef BLINK_WASMJIT
+    FastClassify((const struct XedDecodedInst *)t[i].xedd, f + i);
+#else
+    f[i].k = 0;
+#endif
+    if (!f[i].k) {
+      f[i].disp = ns;
+      if (ns != i) t[ns] = t[i];
+      ++ns;
+    }
+  }
+  if ((z = n * sizeof(*f) + ns * sizeof(*t)) > b->cap) {
+    z = ROUNDUP(z, 64);
+    if (!(p = malloc(z))) return false;
+    free(b->f);
+    b->f = (struct FastInsn *)p;
+    b->cap = z;
+  }
+  b->s = (struct BlockInsn *)(b->f + n);
+  memcpy(b->f, f, n * sizeof(*f));
+  memcpy(b->s, t, ns * sizeof(*t));
   b->n = n;
   b->gen = bc->gen;
   b->pc = pc;
@@ -2229,9 +2229,23 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
 }
 
 #ifdef BLINK_WASMJIT
-bool JitDecodeBlock(struct Machine *m, struct BlockCache *bc, struct Block *b,
-                    u64 pc) {
-  return BuildBlock(m, bc, b, pc, true) && IsJittable(b);
+bool JitDecodeBlock(struct Machine *m, struct SrcBlock *b, u64 pc, bool spec) {
+  unsigned i, n;
+  struct BlockInsn *p, t[BLINK_BLOCK_INSNS];
+  if (!(n = DecodeRun(m, pc, spec, t))) return false;
+  for (i = 0; i < n; ++i) {
+    if (ClassifyOp(((struct XedDecodedInst *)t[i].xedd)->op.rde) == kOpPrecious) return false;
+  }
+  if (n > b->cap) {
+    if (!(p = (struct BlockInsn *)malloc(ROUNDUP(n, 4) * sizeof(*p)))) return false;
+    free(b->i);
+    b->i = p;
+    b->cap = ROUNDUP(n, 4);
+  }
+  memcpy(b->i, t, n * sizeof(*t));
+  b->n = n;
+  b->pc = pc;
+  return true;
 }
 #endif
 
@@ -2331,7 +2345,7 @@ static dontinline void BlockDispatch(P) {
       b = BlockSlot(bc, pc);
     }
     JITSTAT(bc, JS_BUILD, 1);
-    if (!BuildBlock(m, bc, b, pc, false)) {
+    if (!BuildBlock(m, bc, b, pc)) {
       JitlessDispatch(A);  // fault or page-crossing instruction: the slow path
       return;
     }
@@ -2341,7 +2355,7 @@ static dontinline void BlockDispatch(P) {
   // for a block to reach the threshold)
   if (b->jit >= 0 && ++*JitHeatFor(bc, pc) >= JitHot()) {
     *JitHeatFor(bc, pc) = 0;
-    if (g_jitoff || !IsJittable(b)) {
+    if (g_jitoff) {
       b->jit = -1;
     } else if (j->pc == pc && j->queued && j->gen == bc->gen) {
       JitFlushQueue(m, bc);  // still waiting for a full batch and still hot
@@ -2353,7 +2367,7 @@ static dontinline void BlockDispatch(P) {
   JITSTAT(bc, JS_BLOCKRUN, 1);
   for (i = 0;; ++i) {
 #ifdef BLINK_WASMJIT
-    if (i < b->n && b->i[i].k) {
+    if (i < b->n && b->f[i].k) {
       int k = FastRun(m, bc, &b, i);
       if (k < 0) return;
       i = k;
@@ -2361,7 +2375,7 @@ static dontinline void BlockDispatch(P) {
     }
 #endif
     if (i >= b->n) return;
-    e = b->i + i;
+    e = b->s + b->f[i].disp;
     m->xedd = (struct XedDecodedInst *)e->xedd;
     rde = m->xedd->op.rde;
 #ifdef BLINK_JITSTATS
