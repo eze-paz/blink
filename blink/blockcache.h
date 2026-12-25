@@ -235,7 +235,6 @@ u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 u64 WalijitTouch(struct Machine *, i64, u32);
 bool FastFull(const struct FastInsn *);
-void FastFinish(struct FastInsn *, unsigned);
 void FastClassify(const struct XedDecodedInst *, struct FastInsn *);
 int FastRun(struct Machine *, struct BlockCache *, struct Block **, unsigned);
 int FastOn(void);

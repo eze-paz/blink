@@ -2215,9 +2215,6 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
       ++ns;
     }
   }
-#ifdef BLINK_WASMJIT
-  FastFinish(f, n);
-#endif
   if ((z = n * sizeof(*f) + ns * sizeof(*t)) > b->cap) {
     z = ROUNDUP(z, 64);
     if (!(p = malloc(z))) return false;
