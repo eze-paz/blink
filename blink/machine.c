@@ -2133,15 +2133,42 @@ static bool EndsBlock(u64 rde) {
 }
 
 void FreeBlockCache(struct Machine *m) {
-  unsigned i;
+  struct BlockChunk *c, *next;
   if (!m->bcache) return;
 #ifdef BLINK_WASMJIT
   FreeWasmJit(m);
 #endif
-  for (i = 0; i <= m->bcache->bmask; ++i) free(m->bcache->b[i].f);
+  for (c = m->bcache->chunks; c; c = next) next = c->next, free(c);
   free(m->bcache->b);
   free(m->bcache);
   m->bcache = 0;
+}
+
+static void FreeRoom(struct BlockCache *bc, struct Block *b) {
+  if (!b->cap) return;
+  *(void **)b->f = bc->freed[b->cap / 64];
+  bc->freed[b->cap / 64] = b->f;
+  b->f = 0, b->cap = 0;
+}
+
+static bool GetRoom(struct BlockCache *bc, struct Block *b, u32 z) {  // z: a multiple of 64
+  struct BlockChunk *c;
+  void *p;
+  if ((p = bc->freed[z / 64])) {
+    bc->freed[z / 64] = *(void **)p;
+  } else {
+    if (bc->roomleft < z) {  // (what is left of the old chunk is lost)
+      bc->chunksize = MIN(MAX(bc->chunksize * 2, 16384), 262144);
+      if (!(c = (struct BlockChunk *)malloc(sizeof(*c) + bc->chunksize))) return false;
+      c->next = bc->chunks, bc->chunks = c;
+      bc->room = (u8 *)(c + 1), bc->roomleft = bc->chunksize;
+    }
+    p = bc->room;
+    bc->room += z, bc->roomleft -= z;
+  }
+  b->f = (struct FastInsn *)p;
+  b->cap = z;
+  return true;
 }
 
 // 4 times as many slots: blocks keep apart that were (a slot's blocks spread over 4 new ones)
@@ -2157,7 +2184,7 @@ static dontinline bool GrowBlocks(struct Machine *m, struct BlockCache *bc) {
     if (old[i].n && old[i].pc != (u64)-1 && old[i].gen == bc->gen) {
       *BlockSlot(bc, old[i].pc) = old[i];
     } else {
-      free(old[i].f);
+      FreeRoom(bc, old + i);
     }
   }
   free(old);
@@ -2193,7 +2220,6 @@ static unsigned DecodeRun(struct Machine *m, u64 pc, bool spec,
 
 static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b, u64 pc) {
   u32 z;
-  void *p;
   unsigned i, n, ns;
   struct BlockInsn t[BLINK_BLOCK_INSNS];
   struct FastInsn f[BLINK_BLOCK_INSNS];
@@ -2217,10 +2243,8 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   }
   if ((z = n * sizeof(*f) + ns * sizeof(*t)) > b->cap) {
     z = ROUNDUP(z, 64);
-    if (!(p = malloc(z))) return false;
-    free(b->f);
-    b->f = (struct FastInsn *)p;
-    b->cap = z;
+    FreeRoom(bc, b);
+    if (!GetRoom(bc, b, z)) return false;
   }
   b->s = (struct BlockInsn *)(b->f + n);
   memcpy(b->f, f, n * sizeof(*f));

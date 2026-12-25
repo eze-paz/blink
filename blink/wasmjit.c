@@ -86,7 +86,7 @@ struct Wbuf {
 
 static void WB(struct Wbuf *b, u8 x) {
   if (b->n == b->c) {
-    b->c = b->c ? b->c * 2 : 4096;
+    b->c = b->c ? b->c * 2 : 32768;
     unassert((b->p = (u8 *)realloc(b->p, b->c)));
   }
   b->p[b->n++] = x;

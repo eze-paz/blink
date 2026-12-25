@@ -152,6 +152,15 @@ struct BlockCache {
   u32 gen;  // first member: ResetInstructionCache bumps it
   struct Block *b;  // [bmask + 1], by BlockSlot
   u32 bmask;
+  // memory for the blocks' instructions: pieces of chunks of our own, not malloc's (one lock for
+  // all threads, and each decodes tens of thousands of blocks); by size, those free again
+  struct BlockChunk {
+    struct BlockChunk *next;
+    u64 unused;
+  } *chunks;
+  u8 *room;
+  u32 roomleft, chunksize;
+  void *freed[(BLINK_BLOCK_INSNS * (sizeof(struct FastInsn) + sizeof(struct BlockInsn)) + 63) / 64 + 1];
   u32 evicted;      // blocks that made room for another since the table last grew
 #ifdef BLINK_WASMJIT
   u32 rgen;      // generation the regions were made in
