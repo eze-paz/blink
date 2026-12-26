@@ -57,7 +57,10 @@
 #define kSmcQueueSize 32
 #define kMaxMapSize   (UINT64_C(64) * 1024 * 1024 * 1024)  // PartitionAlloc reserves its pools in one map each
 #define kMaxResident  (UINT64_C(8) * 1024 * 1024 * 1024)
-#define kMaxVirtual   (kMaxResident * 32)  // 256 GB: Chromium reserves V8's cage, PartitionAlloc's pools and Oilpan's 4 GB cage (as 8 GB)
+// Address space alone costs a page table entry per 2 MB, and runtimes reserve far more than they
+// use: .NET's heap 256 GB, GHC's 1 TB, Chromium's cages. Linux allows 128 TB; page counts are a
+// 32-bit long here.
+#define kMaxVirtual   (UINT64_C(4) << 40)
 #define kMaxAncillary 1000
 #define kMaxShebang   512
 #define kMaxSigDepth  8

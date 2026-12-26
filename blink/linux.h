@@ -832,6 +832,8 @@
 #define PR_GET_KEEPCAPS_LINUX     7
 #define PR_SET_KEEPCAPS_LINUX     8
 #define PR_SET_NAME_LINUX         15
+#define PR_GET_SECUREBITS_LINUX   27
+#define PR_GET_NO_NEW_PRIVS_LINUX 39
 #define PR_GET_NAME_LINUX         16
 #define PR_GET_SECCOMP_LINUX      21
 #define PR_SET_SECCOMP_LINUX      22

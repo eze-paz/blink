@@ -271,6 +271,7 @@ struct System {
   bool dlab;
   bool isfork;
   bool keepcaps;             // PR_SET_KEEPCAPS
+  u64 capsdropped[2];        // capset(): effective, permitted
   _Atomic(u64) sigwaiting;   // signals some thread is in rt_sigtimedwait() for
   _Atomic(u64) sigwaitgot;   // of those, the ones that reached another thread
   bool exited;

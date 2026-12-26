@@ -1039,6 +1039,68 @@ static int SysPrctlSetTsc(struct Machine *m, i64 arg2) {
   }
 }
 
+// Capabilities: root has them all, anyone else none, unless PR_SET_KEEPCAPS kept them. A
+// program may drop some; the host decides by user id alone, so that only changes what it reads.
+#define kCapLast 40
+static u64 GetCaps(struct Machine *m, int set) {  // 0 effective, 1 permitted, 2 inheritable
+  if (set == 2) return 0;
+  if (geteuid() && !m->system->keepcaps) return 0;
+  return (((u64)2 << kCapLast) - 1) & ~m->system->capsdropped[set];
+}
+
+static int LoadCapHeader(struct Machine *m, i64 hdraddr, i64 dataaddr, int *words) {
+  u8 hdr[8];
+  int pid;
+  if (CopyFromUserRead(m, hdr, hdraddr, sizeof(hdr)) == -1) return -1;
+  switch (Read32(hdr)) {
+    case 0x19980330:
+      *words = 1;
+      break;
+    case 0x20071026:
+    case 0x20080522:
+      *words = 2;
+      break;
+    default:
+      Write32(hdr, 0x20080522);
+      if (CopyToUserWrite(m, hdraddr, hdr, 4) == -1) return -1;
+      if (!dataaddr) return 1;  // a program asking which version to use
+      return einval();
+  }
+  pid = Read32(hdr + 4);
+  if (pid && pid != m->tid && pid != m->system->pid) return esrch();
+  return 0;
+}
+
+static int SysCapget(struct Machine *m, i64 hdraddr, i64 dataaddr) {
+  u8 data[24];
+  int i, j, words, rc;
+  if ((rc = LoadCapHeader(m, hdraddr, dataaddr, &words))) return rc == 1 ? 0 : rc;
+  if (!dataaddr) return 0;
+  for (i = 0; i < words; ++i) {
+    for (j = 0; j < 3; ++j) {
+      Write32(data + i * 12 + j * 4, GetCaps(m, j) >> (i * 32));
+    }
+  }
+  return CopyToUserWrite(m, dataaddr, data, words * 12);
+}
+
+static int SysCapset(struct Machine *m, i64 hdraddr, i64 dataaddr) {
+  u8 data[24];
+  u64 want[3] = {0};
+  int i, j, words, rc;
+  if ((rc = LoadCapHeader(m, hdraddr, 1, &words))) return rc;
+  if (CopyFromUserRead(m, data, dataaddr, words * 12) == -1) return -1;
+  for (i = 0; i < words; ++i) {
+    for (j = 0; j < 3; ++j) {
+      want[j] |= (u64)Read32(data + i * 12 + j * 4) << (i * 32);
+    }
+  }
+  if ((want[1] & ~GetCaps(m, 1)) || (want[0] & ~want[1])) return eperm();
+  m->system->capsdropped[0] = ~want[0];
+  m->system->capsdropped[1] = ~want[1];
+  return 0;
+}
+
 static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
                     i64 arg5) {
   switch (op) {
@@ -1087,6 +1149,16 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
       return 0;
     case PR_GET_KEEPCAPS_LINUX:
       return m->system->keepcaps;
+    case PR_CAPBSET_READ_LINUX:
+      return (u64)arg2 <= kCapLast ? 1 : einval();
+    case PR_GET_SECUREBITS_LINUX:
+      return 0;
+    case PR_GET_NO_NEW_PRIVS_LINUX:
+#ifdef PR_GET_NO_NEW_PRIVS
+      return prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+#else
+      return 0;
+#endif
     case PR_GET_SECCOMP_LINUX:
     case PR_SET_SECCOMP_LINUX:
       // avoid noisy feature check warnings in cosmopolitan
@@ -6165,6 +6237,8 @@ void OpSyscall(P) {
 #endif
     SYSCALL(2, 0x135, "getcpu", SysGetcpu, STRACE_2);
     SYSCALL(2, 0x144, "membarrier", SysMembarrier, STRACE_2);
+    SYSCALL(2, 0x07D, "capget", SysCapget, STRACE_2);
+    SYSCALL(2, 0x07E, "capset", SysCapset, STRACE_2);
     SYSCALL(2, 0x095, "mlock", SysMlock, STRACE_2);
     SYSCALL(2, 0x096, "munlock", SysMlock, STRACE_2);
     SYSCALL(1, 0x097, "mlockall", SysMlockall, STRACE_1);
