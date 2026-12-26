@@ -84,6 +84,7 @@
 #include "blink/thread.h"
 #include "blink/timespec.h"
 #include "blink/util.h"
+#include "blink/hostfs.h"
 #include "blink/vfs.h"
 #include "blink/xlat.h"
 
@@ -5509,6 +5510,12 @@ static i64 ShmatLocked(struct Machine *m, i32 id, i64 addr, i32 flags) {
   }
   if (addr) mapflags |= flags & 040000 ? MAP_FIXED_LINUX : MAP_FIXED_NOREPLACE_LINUX;
   if ((fd = open(ShmPath(path, id % kShmSlots, false), O_RDWR | O_CLOEXEC)) == -1) return -1;
+#ifndef DISABLE_VFS
+  {
+    struct VfsInfo *info;
+    if (HostfsWrapFd(fd, false, &info) == -1 || (fd = VfsAddFd(info)) == -1) return -1;
+  }
+#endif
   LOCK(&m->system->fds.lock);
   unassert(AddFd(&m->system->fds, fd, O_RDWR | O_CLOEXEC));
   UNLOCK(&m->system->fds.lock);
