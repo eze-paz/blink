@@ -4108,6 +4108,15 @@ static ssize_t SysGetrandom(struct Machine *m, i64 a, size_t n, int f) {
   return rc;
 }
 
+static u64 SignalfdMask(struct System *s) {  // the signals some signalfd is for
+  int i;
+  u64 mask = 0;
+  for (i = 0; i < (int)ARRAYLEN(s->sigfds); ++i) {
+    if (atomic_load(&s->sigfds[i].fd)) mask |= atomic_load(&s->sigfds[i].mask);
+  }
+  return mask;
+}
+
 void OnSignal(int sig, siginfo_t *si, void *uc) {
   SIG_LOGF("OnSignal(%s)", DescribeSignal(UnXlatSignal(sig)));
   int gsig = UnXlatSignal(sig);
@@ -4426,15 +4435,6 @@ static void CatchBlockedSignals(struct Machine *m, u64 set) {
     sigaction(syssig, &sa, 0);
   }
   UNLOCK(&m->system->sig_lock);
-}
-
-static u64 SignalfdMask(struct System *s) {  // the signals some signalfd is for
-  int i;
-  u64 mask = 0;
-  for (i = 0; i < (int)ARRAYLEN(s->sigfds); ++i) {
-    if (atomic_load(&s->sigfds[i].fd)) mask |= atomic_load(&s->sigfds[i].mask);
-  }
-  return mask;
 }
 
 // rt_sigtimedwait: takes one pending signal of a set the caller has blocked, waiting for it
