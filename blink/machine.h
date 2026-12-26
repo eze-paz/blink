@@ -280,6 +280,11 @@ struct System {
     _Atomic(int) fd;         // its host eventfd, plus one (0: unused)
     _Atomic(u64) mask;
   } sigfds[16];
+  struct {                   // shmat(): size 0 = unused
+    i64 addr;
+    u64 size;
+    int id;
+  } shms[64];
   _Atomic(u64) sigfdgot;     // blocked signals waiting to be read from one
   bool exited;
   bool loaded;

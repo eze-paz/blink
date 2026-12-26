@@ -5279,6 +5279,283 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
   return rc;
 }
 
+// System V shared memory: a segment is a pair of files in /dev/shm, the memory (mapped shared,
+// like any file) and a struct ShmSeg about it, so that every Blink on the machine sees the same
+// ones. (PostgreSQL keeps a small segment to notice another server in its data directory; X11's
+// MIT-SHM.) Attached processes are kept by pid: one that died is no longer counted.
+#define kShmSlots 256
+#define kShmDest  01000  // removed: goes with the last process that has it attached
+struct ShmSeg {
+  int id, key;
+  u32 uid, gid, cuid, cgid, mode;
+  int cpid, lpid;
+  u64 size;
+  i64 atime, dtime, ctime;
+  int pids[128];  // attachments
+};
+static pthread_mutex_t_ g_shmlock = PTHREAD_MUTEX_INITIALIZER_;
+
+static char *ShmPath(char buf[64], int slot, bool meta) {
+  static const char *dir;
+  if (!dir) dir = access("/dev/shm", W_OK) ? "/tmp" : "/dev/shm";
+  snprintf(buf, 64, "%s/.blink-sysv-%d%s", dir, slot, meta ? ".seg" : "");
+  return buf;
+}
+
+static bool SaveShm(const struct ShmSeg *seg) {
+  char path[64];
+  bool ok;
+  int fd = open(ShmPath(path, seg->id % kShmSlots, true), O_WRONLY | O_CLOEXEC);
+  if (fd == -1) return false;
+  ok = pwrite(fd, seg, sizeof(*seg), 0) == sizeof(*seg);
+  close(fd);
+  return ok;
+}
+
+static int CountShmAttached(struct ShmSeg *seg) {
+  int i, n = 0;
+  for (i = 0; i < (int)ARRAYLEN(seg->pids); ++i) {
+    if (!seg->pids[i]) continue;
+    if (kill(seg->pids[i], 0) == -1 && errno == ESRCH) {
+      seg->pids[i] = 0;
+    } else {
+      ++n;
+    }
+  }
+  return n;
+}
+
+static void DeleteShm(int slot) {
+  char path[64];
+  unlink(ShmPath(path, slot, false));
+  unlink(ShmPath(path, slot, true));
+}
+
+// the segment in a slot, unless there is none
+static bool LoadShm(int slot, struct ShmSeg *seg) {
+  char path[64];
+  bool ok;
+  int fd = open(ShmPath(path, slot, true), O_RDONLY | O_CLOEXEC);
+  if (fd == -1) return false;
+  ok = pread(fd, seg, sizeof(*seg), 0) == sizeof(*seg);
+  close(fd);
+  if (ok && (seg->mode & kShmDest) && !CountShmAttached(seg)) {
+    DeleteShm(slot);
+    ok = false;
+  }
+  return ok;
+}
+static bool GetShm(int id, struct ShmSeg *seg) {
+  if (id >= 0 && LoadShm(id % kShmSlots, seg) && seg->id == id) return true;
+  einval();
+  return false;
+}
+
+static bool MayUseShm(const struct ShmSeg *seg, int want) {  // want: 4 read, 2 write
+  uid_t euid = geteuid();
+  gid_t egid = getegid();
+  int mode = seg->mode;
+  if (!euid) return true;
+  if (euid == seg->uid || euid == seg->cuid) {
+    mode >>= 6;
+  } else if (egid == seg->gid || egid == seg->cgid) {
+    mode >>= 3;
+  }
+  if ((mode & want) == want) return true;
+  errno = EACCES;
+  return false;
+}
+
+static int ShmgetLocked(struct Machine *m, i32 key, u64 size, i32 flags) {
+  static u32 seq;
+  char path[64];
+  struct ShmSeg seg;
+  int fd, slot, want = 0;
+  if (key) {  // (0: IPC_PRIVATE)
+    for (slot = 0; slot < kShmSlots; ++slot) {
+      if (!LoadShm(slot, &seg) || seg.key != key) continue;
+      if ((flags & 01000) && (flags & 02000)) {  // IPC_CREAT | IPC_EXCL
+        errno = EEXIST;
+        return -1;
+      }
+      if (size > seg.size) return einval();
+      if (flags & 0444) want |= 4;
+      if (flags & 0222) want |= 2;
+      return MayUseShm(&seg, want) ? seg.id : -1;
+    }
+    if (!(flags & 01000)) return enoent();
+  }
+  if (!size || size > kMaxMapSize || size > NUMERIC_MAX(off_t)) return einval();
+  for (slot = 0; slot < kShmSlots; ++slot) {
+    if ((fd = open(ShmPath(path, slot, true), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666)) != -1) {
+      break;
+    }
+    if (errno != EEXIST) return -1;
+  }
+  if (slot == kShmSlots) {
+    errno = ENOSPC;
+    return -1;
+  }
+  if (!seq) seq = GetTime().tv_nsec / 1000 + GetTime().tv_sec * 7;
+  memset(&seg, 0, sizeof(seg));
+  seg.id = (++seq % 0x7fffff) * kShmSlots + slot;
+  seg.key = key;
+  seg.uid = seg.cuid = geteuid();
+  seg.gid = seg.cgid = getegid();
+  seg.mode = flags & 0777;
+  seg.cpid = m->system->pid;
+  seg.size = size;
+  seg.ctime = GetTime().tv_sec;
+  fchmod(fd, 0666);  // (MayUseShm decides: others write their attachments here)
+  if (pwrite(fd, &seg, sizeof(seg), 0) != sizeof(seg)) goto Fail;
+  close(fd);
+  if ((fd = open(ShmPath(path, slot, false), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666)) == -1 ||
+      ftruncate(fd, ROUNDUP(size, 4096))) {
+    goto Fail;
+  }
+  fchmod(fd, 0666);
+  close(fd);
+  return seg.id;
+Fail:
+  if (fd != -1) close(fd);
+  DeleteShm(slot);
+  errno = ENOMEM;
+  return -1;
+}
+static int SysShmget(struct Machine *m, i32 key, u64 size, i32 flags) {
+  int rc;
+  LOCK(&g_shmlock);
+  rc = ShmgetLocked(m, key, size, flags);
+  UNLOCK(&g_shmlock);
+  return rc;
+}
+
+static i64 ShmatLocked(struct Machine *m, i32 id, i64 addr, i32 flags) {
+  i64 res;
+  char path[64];
+  int i, j, fd, mapflags = MAP_SHARED_LINUX;
+  bool readonly = flags & 010000;
+  struct ShmSeg seg;
+  if (addr & 4095) {
+    if (!(flags & 020000)) return einval();  // SHM_RND
+    addr &= -4096;
+  }
+  if (!GetShm(id, &seg) || !MayUseShm(&seg, readonly ? 4 : 6)) return -1;
+  for (i = 0; i < (int)ARRAYLEN(m->system->shms) && m->system->shms[i].size;) ++i;
+  CountShmAttached(&seg);
+  for (j = 0; j < (int)ARRAYLEN(seg.pids) && seg.pids[j];) ++j;
+  if (i == (int)ARRAYLEN(m->system->shms) || j == (int)ARRAYLEN(seg.pids)) {
+    return emfile();
+  }
+  if (addr) mapflags |= flags & 040000 ? MAP_FIXED_LINUX : MAP_FIXED_NOREPLACE_LINUX;
+  if ((fd = open(ShmPath(path, id % kShmSlots, false), O_RDWR | O_CLOEXEC)) == -1) return -1;
+  LOCK(&m->system->fds.lock);
+  unassert(AddFd(&m->system->fds, fd, O_RDWR | O_CLOEXEC));
+  UNLOCK(&m->system->fds.lock);
+  res = SysMmap(m, addr, ROUNDUP(seg.size, 4096),
+                PROT_READ | (readonly ? 0 : PROT_WRITE) | (flags & 0100000 ? PROT_EXEC : 0),
+                mapflags, fd, 0);
+  {
+    int e = errno;
+    SysClose(m, fd);
+    errno = e;
+  }
+  if (res == -1) return errno == EEXIST ? einval() : -1;
+  m->system->shms[i].addr = res;
+  m->system->shms[i].size = ROUNDUP(seg.size, 4096);
+  m->system->shms[i].id = id;
+  seg.pids[j] = seg.lpid = m->system->pid;
+  seg.atime = GetTime().tv_sec;
+  SaveShm(&seg);
+  return res;
+}
+static i64 SysShmat(struct Machine *m, i32 id, i64 addr, i32 flags) {
+  i64 res;
+  LOCK(&g_shmlock);
+  res = ShmatLocked(m, id, addr, flags);
+  UNLOCK(&g_shmlock);
+  return res;
+}
+
+static int SysShmdt(struct Machine *m, i64 addr) {
+  int i, j, rc = -1;
+  struct ShmSeg seg;
+  LOCK(&g_shmlock);
+  for (i = 0; i < (int)ARRAYLEN(m->system->shms); ++i) {
+    if (!m->system->shms[i].size || m->system->shms[i].addr != addr) continue;
+    rc = SysMunmap(m, addr, m->system->shms[i].size);
+    m->system->shms[i].size = 0;
+    if (GetShm(m->system->shms[i].id, &seg)) {
+      for (j = 0; j < (int)ARRAYLEN(seg.pids); ++j) {
+        if (seg.pids[j] != m->system->pid) continue;
+        seg.pids[j] = 0;
+        break;
+      }
+      seg.lpid = m->system->pid;
+      seg.dtime = GetTime().tv_sec;
+      SaveShm(&seg);
+      LoadShm(seg.id % kShmSlots, &seg);  // (removed and the last one: gone)
+    }
+    break;
+  }
+  UNLOCK(&g_shmlock);
+  return i == (int)ARRAYLEN(m->system->shms) ? einval() : rc;
+}
+
+static int ShmctlLocked(struct Machine *m, i32 id, i32 cmd, i64 addr) {
+  u8 ds[112] = {0};
+  struct ShmSeg seg;
+  bool owner;
+  if (!GetShm(id, &seg)) return -1;
+  owner = !geteuid() || geteuid() == seg.uid || geteuid() == seg.cuid;
+  switch (cmd) {
+    case 0:  // IPC_RMID
+      if (!owner) return eperm();
+      seg.mode |= kShmDest;
+      seg.key = 0;
+      SaveShm(&seg);
+      LoadShm(id % kShmSlots, &seg);
+      return 0;
+    case 1:  // IPC_SET
+      if (!owner) return eperm();
+      if (CopyFromUserRead(m, ds, addr, sizeof(ds)) == -1) return -1;
+      seg.uid = Read32(ds + 4);
+      seg.gid = Read32(ds + 8);
+      seg.mode = (seg.mode & ~0777) | (Read32(ds + 20) & 0777);
+      seg.ctime = GetTime().tv_sec;
+      return SaveShm(&seg) ? 0 : -1;
+    case 2:  // IPC_STAT
+      if (!MayUseShm(&seg, 4)) return -1;
+      Write32(ds, seg.key);
+      Write32(ds + 4, seg.uid);
+      Write32(ds + 8, seg.gid);
+      Write32(ds + 12, seg.cuid);
+      Write32(ds + 16, seg.cgid);
+      Write32(ds + 20, seg.mode);
+      Write64(ds + 48, seg.size);
+      Write64(ds + 56, seg.atime);
+      Write64(ds + 64, seg.dtime);
+      Write64(ds + 72, seg.ctime);
+      Write32(ds + 80, seg.cpid);
+      Write32(ds + 84, seg.lpid);
+      Write64(ds + 88, CountShmAttached(&seg));
+      return CopyToUserWrite(m, addr, ds, sizeof(ds));
+    case 11:  // SHM_LOCK
+    case 12:  // SHM_UNLOCK
+      return owner ? 0 : eperm();
+    default:
+      LOGF("unsupported shmctl() command: %d", cmd);
+      return einval();
+  }
+}
+static int SysShmctl(struct Machine *m, i32 id, i32 cmd, i64 addr) {
+  int rc;
+  LOCK(&g_shmlock);
+  rc = ShmctlLocked(m, id, cmd, addr);
+  UNLOCK(&g_shmlock);
+  return rc;
+}
+
 static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
                           i64 oldsetaddr, u64 sigsetsize) {
   u64 set;
@@ -6471,6 +6748,10 @@ void OpSyscall(P) {
 #endif
     SYSCALL(2, 0x135, "getcpu", SysGetcpu, STRACE_2);
     SYSCALL(2, 0x144, "membarrier", SysMembarrier, STRACE_2);
+    SYSCALL(3, 0x01D, "shmget", SysShmget, STRACE_3);
+    SYSCALL(3, 0x01E, "shmat", SysShmat, STRACE_3);
+    SYSCALL(3, 0x01F, "shmctl", SysShmctl, STRACE_3);
+    SYSCALL(1, 0x043, "shmdt", SysShmdt, STRACE_1);
     SYSCALL(2, 0x07D, "capget", SysCapget, STRACE_2);
     SYSCALL(2, 0x07E, "capset", SysCapset, STRACE_2);
     SYSCALL(2, 0x095, "mlock", SysMlock, STRACE_2);
