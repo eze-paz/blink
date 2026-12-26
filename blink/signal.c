@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/signal.h"
 
+#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -276,8 +277,28 @@ int ConsumeSignal(struct Machine *m, int *delivered, bool *restart) {
   return rc;
 }
 
+// A blocked signal that a signalfd is for: kept for its reader, whose descriptor turns ready.
+// (Called from the host's signal handler.)
+static bool QueueForSignalfd(struct Machine *m, int sig) {
+  int i, fd, e;
+  bool taken = false;
+  u64 one = 1, bit = (u64)1 << (sig - 1);
+  if (!(m->sigmask & bit)) return false;
+  for (i = 0; i < (int)ARRAYLEN(m->system->sigfds); ++i) {
+    if (!(fd = atomic_load(&m->system->sigfds[i].fd))) continue;
+    if (!(atomic_load(&m->system->sigfds[i].mask) & bit)) continue;
+    if (!taken) atomic_fetch_or(&m->system->sigfdgot, bit);  // before it is ready
+    taken = true;
+    e = errno;
+    if (write(fd - 1, &one, 8) != 8) errno = e;
+    errno = e;
+  }
+  return taken;
+}
+
 void EnqueueSignal(struct Machine *m, int sig) {
   if (m && (1 <= sig && sig <= 64)) {
+    if (QueueForSignalfd(m, sig)) return;
     m->signals |= (u64)1 << (sig - 1);  // not 1ul: 32 bits on a 32-bit host
     if ((m->signals & ~m->sigmask)) {
       atomic_store_explicit(&m->attention, true, memory_order_release);

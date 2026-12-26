@@ -276,6 +276,11 @@ struct System {
   u32 heldsaved;             // ... and this is the guest's
   _Atomic(u64) sigwaiting;   // signals some thread is in rt_sigtimedwait() for
   _Atomic(u64) sigwaitgot;   // of those, the ones that reached another thread
+  struct {                   // signalfd(): see SysSignalfd4
+    _Atomic(int) fd;         // its host eventfd, plus one (0: unused)
+    _Atomic(u64) mask;
+  } sigfds[16];
+  _Atomic(u64) sigfdgot;     // blocked signals waiting to be read from one
   bool exited;
   bool loaded;
   bool iscosmo;

@@ -34,6 +34,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#endif
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -487,6 +491,17 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
              m->system->pid, m->tid, newpid, newpid);
     m->tid = m->system->pid = newpid;
     m->system->isfork = true;
+#ifdef __linux__
+    for (int i = 0; i < (int)ARRAYLEN(m->system->sigfds); ++i) {  // its own from here on
+      int fl, neu, fd = atomic_load(&m->system->sigfds[i].fd) - 1;
+      if (fd < 0 || (fl = fcntl(fd, F_GETFL)) == -1) continue;
+      if ((neu = eventfd(0, fl & O_NONBLOCK ? EFD_NONBLOCK : 0)) == -1) continue;
+      fl = fcntl(fd, F_GETFD);
+      if (dup2(neu, fd) != -1 && fl > 0) fcntl(fd, F_SETFD, fl);
+      close(neu);
+    }
+    atomic_store(&m->system->sigfdgot, 0);
+#endif
     RemoveOtherThreads(m->system);
 #ifdef BLINK_WASMJIT
     ForgetWasmJit(m);  // the child instance's table lacks the generated functions
@@ -4179,7 +4194,7 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
 #ifdef SA_NOCLDWAIT
       if (flags & SA_NOCLDWAIT_LINUX) syshand.sa_flags |= SA_NOCLDWAIT;
 #endif
-      switch (handler) {
+      switch ((SignalfdMask(m->system) >> (sig - 1) & 1) ? -1 : handler) {
         case SIG_DFL_LINUX:
           syshand.sa_handler = SIG_DFL;
           break;
@@ -4394,6 +4409,34 @@ static int SysSigsuspend(struct Machine *m, i64 maskaddr, i64 sigsetsize) {
 #endif
 }
 
+// a signal at its default action would end this process on the host (or be dropped there),
+// blocked or not: for those a program blocks to read them some other way
+static void CatchBlockedSignals(struct Machine *m, u64 set) {
+  int sig, syssig;
+  struct sigaction sa;
+  LOCK(&m->system->sig_lock);
+  for (sig = 1; sig <= 64; ++sig) {
+    if (!(set >> (sig - 1) & 1)) continue;
+    if (IsBlinkSig(m->system, sig) || (syssig = XlatSignal(sig)) == -1) continue;
+    if (sigaction(syssig, 0, &sa)) continue;
+    if (sa.sa_handler != SIG_DFL && sa.sa_handler != SIG_IGN) continue;
+    sigfillset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+    sa.sa_sigaction = OnSignal;
+    sigaction(syssig, &sa, 0);
+  }
+  UNLOCK(&m->system->sig_lock);
+}
+
+static u64 SignalfdMask(struct System *s) {  // the signals some signalfd is for
+  int i;
+  u64 mask = 0;
+  for (i = 0; i < (int)ARRAYLEN(s->sigfds); ++i) {
+    if (atomic_load(&s->sigfds[i].fd)) mask |= atomic_load(&s->sigfds[i].mask);
+  }
+  return mask;
+}
+
 // rt_sigtimedwait: takes one pending signal of a set the caller has blocked, waiting for it
 // (sigwait: a thread that handles the program's signals; Julia aborted on ENOSYS)
 static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
@@ -4401,7 +4444,6 @@ static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
   u8 word[8];
   u64 set, got;
   int sig, rc = -1;
-  struct sigaction sa;
   struct siginfo_linux si;
   struct timespec now, tick, deadline = GetMaxTime();
   if (sigsetsize != 8) return einval();
@@ -4412,20 +4454,7 @@ static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
     if (LoadTimespecR(m, timeoutaddr, &tick) == -1) return -1;
     deadline = AddTime(GetTime(), tick);
   }
-  // a signal at its default action would end this process on the host, blocked or not
-  LOCK(&m->system->sig_lock);
-  for (sig = 1; sig <= 64; ++sig) {
-    int syssig;
-    if (!(set >> (sig - 1) & 1)) continue;
-    if (Read64(m->system->hands[sig - 1].handler) != SIG_DFL_LINUX) continue;
-    if (IsBlinkSig(m->system, sig) || (syssig = XlatSignal(sig)) == -1) continue;
-    if (sigaction(syssig, 0, &sa) || sa.sa_handler != SIG_DFL) continue;
-    sigfillset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO;
-    sa.sa_sigaction = OnSignal;
-    sigaction(syssig, &sa, 0);
-  }
-  UNLOCK(&m->system->sig_lock);
+  CatchBlockedSignals(m, set);
   atomic_fetch_or(&m->system->sigwaiting, set);
   for (;;) {
     if ((got = m->signals & set)) {
@@ -5294,6 +5323,9 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
                                          (u64)1 << (SIGTTIN_LINUX - 1) |
                                          (u64)1 << (SIGTTOU_LINUX - 1)));
     sigprocmask(SIG_BLOCK, &ss, 0);
+    if (atomic_load(&m->system->sigfdgot) & ~m->sigmask) {  // unblocked before a signalfd read it
+      m->signals |= atomic_fetch_and(&m->system->sigfdgot, m->sigmask) & ~m->sigmask;
+    }
   }
   Put64(m->ax, 0);
   do {
@@ -5306,7 +5338,7 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
 
 static int SysSigpending(struct Machine *m, i64 setaddr) {
   u8 word[8];
-  Write64(word, m->signals);
+  Write64(word, m->signals | atomic_load(&m->system->sigfdgot));
   return CopyToUserWrite(m, setaddr, word, 8);
 }
 
@@ -5808,8 +5840,6 @@ static i32 SysEpollCreate1(struct Machine *m, i32 flags) {
 }
 
 #ifdef __linux__
-#include <sys/eventfd.h>
-#include <sys/timerfd.h>
 // eventfd/eventfd2: a host eventfd (Go's runtime makes one at start for its netpoller:
 // "runtime: eventfd failed with 38" stopped every Go program)
 static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
@@ -5838,6 +5868,98 @@ static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
 }
 static i32 SysEventfd(struct Machine *m, u32 initval) {
   return SysEventfd2(m, initval, 0);
+}
+
+// signalfd: a host eventfd that is ready while blocked signals of the set wait (sigfdgot, put
+// there by EnqueueSignal), and a read that turns those into records. (PostgreSQL's latches.)
+static int CloseSignalfd(int fildes) {
+  int i;
+  struct System *s = g_machine->system;
+  for (i = 0; i < (int)ARRAYLEN(s->sigfds); ++i) {
+    if (atomic_load(&s->sigfds[i].fd) == fildes + 1) atomic_store(&s->sigfds[i].fd, 0);
+  }
+  return VfsClose(fildes);
+}
+
+static ssize_t ReadSignalfd(int fildes, const struct iovec *iov, int iovcnt) {
+  ssize_t rc;
+  u8 rec[128];
+  int i, sig, k = 0;
+  size_t j, n, room = 0, done = 0, off = 0;
+  u64 got, count, one = 1, mask;
+  struct System *s = g_machine->system;
+  mask = SignalfdMask(s);  // (a dup() of one reads for them all)
+  for (i = 0; i < (int)ARRAYLEN(s->sigfds); ++i) {
+    if (atomic_load(&s->sigfds[i].fd) == fildes + 1) mask = atomic_load(&s->sigfds[i].mask);
+  }
+  for (i = 0; i < iovcnt; ++i) room += iov[i].iov_len;
+  if (room < sizeof(rec)) return einval();
+  do {
+    if ((rc = read(fildes, &count, 8)) == -1) return -1;  // waits, or EAGAIN
+    while (room - done >= sizeof(rec) && (got = atomic_load(&s->sigfdgot) & mask)) {
+      sig = bsf(got) + 1;
+      if (!(atomic_fetch_and(&s->sigfdgot, ~((u64)1 << (sig - 1))) >> (sig - 1) & 1)) continue;
+      memset(rec, 0, sizeof(rec));
+      Write32(rec, sig);
+      for (j = 0; j < sizeof(rec); j += n) {
+        while (off == iov[k].iov_len) ++k, off = 0;
+        n = MIN(sizeof(rec) - j, iov[k].iov_len - off);
+        memcpy((char *)iov[k].iov_base + off, rec + j, n);
+        off += n;
+      }
+      done += sizeof(rec);
+    }
+  } while (!done);
+  if (atomic_load(&s->sigfdgot) & mask) {
+    if (write(fildes, &one, 8) == -1) LOGF("signalfd lost its readiness");
+  }
+  return done;
+}
+
+static const struct FdCb kFdCbSignalfd = {
+    .close = CloseSignalfd,
+    .readv = ReadSignalfd,
+    .writev = VfsWritev,
+    .poll = VfsPoll,
+    .tcgetattr = VfsTcgetattr,
+    .tcsetattr = VfsTcsetattr,
+    .tcgetwinsize = my_tcgetwinsize,
+    .tcsetwinsize = my_tcsetwinsize,
+};
+
+static i32 SysSignalfd4(struct Machine *m, i32 fildes, i64 setaddr, u64 sigsetsize,
+                        i32 flags) {
+  int i;
+  u64 set, one = 1;
+  u8 word[8];
+  struct Fd *fd;
+  struct System *s = m->system;
+  if (sigsetsize != 8 || (flags & ~(0x80000 | 0x800))) return einval();
+  if (CopyFromUserRead(m, word, setaddr, 8) == -1) return -1;
+  set = Read64(word) & ~((u64)1 << (SIGKILL_LINUX - 1) | (u64)1 << (SIGSTOP_LINUX - 1));
+  for (i = 0; i < (int)ARRAYLEN(s->sigfds); ++i) {
+    if (atomic_load(&s->sigfds[i].fd) == (fildes == -1 ? 0 : fildes + 1)) break;
+  }
+  if (i == (int)ARRAYLEN(s->sigfds)) return fildes == -1 ? emfile() : einval();
+  if (fildes == -1) {
+    if ((fildes = SysEventfd2(m, 0, flags)) == -1) return -1;
+    LOCK(&s->fds.lock);
+    if ((fd = GetFd(&s->fds, fildes))) fd->cb = &kFdCbSignalfd;
+    UNLOCK(&s->fds.lock);
+  }
+  atomic_store(&s->sigfds[i].mask, set);
+  atomic_store(&s->sigfds[i].fd, fildes + 1);
+  CatchBlockedSignals(m, set);
+  // those that wait already
+  if (m->signals & m->sigmask & set) {
+    atomic_fetch_or(&s->sigfdgot, m->signals & m->sigmask & set);
+    m->signals &= ~(m->sigmask & set);
+  }
+  if ((atomic_load(&s->sigfdgot) & set) && write(fildes, &one, 8) == -1) return -1;
+  return fildes;
+}
+static i32 SysSignalfd(struct Machine *m, i32 fildes, i64 setaddr, u64 sigsetsize) {
+  return SysSignalfd4(m, fildes, setaddr, sigsetsize, 0);
 }
 
 // timerfd_*: a host timerfd (GHC's runtime makes one at start for its ticker: every Haskell
@@ -6340,6 +6462,8 @@ void OpSyscall(P) {
 #ifdef __linux__
     SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
     SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
+    SYSCALL(3, 0x11A, "signalfd", SysSignalfd, STRACE_3);
+    SYSCALL(4, 0x121, "signalfd4", SysSignalfd4, STRACE_4);
     SYSCALL(4, 0x11D, "fallocate", SysFallocate, STRACE_4);
     SYSCALL(2, 0x11B, "timerfd_create", SysTimerfdCreate, STRACE_2);
     SYSCALL(4, 0x11E, "timerfd_settime", SysTimerfdSettime, STRACE_4);
