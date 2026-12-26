@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/flags.h"
+#include "blink/macros.h"
 #include "blink/rde.h"
 #include "blink/x86.h"
 
@@ -33,11 +34,21 @@ static bool IsConditionalJump(u64 rde) {
          (0x180 <= op && op <= 0x18F);    // Jcc Jvds
 }
 
+// A called function may leave the flags alone, and its caller may count on that: Go compares,
+// calls runtime.duffzero, then branches on the comparison. So a direct call is followed, and
+// the return from it too. A return to an unknown caller, and an indirect call or jump on the
+// way (the PLT), end the flags' life, as the C ABI has it.
+struct Calls {
+  int n;
+  i64 ret[4];
+};
+
 static int CrawlFlags(struct Machine *m,  //
                       i64 pc,             //
                       int myflags,        //
                       int look,           //
-                      int depth) {
+                      int depth,          //
+                      struct Calls calls) {
   u64 place;
   int need, deps;
   for (need = 0;;) {
@@ -54,6 +65,21 @@ static int CrawlFlags(struct Machine *m,  //
                DescribeCpuFlags(deps));
     }
     need |= deps & myflags;
+    if (Mopcode(m->xedd->op.rde) == 0x0E8) {
+      if (!--look || calls.n == ARRAYLEN(calls.ret)) return -1;
+      calls.ret[calls.n++] = pc;
+      pc += m->xedd->op.disp;
+      continue;
+    }
+    if (calls.n && Mopcode(m->xedd->op.rde) == 0x0C3) {
+      if (!--look) return -1;
+      pc = calls.ret[--calls.n];
+      continue;
+    }
+    if (calls.n && Mopcode(m->xedd->op.rde) == 0x0FF &&
+        ModrmReg(m->xedd->op.rde) == 4) {
+      return need;
+    }
     if (!(myflags &= ~GetFlagClobbers(m->xedd->op.rde))) {
       return need;
     } else if (!--look) {
@@ -62,7 +88,8 @@ static int CrawlFlags(struct Machine *m,  //
     } else if (IsJump(m->xedd->op.rde)) {
       pc += m->xedd->op.disp;
     } else if (IsConditionalJump(m->xedd->op.rde)) {
-      need |= CrawlFlags(m, pc + m->xedd->op.disp, myflags, look, depth + 1);
+      need |= CrawlFlags(m, pc + m->xedd->op.disp, myflags, look, depth + 1,
+                         calls);
       if (need == -1) return -1;
     } else if (ClassifyOp(m->xedd->op.rde) != kOpNormal) {
       WriteCod("/\tspeculated abnormal op at %" PRIx64 "\n", place);
@@ -73,7 +100,8 @@ static int CrawlFlags(struct Machine *m,  //
 
 // returns bitset of flags read by code at pc, or -1 if unknown
 int GetNeededFlags(struct Machine *m, i64 pc, int myflags) {
-  int rc = CrawlFlags(m, pc, myflags, 32, 0);
+  struct Calls calls = {0};
+  int rc = CrawlFlags(m, pc, myflags, 32, 0, calls);
   WriteCod("/\t%" PRIx64 " needs flags %s\n", pc, DescribeCpuFlags(rc));
   return rc;
 }
