@@ -551,6 +551,17 @@ const char *DescribeMopcode(int code) {
     XLAT(0x21e, "OpSsePabsd");
     XLAT(0x22a, "OpMovntdqaVdqMdq");
     XLAT(0x240, "OpSsePmulld");
+    case 0x210 ... 0x217:
+    case 0x220 ... 0x225:
+    case 0x228 ... 0x229:
+    case 0x22b ... 0x23f:
+    case 0x241:
+      return "OpSse41";
+    case 0x308 ... 0x30e:
+    case 0x314 ... 0x322:
+    case 0x340 ... 0x342:
+    case 0x360 ... 0x363:
+      return "OpSse4Imm";
     XLAT(0x30f, "OpSsePalignr");
     XLAT(0x344, "OpSsePclmulqdq");
     default:

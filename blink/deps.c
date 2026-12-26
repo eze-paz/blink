@@ -171,6 +171,11 @@ int GetFlagClobbers(u64 rde) {
     case 0x037:  // aaa
     case 0x03F:  // aas
     case 0x0D5:  // aad
+    case 0x217:  // ptest
+    case 0x360:  // pcmpestrm
+    case 0x361:  // pcmpestri
+    case 0x362:  // pcmpistrm
+    case 0x363:  // pcmpistri
       return CF | ZF | SF | OF | AF | PF;
     case 0x0C0:  // bsu $ib byte
     case 0x0C1:  // bsu $ib word

@@ -3072,7 +3072,9 @@ static bool KeepsRegs(unsigned op) {  // handlers that write no general register
          op == 0x12F || (op >= 0x151 && op <= 0x16F) || (op >= 0x170 && op <= 0x176) ||
          op == 0x17C || op == 0x17D || op == 0x17F || op == 0x1C2 || op == 0x1C4 || op == 0x1C6 ||
          (op >= 0x1D0 && op <= 0x1D6) || (op >= 0x1D8 && op <= 0x1FE) || op == 0x200 ||
-         op == 0x12A || op == 0x30f;
+         op == 0x12A || (op >= 0x308 && op <= 0x30f) ||
+         (op >= 0x210 && op <= 0x241) ||  // SSE4.1 without an immediate
+         (op >= 0x320 && op <= 0x322) || (op >= 0x340 && op <= 0x342);
 }
 static void Fallback(struct Em *e, bool last) {
   bool top = e->depth == e->basedepth;

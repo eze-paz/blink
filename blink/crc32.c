@@ -68,7 +68,7 @@ static void OpCrc32(P) {
 void Op2f01(P) {
   if (!Rep(rde) && !Osz(rde)) {
     OpUdImpl(m);  // TODO: movbe
-  } else if (Rep(rde) == 2 && !Osz(rde)) {
+  } else if (Rep(rde) == 2) {  // 66 F2: crc32 of a word
     OpCrc32(A);
   } else {
     OpUdImpl(m);
