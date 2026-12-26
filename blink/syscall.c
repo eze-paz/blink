@@ -5490,8 +5490,11 @@ static i32 SysSetgroups(struct Machine *m, i32 size, i64 addr) {
   int i;
   gid_t *group;
   const u8 *group_linux;
-  if (!(group_linux = (const u8 *)SchlepR(m, addr, (size_t)size * 4)) ||
-      !(group = (gid_t *)AddToFreeList(m, malloc(size * sizeof(gid_t))))) {
+  if (size < 0 || size > 65536) return einval();
+  if (!size) {  // setpriv --clear-groups: no list to read
+    group = 0;
+  } else if (!(group_linux = (const u8 *)SchlepR(m, addr, (size_t)size * 4)) ||
+             !(group = (gid_t *)AddToFreeList(m, malloc(size * sizeof(gid_t))))) {
     return -1;
   }
   for (i = 0; i < size; ++i) {
