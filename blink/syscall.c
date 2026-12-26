@@ -1500,13 +1500,66 @@ static i64 SysMmap(struct Machine *m, i64 virt, u64 size, int prot, int flags,
   return res;
 }
 
+// Shrinks any mapping; grows and moves private anonymous memory. A mapping of anything else
+// (a file) does not grow: ENOMEM, for which programs have another way. An address where nothing is
+// mapped has to be EFAULT: musl finds the end of the main thread's stack by asking page after
+// page downwards for as long as the answer is ENOMEM.
+static i64 MremapLocked(struct Machine *m, i64 old, u64 oldsize, u64 newsize,
+                        int flags, i64 want) {
+  i64 virt, key;
+  struct System *s = m->system;
+  bool maymove = flags & 1, fixed = flags & 2;
+  if ((flags & ~3) || (fixed && !maymove) || (old & 4095)) return einval();
+  if (!oldsize || !newsize || newsize > kMaxMapSize || oldsize > kMaxVirtual) return einval();
+  oldsize = ROUNDUP(oldsize, 4096);
+  newsize = ROUNDUP(newsize, 4096);
+  if (fixed && ((want & 4095) || !IsValidAddrSize(want, newsize) ||
+                (want < old + (i64)oldsize && old < want + (i64)newsize))) {
+    return einval();
+  }
+  if (!IsValidAddrSize(old, oldsize) || !IsFullyMapped(s, old, oldsize)) return efault();
+  if (!fixed && newsize <= oldsize) {
+    if (newsize < oldsize && FreeVirtual(s, old + newsize, oldsize - newsize) == -1) return -1;
+    return old;
+  }
+  if ((key = GetAnonymousFlags(s, old, oldsize)) == -1) return enomem();
+  if (newsize > oldsize && (s->rss >= GetMaxRss(s) ||
+                            (long)((newsize - oldsize) / 4096) + s->vss > GetMaxVss(s))) {
+    return enomem();
+  }
+  if (!fixed && IsValidAddrSize(old + oldsize, newsize - oldsize) &&
+      IsFullyUnmapped(s, old + oldsize, newsize - oldsize)) {
+    return ReserveVirtual(s, old + oldsize, newsize - oldsize, key, -1, 0, 0, 0) == -1 ? -1 : old;
+  }
+  if (!maymove) return enomem();
+#ifdef BLINK_WINDOW
+  return enomem();  // (memory in the window is where its address says)
+#endif
+  virt = want;
+  if (!fixed) {
+    if ((virt = FindVirtual(s, s->automap, newsize)) == -1) return -1;
+    s->automap = ROUNDUP(virt + (i64)newsize, FLAG_pagesize);
+    if (s->automap >= FLAG_automapend) s->automap = FLAG_automapstart;
+  }
+  if (ReserveVirtual(s, virt, newsize, key, -1, 0, 0, fixed) == -1) return -1;
+  if (!MoveVirtual(s, old, virt, MIN(oldsize, newsize))) {  // no memory for tables
+    MoveVirtual(s, virt, old, MIN(oldsize, newsize));
+    FreeVirtual(s, virt, newsize);
+    return enomem();
+  }
+  if (FreeVirtual(s, old, oldsize) == -1) return -1;
+  return virt;
+}
 static i64 SysMremap(struct Machine *m, i64 old_address, u64 old_size,
                      u64 new_size, int flags, i64 new_address) {
-  // would be nice to have
-  // avoid being noisy in the logs
-  // hope program has fallback for failure
-  LOG_ONCE(MEM_LOGF("mremap() not supported yet"));
-  return enomem();
+  i64 res;
+  BEGIN_NO_PAGE_FAULTS;
+  LOCK(&m->system->mmap_lock);
+  res = MremapLocked(m, old_address, old_size, new_size, flags, new_address);
+  unassert(CheckMemoryInvariants(m->system));
+  UNLOCK(&m->system->mmap_lock);
+  END_NO_PAGE_FAULTS;
+  return res;
 }
 
 static int XlatMsyncFlags(int flags) {

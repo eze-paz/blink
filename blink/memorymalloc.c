@@ -1586,6 +1586,88 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   }
 }
 
+// the page table entry's slot of a mapped page; a 2 MiB reserve is returned as is (*is2m) or,
+// with split, made a table first. 0 if there is none.
+static u8 *FindPteSlot(struct System *s, i64 virt, bool split, bool *is2m) {
+  u8 *mi;
+  u64 pt = s->cr3;
+  int level = 39;
+  for (*is2m = false;; level -= 9) {
+    mi = GetPageAddress(s, pt, level == 39) + ((virt >> level) & 511) * 8;
+    pt = LoadPte(mi);
+    if (!(pt & PAGE_V)) return 0;
+    if (level == 12) return mi;
+    if (level == 21 && IsReserve2M(pt)) {
+      if (!split) {
+        *is2m = true;
+        return mi;
+      }
+      if ((pt = SplitReserve(s, mi, pt)) == (u64)-1 || !(pt & PAGE_V)) return 0;
+    }
+  }
+}
+
+// The protection all of [virt, virt + size) has, as ReserveVirtual() takes it, if that is private
+// anonymous memory of one kind; else -1.
+i64 GetAnonymousFlags(struct System *s, i64 virt, i64 size) {
+  u8 *mi;
+  bool is2m;
+  i64 end = virt + size;
+  u64 pt, flags = 0, first = 0;
+  const u64 kind = PAGE_V | PAGE_U | PAGE_RW | PAGE_XD | PAGE_GROW;
+  while (virt < end) {
+    if (!(mi = FindPteSlot(s, virt, false, &is2m))) return -1;
+    pt = LoadPte(mi);
+    if (pt & (PAGE_MAP | PAGE_MUG | PAGE_FILE | PAGE_LAZY)) return -1;
+    if (!first) {
+      first = 1;
+      flags = pt & kind;
+    } else if ((pt & kind) != flags) {
+      return -1;
+    }
+    virt = is2m ? (virt & -(i64)0x200000) + 0x200000 : virt + 4096;
+  }
+  return flags & ~(u64)PAGE_V;
+}
+
+// Swaps the pages in use at [from, from + size) with the untouched ones at [to, to + size): the
+// memory moves without being copied. Under mmap_lock.
+bool MoveVirtual(struct System *s, i64 from, i64 to, i64 size) {
+  i64 i;
+  u64 a, b;
+  u8 *pa, *pb;
+  bool is2m, ok = true;
+  for (i = 0; i < size;) {
+    if (!(pa = FindPteSlot(s, from + i, false, &is2m))) {
+      ok = false;
+      break;
+    }
+    if (is2m) {
+      i = ((from + i) & -(i64)0x200000) + 0x200000 - from;
+      continue;
+    }
+    if (!(LoadPte(pa) & PAGE_RSRV)) {
+      if (!(pb = FindPteSlot(s, to + i, true, &is2m))) {
+        ok = false;
+        break;
+      }
+      b = LoadPte(pb);
+      for (;;) {
+        a = LoadPte(pa);
+        if (a & PAGE_LOCKS) {
+          WaitForPageToNotBeLocked(s, from + i, pa);
+        } else if (CasPte(pa, a, b)) {
+          break;
+        }
+      }
+      StorePte(pb, a);
+    }
+    i += 4096;
+  }
+  InvalidateSystem(s, true, false);
+  return ok;
+}
+
 i64 FindVirtual(struct System *s, i64 virt, i64 size) {
   u64 i, pt, got, orig_virt = virt;
   (void)orig_virt;
