@@ -2829,6 +2829,66 @@ static i64 SysPwritev(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   return SysPwritev2(m, fildes, iovaddr, iovlen, offset, 0);
 }
 
+// Moves what is there now, up to a buffer: a short count is an ordinary answer. The host has no
+// splice (walios), so it is a read and a write; as bytes already read cannot be put back, the
+// output is asked for room first, and a pipe gets no more than it then surely takes (PIPE_BUF).
+static i64 SysSplice(struct Machine *m, i32 in_fd, i64 inoffaddr, i32 out_fd,
+                     i64 outoffaddr, u64 count, i32 flags) {
+  u8 buf[16384];
+  u8 *inoff = 0, *outoff = 0;
+  ssize_t got, wrote, done;
+  struct stat in, out;
+  struct pollfd pfd;
+  bool nowait = flags & 2;  // SPLICE_F_NONBLOCK
+  if (flags & ~15) return einval();
+  if (CheckFdAccess(m, in_fd, false, EBADF) == -1) return -1;
+  if (CheckFdAccess(m, out_fd, true, EBADF) == -1) return -1;
+  if (VfsFstat(in_fd, &in) == -1 || VfsFstat(out_fd, &out) == -1) return -1;
+  if (S_ISREG(in.st_mode) && S_ISREG(out.st_mode)) return einval();  // one must be a pipe
+  if ((inoffaddr && S_ISFIFO(in.st_mode)) || (outoffaddr && S_ISFIFO(out.st_mode))) {
+    errno = ESPIPE;
+    return -1;
+  }
+  if (inoffaddr && !(inoff = (u8 *)SchlepRW(m, inoffaddr, 8))) return -1;
+  if (outoffaddr && !(outoff = (u8 *)SchlepRW(m, outoffaddr, 8))) return -1;
+  if ((inoff && (i64)Read64(inoff) < 0) || (outoff && (i64)Read64(outoff) < 0)) return einval();
+  if (!count) return 0;
+  count = MIN(count, S_ISREG(out.st_mode) || S_ISCHR(out.st_mode) ? sizeof(buf) : 4096);
+  if (nowait && !S_ISREG(in.st_mode)) {
+    pfd.fd = in_fd;
+    pfd.events = POLLIN;
+    if (!VfsPoll(&pfd, 1, 0)) return eagain();
+  }
+  if (nowait || (VfsFcntl(out_fd, F_GETFL, 0) & O_NONBLOCK)) {
+    pfd.fd = out_fd;
+    pfd.events = POLLOUT;
+    if (!VfsPoll(&pfd, 1, 0)) return eagain();
+  }
+  if (inoff) {
+    RESTARTABLE(got = VfsPread(in_fd, buf, count, Read64(inoff)));
+  } else {
+    RESTARTABLE(got = VfsRead(in_fd, buf, count));
+  }
+  if (got <= 0) return got;
+  for (done = 0; done < got; done += wrote) {
+    wrote = outoff ? VfsPwrite(out_fd, buf + done, got - done, Read64(outoff) + done)
+                   : VfsWrite(out_fd, buf + done, got - done);
+    if (wrote != -1) continue;
+    wrote = 0;
+    if (errno == EAGAIN) {
+      pfd.fd = out_fd;
+      pfd.events = POLLOUT;
+      VfsPoll(&pfd, 1, 100);
+    } else if (errno != EINTR) {
+      if (!done) return -1;
+      break;
+    }
+  }
+  if (inoff) Write64(inoff, Read64(inoff) + done);
+  if (outoff) Write64(outoff, Read64(outoff) + done);
+  return done;
+}
+
 static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
                        u64 count) {
   u64 toto, offset;
@@ -6733,6 +6793,13 @@ void OpSyscall(P) {
     SYSCALL(5, 0x147, "preadv2", SysPreadv2, STRACE_PREADV2);
     SYSCALL(5, 0x148, "pwritev2", SysPwritev2, STRACE_PWRITEV2);
     SYSCALL(3, 0x1B4, "close_range", SysCloseRange, STRACE_3);
+    SYSCALL(6, 0x113, "splice", SysSplice, STRACE_6);
+    SYSCALL(3, 0x01D, "shmget", SysShmget, STRACE_3);
+    SYSCALL(3, 0x01E, "shmat", SysShmat, STRACE_3);
+    SYSCALL(3, 0x01F, "shmctl", SysShmctl, STRACE_3);
+    SYSCALL(1, 0x043, "shmdt", SysShmdt, STRACE_1);
+    SYSCALL(2, 0x07D, "capget", SysCapget, STRACE_2);
+    SYSCALL(2, 0x07E, "capset", SysCapset, STRACE_2);
 #ifdef HAVE_EPOLL_PWAIT1
     SYSCALL(1, 0x0D5, "epoll_create", SysEpollCreate, STRACE_1);
     SYSCALL(1, 0x123, "epoll_create1", SysEpollCreate1, STRACE_1);
@@ -6748,12 +6815,6 @@ void OpSyscall(P) {
 #endif
     SYSCALL(2, 0x135, "getcpu", SysGetcpu, STRACE_2);
     SYSCALL(2, 0x144, "membarrier", SysMembarrier, STRACE_2);
-    SYSCALL(3, 0x01D, "shmget", SysShmget, STRACE_3);
-    SYSCALL(3, 0x01E, "shmat", SysShmat, STRACE_3);
-    SYSCALL(3, 0x01F, "shmctl", SysShmctl, STRACE_3);
-    SYSCALL(1, 0x043, "shmdt", SysShmdt, STRACE_1);
-    SYSCALL(2, 0x07D, "capget", SysCapget, STRACE_2);
-    SYSCALL(2, 0x07E, "capset", SysCapset, STRACE_2);
     SYSCALL(2, 0x095, "mlock", SysMlock, STRACE_2);
     SYSCALL(2, 0x096, "munlock", SysMlock, STRACE_2);
     SYSCALL(1, 0x097, "mlockall", SysMlockall, STRACE_1);
