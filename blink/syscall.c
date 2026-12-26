@@ -1039,13 +1039,46 @@ static int SysPrctlSetTsc(struct Machine *m, i64 arg2) {
   }
 }
 
-// Capabilities: root has them all, anyone else none, unless PR_SET_KEEPCAPS kept them. A
-// program may drop some; the host decides by user id alone, so that only changes what it reads.
+// Capabilities: root has them all, anyone else none, unless PR_SET_KEEPCAPS kept them. The host
+// may know user ids only (walios), so a program that leaves root with its capabilities kept
+// (setpriv --reuid --regid) stays root in the host's saved id: BorrowRoot() uses that for what
+// CAP_SETUID and CAP_SETGID allow, DropHeldRoot() ends it (capset without them, exec).
 #define kCapLast 40
+#define kCapSetgid 6
+#define kCapSetuid 7
 static u64 GetCaps(struct Machine *m, int set) {  // 0 effective, 1 permitted, 2 inheritable
   if (set == 2) return 0;
-  if (geteuid() && !m->system->keepcaps) return 0;
+  if (geteuid() && !m->system->heldroot) return 0;
   return (((u64)2 << kCapLast) - 1) & ~m->system->capsdropped[set];
+}
+
+static void DropHeldRoot(struct Machine *m) {
+#ifdef HAVE_SETRESUID
+  uid_t euid = geteuid();
+  if (!m->system->heldroot) return;
+  m->system->heldroot = false;
+  if (seteuid(0) || setresuid(-1, euid, m->system->heldsaved)) {
+    LOGF("couldn't give up root: %s", DescribeHostErrno(errno));
+    _Exit(127);  // never go on with more rights than the program thinks it has
+  }
+#endif
+}
+
+// Makes the process root for a call that a kept capability allows; returns whether it did, and
+// then ReturnRoot() must follow.
+static bool BorrowRoot(struct Machine *m, int cap, uid_t *euid) {
+#ifdef HAVE_SETRESUID
+  *euid = geteuid();
+  return m->system->heldroot && (GetCaps(m, 0) >> cap & 1) && !seteuid(0);
+#else
+  return false;
+#endif
+}
+
+static void ReturnRoot(uid_t euid) {
+  int e = errno;
+  if (seteuid(euid)) _Exit(127);
+  errno = e;
 }
 
 static int LoadCapHeader(struct Machine *m, i64 hdraddr, i64 dataaddr, int *words) {
@@ -1098,6 +1131,7 @@ static int SysCapset(struct Machine *m, i64 hdraddr, i64 dataaddr) {
   if ((want[1] & ~GetCaps(m, 1)) || (want[0] & ~want[1])) return eperm();
   m->system->capsdropped[0] = ~want[0];
   m->system->capsdropped[1] = ~want[1];
+  if (!(want[1] >> kCapSetgid & 3)) DropHeldRoot(m);
   return 0;
 }
 
@@ -1141,7 +1175,7 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
       }
       return CopyToUserWrite(m, arg2, m->comm, sizeof(m->comm));
     }
-    // Capabilities aren't modelled: keeping them over setuid() is granted and has no effect
+    // Keeping capabilities over setuid(): see BorrowRoot()
     // (setpriv --reuid, which the postgres image starts through, sets it first).
     case PR_SET_KEEPCAPS_LINUX:
       if ((u64)arg2 > 1) return einval();
@@ -2985,6 +3019,22 @@ static i64 SysFtruncate(struct Machine *m, i32 fildes, i64 length) {
   return rc;
 }
 
+static i64 SysFallocate(struct Machine *m, i32 fildes, i32 mode, i64 offset,
+                        i64 length) {
+  i64 rc;
+  struct stat st;
+  if (offset < 0 || length <= 0) return einval();
+  if (length > NUMERIC_MAX(off_t) - offset) return einval();
+  if (CheckFdAccess(m, fildes, true, EBADF) == -1) return -1;
+  if (VfsFstat(fildes, &st) == -1) return -1;
+  if (!S_ISREG(st.st_mode)) return enodev();
+  if (mode == 1) return 0;  // FALLOC_FL_KEEP_SIZE: only advice for the disk
+  if (mode) return enotsup();
+  if (offset + length <= st.st_size) return 0;
+  RESTARTABLE(rc = VfsFtruncate(fildes, offset + length));
+  return rc;
+}
+
 static int XlatFaccessatFlags(int x) {
   int res = 0;
   if (x & AT_EACCESS_LINUX) {
@@ -3758,6 +3808,7 @@ static void ExecveBlink(struct Machine *m, char *prog, char **argv,
                         char **envp) {
   char *execfn;
   sigset_t block;
+  DropHeldRoot(m);
   if (m->system->exec) {
     // it's worth blocking signals on the outside of the if statement
     // since open() during the executable check, might possibly EINTR
@@ -5446,7 +5497,14 @@ static i32 SysSetgroups(struct Machine *m, i32 size, i64 addr) {
   for (i = 0; i < size; ++i) {
     group[i] = Read32(group_linux + (size_t)i * 4);
   }
-  return setgroups(size, group);
+  {
+    int rc;
+    uid_t euid;
+    bool borrowed = BorrowRoot(m, kCapSetgid, &euid);
+    rc = setgroups(size, group);
+    if (borrowed) ReturnRoot(euid);
+    return rc;
+  }
 #else
   return enosys();
 #endif
@@ -5457,7 +5515,37 @@ static i32 SysSetresuid(struct Machine *m,  //
                         u32 effective,      //
                         u32 saved) {
 #ifdef HAVE_SETRESUID
-  return setresuid(real, effective, saved);
+  {
+    int rc;
+    uid_t r, e, s, euid;
+    struct System *sys = m->system;
+    bool borrowed = BorrowRoot(m, kCapSetuid, &euid);
+    if (!borrowed && (sys->heldroot || !sys->keepcaps || euid)) {
+      if (sys->heldroot && saved != -1) {  // without the capability: only ids it already has
+        if (saved != getuid() && saved != euid && saved != sys->heldsaved) return eperm();
+        if ((rc = setresuid(real, effective, -1)) != -1) sys->heldsaved = saved;
+        return rc;
+      }
+      return setresuid(real, effective, saved);
+    }
+    // it can change to anyone
+    if (getresuid(&r, &e, &s) == -1) return -1;
+    if (borrowed) e = euid, s = sys->heldsaved;
+    if (real != -1) r = real;
+    if (effective != -1) e = effective;
+    if (saved != -1) s = saved;
+    if (!r || !e || !s) {  // still root in one of them: nothing to hold
+      if ((rc = setresuid(r, e, s)) != -1) sys->heldroot = false;
+    } else if ((rc = setresuid(r, e, 0)) != -1) {
+      sys->heldsaved = s;
+      if (!borrowed) {
+        sys->heldroot = true;
+        sys->capsdropped[0] = -1;  // kept in the permitted set only, until capset()
+      }
+    }
+    if (rc == -1 && borrowed) ReturnRoot(euid);
+    return rc;
+  }
 #elif defined(HAVE_SETREUID)
   // we're going to assume "saved uids" don't exist if the platform
   // doesn't provide the api for changing them. this lets us ignore
@@ -5476,7 +5564,14 @@ static i32 SysSetresgid(struct Machine *m,  //
                         u32 effective,      //
                         u32 saved) {
 #ifdef HAVE_SETRESGID
-  return setresgid(real, effective, saved);
+  {
+    int rc;
+    uid_t euid;
+    bool borrowed = BorrowRoot(m, kCapSetgid, &euid);
+    rc = setresgid(real, effective, saved);
+    if (borrowed) ReturnRoot(euid);
+    return rc;
+  }
 #elif defined(HAVE_SETREGID)
   // we're going to assume "saved gids" don't exist if the platform
   // doesn't provide the api for changing them. this lets us ignore
@@ -5498,9 +5593,9 @@ static int SysSetreuid(struct Machine *m, u32 real, u32 effective) {
   // ──Quoth the Linux Programmer's Manual § setreuid()
   if (real != -1 || (effective != -1 && effective != getuid())) {
     if (effective == -1) effective = geteuid();
-    return setresuid(real, effective, effective);
+    return SysSetresuid(m, real, effective, effective);
   } else {
-    return setresuid(real, effective, -1);
+    return SysSetresuid(m, real, effective, -1);
   }
 #else
   return SysSetresuid(m, real, effective, -1);
@@ -5511,9 +5606,9 @@ static int SysSetregid(struct Machine *m, u32 real, u32 effective) {
 #ifdef HAVE_SETRESUID
   if (real != -1 || (effective != -1 && effective != getgid())) {
     if (effective == -1) effective = getegid();
-    return setresgid(real, effective, effective);
+    return SysSetresgid(m, real, effective, effective);
   } else {
-    return setresgid(real, effective, -1);
+    return SysSetresgid(m, real, effective, -1);
   }
 #else
   return SysSetresgid(m, real, effective, -1);
@@ -5535,6 +5630,7 @@ static i32 SysGetresuid(struct Machine *m,  //
   }
 #ifdef HAVE_SETRESUID
   if (getresuid(&uid, &euid, &suid) == -1) return -1;
+  if (m->system->heldroot) suid = m->system->heldsaved;
 #else
   uid = getuid();
   euid = geteuid();
@@ -5585,11 +5681,21 @@ static int SysUmask(struct Machine *m, int mask) {
 }
 
 static int SysSetuid(struct Machine *m, int uid) {
+#ifdef HAVE_SETRESUID
+  if (!geteuid() || (GetCaps(m, 0) >> kCapSetuid & 1)) {
+    return SysSetresuid(m, uid, uid, uid);
+  }
+#endif
   return setuid(uid);
 }
 
 static int SysSetgid(struct Machine *m, int gid) {
-  return setgid(gid);
+  int rc;
+  uid_t euid;
+  bool borrowed = BorrowRoot(m, kCapSetgid, &euid);
+  rc = setgid(gid);
+  if (borrowed) ReturnRoot(euid);
+  return rc;
 }
 
 static int SysGetpgid(struct Machine *m, int pid) {
@@ -6231,6 +6337,7 @@ void OpSyscall(P) {
 #ifdef __linux__
     SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
     SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
+    SYSCALL(4, 0x11D, "fallocate", SysFallocate, STRACE_4);
     SYSCALL(2, 0x11B, "timerfd_create", SysTimerfdCreate, STRACE_2);
     SYSCALL(4, 0x11E, "timerfd_settime", SysTimerfdSettime, STRACE_4);
     SYSCALL(2, 0x11F, "timerfd_gettime", SysTimerfdGettime, STRACE_2);

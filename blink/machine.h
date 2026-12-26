@@ -272,6 +272,8 @@ struct System {
   bool isfork;
   bool keepcaps;             // PR_SET_KEEPCAPS
   u64 capsdropped[2];        // capset(): effective, permitted
+  bool heldroot;             // left root with capabilities kept: the host saved uid is 0
+  u32 heldsaved;             // ... and this is the guest's
   _Atomic(u64) sigwaiting;   // signals some thread is in rt_sigtimedwait() for
   _Atomic(u64) sigwaitgot;   // of those, the ones that reached another thread
   bool exited;
