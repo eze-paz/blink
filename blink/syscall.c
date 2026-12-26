@@ -1060,6 +1060,33 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
     case PR_SET_NO_NEW_PRIVS_LINUX:
       return einval();
 #endif
+    case PR_SET_NAME_LINUX: {
+      char name[16];
+      if (CopyFromUserRead(m, name, arg2, sizeof(name)) == -1) return -1;
+      name[15] = 0;
+#ifdef PR_SET_NAME
+      if (m->tid == m->system->pid) prctl(PR_SET_NAME, name, 0, 0, 0);
+#endif
+      memcpy(m->comm, name, sizeof(name));
+      return 0;
+    }
+    case PR_GET_NAME_LINUX: {
+      if (!m->comm[0]) {
+#ifdef PR_GET_NAME
+        prctl(PR_GET_NAME, m->comm, 0, 0, 0);
+#endif
+        m->comm[15] = 0;
+      }
+      return CopyToUserWrite(m, arg2, m->comm, sizeof(m->comm));
+    }
+    // Capabilities aren't modelled: keeping them over setuid() is granted and has no effect
+    // (setpriv --reuid, which the postgres image starts through, sets it first).
+    case PR_SET_KEEPCAPS_LINUX:
+      if ((u64)arg2 > 1) return einval();
+      m->system->keepcaps = arg2;
+      return 0;
+    case PR_GET_KEEPCAPS_LINUX:
+      return m->system->keepcaps;
     case PR_GET_SECCOMP_LINUX:
     case PR_SET_SECCOMP_LINUX:
       // avoid noisy feature check warnings in cosmopolitan
@@ -3945,7 +3972,18 @@ static ssize_t SysGetrandom(struct Machine *m, i64 a, size_t n, int f) {
 
 void OnSignal(int sig, siginfo_t *si, void *uc) {
   SIG_LOGF("OnSignal(%s)", DescribeSignal(UnXlatSignal(sig)));
-  EnqueueSignal(g_machine, UnXlatSignal(sig));
+  int gsig = UnXlatSignal(sig);
+  struct Machine *m = g_machine;
+  if (m && 1 <= gsig && gsig <= 64) {
+    // sent to the process, and the thread the host picked has it blocked while another one
+    // is waiting for it
+    u64 bit = (u64)1 << (gsig - 1);
+    if ((m->sigmask & bit) && (atomic_load(&m->system->sigwaiting) & bit)) {
+      atomic_fetch_or(&m->system->sigwaitgot, bit);
+      return;
+    }
+  }
+  EnqueueSignal(m, gsig);
 }
 
 static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
@@ -4233,6 +4271,82 @@ static int SysSigsuspend(struct Machine *m, i64 maskaddr, i64 sigsetsize) {
 #endif
 }
 
+// rt_sigtimedwait: takes one pending signal of a set the caller has blocked, waiting for it
+// (sigwait: a thread that handles the program's signals; Julia aborted on ENOSYS)
+static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
+                           i64 timeoutaddr, u64 sigsetsize) {
+  u8 word[8];
+  u64 set, got;
+  int sig, rc = -1;
+  struct sigaction sa;
+  struct siginfo_linux si;
+  struct timespec now, tick, deadline = GetMaxTime();
+  if (sigsetsize != 8) return einval();
+  if (CopyFromUserRead(m, word, setaddr, 8) == -1) return -1;
+  set = Read64(word);
+  set &= ~((u64)1 << (SIGKILL_LINUX - 1) | (u64)1 << (SIGSTOP_LINUX - 1));
+  if (timeoutaddr) {
+    if (LoadTimespecR(m, timeoutaddr, &tick) == -1) return -1;
+    deadline = AddTime(GetTime(), tick);
+  }
+  // a signal at its default action would end this process on the host, blocked or not
+  LOCK(&m->system->sig_lock);
+  for (sig = 1; sig <= 64; ++sig) {
+    int syssig;
+    if (!(set >> (sig - 1) & 1)) continue;
+    if (Read64(m->system->hands[sig - 1].handler) != SIG_DFL_LINUX) continue;
+    if (IsBlinkSig(m->system, sig) || (syssig = XlatSignal(sig)) == -1) continue;
+    if (sigaction(syssig, 0, &sa) || sa.sa_handler != SIG_DFL) continue;
+    sigfillset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO;
+    sa.sa_sigaction = OnSignal;
+    sigaction(syssig, &sa, 0);
+  }
+  UNLOCK(&m->system->sig_lock);
+  atomic_fetch_or(&m->system->sigwaiting, set);
+  for (;;) {
+    if ((got = m->signals & set)) {
+      sig = bsf(got) + 1;
+      m->signals &= ~((u64)1 << (sig - 1));
+      rc = sig;
+      break;
+    }
+    if ((got = atomic_load(&m->system->sigwaitgot) & set)) {
+      sig = bsf(got) + 1;
+      if (atomic_fetch_and(&m->system->sigwaitgot, ~((u64)1 << (sig - 1))) >>
+              (sig - 1) & 1) {
+        rc = sig;
+        break;
+      }
+      continue;
+    }
+    if (m->killed || CheckInterrupt(m, false)) {
+      errno = EINTR;
+      break;
+    }
+    now = GetTime();
+    if (CompareTime(now, deadline) >= 0) {
+      errno = EAGAIN;
+      break;
+    }
+    tick = SubtractTime(deadline, now);
+    if (CompareTime(tick, FromMilliseconds(kPollingMs)) > 0) {
+      tick = FromMilliseconds(kPollingMs);
+    }
+    nanosleep(&tick, 0);  // a signal to this thread ends it early
+  }
+  // (another waiter for the same signal puts its bits back on its next call; one missed
+  // meanwhile is only left with the thread the host picked)
+  atomic_fetch_and(&m->system->sigwaiting, ~set);
+  if (rc != -1 && infoaddr) {
+    memset(&si, 0, sizeof(si));
+    Write32(si.signo, rc);
+    Write32(si.code, SI_KERNEL_LINUX);
+    if (CopyToUserWrite(m, infoaddr, &si, sizeof(si)) == -1) return -1;
+  }
+  return rc;
+}
+
 static int SysSigaltstack(struct Machine *m, i64 newaddr, i64 oldaddr) {
   bool isonstack;
   int supported, unsupported;
@@ -4262,13 +4376,8 @@ static int SysSigaltstack(struct Machine *m, i64 newaddr, i64 oldaddr) {
              Read64(ss->size), MINSIGSTKSZ_LINUX);
         return enomem();
       }
-      if (!IsValidMemory(m, Read64(ss->sp), Read64(ss->size),
-                         PROT_READ | PROT_WRITE)) {
-        LOGF("sigaltstack ss_sp=%#" PRIx64 " ss_size=%#" PRIx64
-             " didn't exist with read+write permission",
-             Read64(ss->sp), Read64(ss->size));
-        return -1;
-      }
+      // the range isn't looked at, as on Linux: programs put a guard page they made
+      // PROT_NONE at its bottom (.NET, Julia: EFAULT here stopped both at startup)
     }
   }
   if (oldaddr) {
@@ -5519,6 +5628,7 @@ static i32 SysEpollCreate1(struct Machine *m, i32 flags) {
 
 #ifdef __linux__
 #include <sys/eventfd.h>
+#include <sys/timerfd.h>
 // eventfd/eventfd2: a host eventfd (Go's runtime makes one at start for its netpoller:
 // "runtime: eventfd failed with 38" stopped every Go program)
 static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
@@ -5548,7 +5658,106 @@ static i32 SysEventfd2(struct Machine *m, u32 initval, i32 flags) {
 static i32 SysEventfd(struct Machine *m, u32 initval) {
   return SysEventfd2(m, initval, 0);
 }
+
+// timerfd_*: a host timerfd (GHC's runtime makes one at start for its ticker: every Haskell
+// program stopped with "timerfd_create: Function not implemented")
+static i32 SysTimerfdCreate(struct Machine *m, i32 clock, i32 flags) {
+  int lim, fildes, oflags = 0, sysflags = 0;
+  if (clock != CLOCK_REALTIME_LINUX && clock != CLOCK_MONOTONIC_LINUX &&
+      clock != CLOCK_BOOTTIME_LINUX) {
+    return einval();
+  }
+  if (flags & ~(0x80000 | 0x800)) return einval();
+  if (flags & 0x80000) oflags |= O_CLOEXEC, sysflags |= TFD_CLOEXEC;
+  if (flags & 0x800) oflags |= O_NONBLOCK, sysflags |= TFD_NONBLOCK;
+  if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
+  if ((fildes = timerfd_create(
+           clock == CLOCK_REALTIME_LINUX ? CLOCK_REALTIME : CLOCK_MONOTONIC,
+           sysflags)) != -1) {
+    if (fildes >= lim) {
+      close(fildes);
+      fildes = emfile();
+    } else {
+      LOCK(&m->system->fds.lock);
+      unassert(AddFd(&m->system->fds, fildes, O_RDWR | oflags));
+      UNLOCK(&m->system->fds.lock);
+    }
+  }
+  return fildes;
+}
+
+static i32 StoreItimerspec(struct Machine *m, i64 addr,
+                           const struct itimerspec *it) {
+  struct timespec_linux gt[2];
+  Write64(gt[0].sec, it->it_interval.tv_sec);
+  Write64(gt[0].nsec, it->it_interval.tv_nsec);
+  Write64(gt[1].sec, it->it_value.tv_sec);
+  Write64(gt[1].nsec, it->it_value.tv_nsec);
+  return CopyToUserWrite(m, addr, gt, sizeof(gt));
+}
+
+static i32 SysTimerfdSettime(struct Machine *m, i32 fd, i32 flags, i64 newaddr,
+                             i64 oldaddr) {
+  struct itimerspec it, old;
+  if (flags & ~3) return einval();  // TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET
+  if (LoadTimespecR(m, newaddr, &it.it_interval) == -1) return -1;
+  if (LoadTimespecR(m, newaddr + 16, &it.it_value) == -1) return -1;
+  if (timerfd_settime(fd, flags & 1 ? TFD_TIMER_ABSTIME : 0, &it, &old) == -1) {
+    return -1;
+  }
+  return oldaddr ? StoreItimerspec(m, oldaddr, &old) : 0;
+}
+
+static i32 SysTimerfdGettime(struct Machine *m, i32 fd, i64 addr) {
+  struct itimerspec it;
+  if (timerfd_gettime(fd, &it) == -1) return -1;
+  return StoreItimerspec(m, addr, &it);
+}
 #endif
+
+static i32 SysGetcpu(struct Machine *m, i64 cpuaddr, i64 nodeaddr) {
+  u8 word[4];
+  // threads aren't pinned and the host doesn't say where one runs: the first cpu it may use
+  Write32(word, 0);
+  if (cpuaddr && CopyToUserWrite(m, cpuaddr, word, 4) == -1) return -1;
+  if (nodeaddr && CopyToUserWrite(m, nodeaddr, word, 4) == -1) return -1;
+  return 0;
+}
+
+// membarrier: every other thread of the process passes a full barrier before this returns
+// (.NET suspends threads with it, and won't start without it or mlock). A thread's stores
+// are plain host stores, which the host makes visible on its own; the trip through the
+// kernel worker is far longer than any store buffer holds them.
+static i32 SysMembarrier(struct Machine *m, i32 cmd, i32 flags) {
+  if (flags) return einval();
+  switch (cmd) {
+    case 0:  // MEMBARRIER_CMD_QUERY
+      return 1 | 2 | 4 | 8 | 16;
+    case 1:   // GLOBAL
+    case 2:   // GLOBAL_EXPEDITED
+    case 8:   // PRIVATE_EXPEDITED
+      atomic_thread_fence(memory_order_seq_cst);
+      sched_yield();
+      atomic_thread_fence(memory_order_seq_cst);
+      return 0;
+    case 4:   // REGISTER_GLOBAL_EXPEDITED
+    case 16:  // REGISTER_PRIVATE_EXPEDITED
+      return 0;
+    default:
+      return einval();
+  }
+}
+
+// mlock and friends: guest memory is never swapped out
+static i32 SysMlock(struct Machine *m, i64 addr, u64 len) {
+  if (!IsValidAddrSize(addr & -4096, ROUNDUP(len + (addr & 4095), 4096))) {
+    return len ? enomem() : 0;
+  }
+  return 0;
+}
+static i32 SysMlockall(struct Machine *m) {
+  return 0;
+}
 
 static i32 SysEpollCreate(struct Machine *m, i32 size) {
   if (size <= 0) return einval();
@@ -5827,6 +6036,7 @@ void OpSyscall(P) {
     SYSCALL(2, 0x072, "setregid", SysSetregid, STRACE_SETREGID);
     SYSCALL(2, 0x082, "rt_sigsuspend", SysSigsuspend, STRACE_SIGSUSPEND);
     SYSCALL(2, 0x083, "sigaltstack", SysSigaltstack, STRACE_2);
+    SYSCALL(4, 0x080, "rt_sigtimedwait", SysSigtimedwait, STRACE_4);
     SYSCALL(3, 0x085, "mknod", SysMknod, STRACE_3);
     SYSCALL(2, 0x09E, "arch_prctl", SysArchPrctl, STRACE_2);
     SYSCALL(2, 0x0A0, "setrlimit", SysSetrlimit, STRACE_SETRLIMIT);
@@ -5946,7 +6156,16 @@ void OpSyscall(P) {
 #ifdef __linux__
     SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
     SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
+    SYSCALL(2, 0x11B, "timerfd_create", SysTimerfdCreate, STRACE_2);
+    SYSCALL(4, 0x11E, "timerfd_settime", SysTimerfdSettime, STRACE_4);
+    SYSCALL(2, 0x11F, "timerfd_gettime", SysTimerfdGettime, STRACE_2);
 #endif
+    SYSCALL(2, 0x135, "getcpu", SysGetcpu, STRACE_2);
+    SYSCALL(2, 0x144, "membarrier", SysMembarrier, STRACE_2);
+    SYSCALL(2, 0x095, "mlock", SysMlock, STRACE_2);
+    SYSCALL(2, 0x096, "munlock", SysMlock, STRACE_2);
+    SYSCALL(1, 0x097, "mlockall", SysMlockall, STRACE_1);
+    SYSCALL(0, 0x098, "munlockall", SysMlockall, STRACE_0);
     SYSCALL(4, 0x0E9, "epoll_ctl", SysEpollCtl, STRACE_4);
     SYSCALL(4, 0x0E8, "epoll_wait", SysEpollWait, STRACE_4);
     SYSCALL(6, 0x119, "epoll_pwait", SysEpollPwait, STRACE_6);

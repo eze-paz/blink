@@ -749,6 +749,23 @@ static bool IsApeBinary(const char *path) {
 char *g_guest_cmdline;
 size_t g_guest_cmdline_len;
 
+// The vsyscall page every x86-64 Linux process has at the top of its addresses: three entry
+// points that do a system call and return. Old static programs use it, and Java's getcpu
+// fallback calls it by its address (SIGSEGV at 0xffffffffff600800).
+static void MapVsyscall(struct Machine *m) {
+  u8 code[9] = {0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3, 0xCC};  // mov $nr,%eax; syscall; ret
+  static const int nr[3] = {0x060, 0x0C9, 0x135};  // gettimeofday, time, getcpu
+  i64 page = (i64)0xffffffffff600000;
+  int i;
+  if (HasLinearMapping()) return;  // no host address up there
+  if (ReserveVirtual(m->system, page, 4096, PAGE_U | PAGE_RW, -1, 0, 0, 0) == -1) return;
+  for (i = 0; i < 3; ++i) {
+    Write32(code + 1, nr[i]);
+    if (CopyToUser(m, page + i * 1024, code, sizeof(code)) == -1) return;
+  }
+  ProtectVirtual(m->system, page, 4096, PROT_READ | PROT_EXEC, false);
+}
+
 void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
                  char **vars, const char *biosprog) {
   int fd;
@@ -871,6 +888,7 @@ error: unsupported executable; we need:\n\
       exit(EXIT_FAILURE_EXEC_FAILED);
     }
     m->system->loaded = true;  // in case rwx stack is smc write-protected :'(
+    MapVsyscall(m);
     LoadArgv(m, execfn, prog, args, vars, elf->rng);
     {
       size_t i, n = 0;

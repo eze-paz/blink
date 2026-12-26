@@ -270,6 +270,9 @@ struct System {
   struct XedMachineMode mode;
   bool dlab;
   bool isfork;
+  bool keepcaps;             // PR_SET_KEEPCAPS
+  _Atomic(u64) sigwaiting;   // signals some thread is in rt_sigtimedwait() for
+  _Atomic(u64) sigwaitgot;   // of those, the ones that reached another thread
   bool exited;
   bool loaded;
   bool iscosmo;
@@ -447,6 +450,7 @@ struct Machine {               //
   struct MachineTlb tlb[BLINK_TLB_ENTRIES];  // power of 2
   sigjmp_buf onhalt;                     //
   struct sigaltstack_linux sigaltstack;  //
+  char comm[16];                         // PR_SET_NAME
   i64 robust_list;                       //
   i64 ctid;                              //
   int tid;                               //

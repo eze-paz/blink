@@ -700,6 +700,7 @@
 #define IP_RECVTTL_LINUX           12
 #define IP_MTU_LINUX               14
 #define IPV6_RECVERR_LINUX         25
+#define IPV6_V6ONLY_LINUX          26
 #define TCP_NODELAY_LINUX          1
 #define TCP_MAXSEG_LINUX           2
 #define TCP_CORK_LINUX             3
@@ -828,6 +829,10 @@
 #define CLOCK_BOOTTIME_ALARM_LINUX     9
 #define CLOCK_TAI_LINUX                11
 
+#define PR_GET_KEEPCAPS_LINUX     7
+#define PR_SET_KEEPCAPS_LINUX     8
+#define PR_SET_NAME_LINUX         15
+#define PR_GET_NAME_LINUX         16
 #define PR_GET_SECCOMP_LINUX      21
 #define PR_SET_SECCOMP_LINUX      22
 #define PR_CAPBSET_READ_LINUX     23

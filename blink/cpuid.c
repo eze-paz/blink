@@ -105,7 +105,7 @@ void OpCpuid(P) {
       ax = 7;
       goto vendor;
     case 0x80000000:
-      ax = 0x80000001;
+      ax = 0x80000008;
     vendor:
       // glibc binaries won't run unless we report blink as a
       // modern linux kernel on top of genuine intel hardware
@@ -129,6 +129,10 @@ void OpCpuid(P) {
       dx = Read32((const u8 *)ARCH_NAME + 8);
       break;
     case 1:
+      // Family 6, model 0x2c (Westmere, the first with SSE4.2 and PCLMULQDQ). OpenCV takes no
+      // feature bit from a family below 6: it aborted with "SSE2 - NOT AVAILABLE".
+      ax = 0x000206c2;
+      bx = 1 << 16 | 8 << 8;  // one logical cpu per package; clflush line: 8 * 8 bytes
       cx |= 1 << 0;    // sse3
       cx |= 1 << 1;    // pclmulqdq
       cx |= 1 << 9;    // ssse3
@@ -187,6 +191,23 @@ void OpCpuid(P) {
       dx |= 1 << 24;    // fxsave
       dx |= 1 << 27;    // rdtscp
       dx |= 1 << 29;    // long
+      break;
+    case 0x80000002:
+    case 0x80000003:
+    case 0x80000004: {
+      static const char kBrand[48] = "Blink Virtual CPU";
+      const u8 *p = (const u8 *)kBrand + (Get32(m->ax) - 0x80000002) * 16;
+      ax = Read32(p);
+      bx = Read32(p + 4);
+      cx = Read32(p + 8);
+      dx = Read32(p + 12);
+      break;
+    }
+    case 0x80000006:
+      cx = 256 << 16 | 6 << 12 | 64;  // level 2: 256 KB, 8-way, 64-byte lines (as leaf 4)
+      break;
+    case 0x80000008:
+      ax = 48 << 8 | 40;  // address bits: virtual, physical
       break;
     case 0x80000007:
       dx |= 1 << 8;  // invtsc

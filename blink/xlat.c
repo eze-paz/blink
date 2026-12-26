@@ -660,6 +660,9 @@ int XlatSocketOptname(int level, int optname) {
       break;
     case SOL_IPV6_LINUX:
       switch (optname) {
+#ifdef IPV6_V6ONLY
+        XLAT(IPV6_V6ONLY_LINUX, IPV6_V6ONLY);
+#endif
 #ifdef IPV6_RECVERR
         XLAT(IPV6_RECVERR_LINUX, IPV6_RECVERR);
 #endif
