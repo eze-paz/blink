@@ -5755,7 +5755,10 @@ static i32 SysMlock(struct Machine *m, i64 addr, u64 len) {
   }
   return 0;
 }
-static i32 SysMlockall(struct Machine *m) {
+static i32 SysMlockall(struct Machine *m, i32 flags) {
+  return !flags || (flags & ~7) ? einval() : 0;
+}
+static i32 SysMunlockall(struct Machine *m) {
   return 0;
 }
 
@@ -6165,7 +6168,7 @@ void OpSyscall(P) {
     SYSCALL(2, 0x095, "mlock", SysMlock, STRACE_2);
     SYSCALL(2, 0x096, "munlock", SysMlock, STRACE_2);
     SYSCALL(1, 0x097, "mlockall", SysMlockall, STRACE_1);
-    SYSCALL(0, 0x098, "munlockall", SysMlockall, STRACE_0);
+    SYSCALL(0, 0x098, "munlockall", SysMunlockall, STRACE_0);
     SYSCALL(4, 0x0E9, "epoll_ctl", SysEpollCtl, STRACE_4);
     SYSCALL(4, 0x0E8, "epoll_wait", SysEpollWait, STRACE_4);
     SYSCALL(6, 0x119, "epoll_pwait", SysEpollPwait, STRACE_6);
