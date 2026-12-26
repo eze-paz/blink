@@ -5563,7 +5563,7 @@ static i32 SysSetresgid(struct Machine *m,  //
                         u32 real,           //
                         u32 effective,      //
                         u32 saved) {
-#ifdef HAVE_SETRESGID
+#if defined(HAVE_SETRESGID) || defined(HAVE_SETRESUID)
   {
     int rc;
     uid_t euid;
