@@ -2834,7 +2834,7 @@ static i64 SysPwritev(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
 // output is asked for room first, and a pipe gets no more than it then surely takes (PIPE_BUF).
 static i64 SysSplice(struct Machine *m, i32 in_fd, i64 inoffaddr, i32 out_fd,
                      i64 outoffaddr, u64 count, i32 flags) {
-  u8 buf[16384];
+  u8 buf[8192];
   u8 *inoff = 0, *outoff = 0;
   ssize_t got, wrote, done;
   struct stat in, out;
