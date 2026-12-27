@@ -7,10 +7,12 @@
 
 #include "blink/bitscan.h"
 #include "blink/builtin.h"
+#include "blink/bus.h"
 #include "blink/endian.h"
 #include "blink/flags.h"
 #include "blink/fround.h"
 #include "blink/machine.h"
+#include "blink/macros.h"
 #include "blink/modrm.h"
 #include "blink/pun.h"
 #include "blink/rde.h"
