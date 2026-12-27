@@ -1069,8 +1069,8 @@ static u64 AluBsf(u64 x, struct Machine *m) {
   return x ? bsf(x) : 0;
 }
 
-static u64 AluTzcnt(u64 x, struct Machine *m, int bits) {
-  u64 r = x ? bsr(x) : bits;
+static u64 AluTzcnt(u64 x, struct Machine *m, int bits) {  // (lzcnt; the other is tzcnt)
+  u64 r = x ? bits - 1 - bsr(x) : bits;
   m->flags = SetFlag(m->flags, FLAGS_CF, !x);
   m->flags = SetFlag(m->flags, FLAGS_ZF, !r);
   return r;
@@ -1234,7 +1234,7 @@ static void OpDoubleShift(P) {
                      Opcode(rde) & 1 ? m->cl : uimm0, Opcode(rde) & 8));
 }
 
-static void OpFxsave(P) {
+void OpFxsave(P) {
   i64 v;
   u8 buf[32];
   memset(buf, 0, 32);
@@ -1265,7 +1265,7 @@ static void OpFxsave(P) {
   SetWriteAddr(m, v, 416);
 }
 
-static void OpFxrstor(P) {
+void OpFxrstor(P) {
   i64 v;
   u8 buf[32];
   v = ComputeAddress(A);
@@ -1289,9 +1289,6 @@ static void OpFxrstor(P) {
   m->fpu.ip = Load32(buf + 8);
 #endif
   m->mxcsr = Load32(buf + 24);
-}
-
-static void OpXsave(P) {
 }
 
 static void OpLdmxcsr(P) {
@@ -1378,7 +1375,11 @@ static void Op1ae(P) {
       }
       break;
     case 5:
-      OpLfence(A);
+      if (ismem) {
+        OpXrstor(A);
+      } else {
+        OpLfence(A);
+      }
       break;
     case 6:
       OpMfence(A);
@@ -1547,6 +1548,9 @@ static void OpEmms(P) {
 #define Op2f6  OpUd
 #define OpShx  OpUd
 #define OpRorx OpUd
+#define OpAndn OpUd
+#define OpBls  OpUd
+#define OpAvx  OpUd
 #endif
 
 #ifdef DISABLE_BCD
@@ -2115,12 +2119,16 @@ nexgen32e_f GetOp(long op) {
         return OpSse4Imm;
       XLAT(0x2f0, Op2f01);
       XLAT(0x2f1, Op2f01);
+      XLAT(0x2f2, OpAndn);
+      XLAT(0x2f3, OpBls);
       XLAT(0x2f5, Op2f5);
       XLAT(0x2f6, Op2f6);
       XLAT(0x2f7, OpShx);
       XLAT(0x30f, OpSsePalignr);
       XLAT(0x344, OpSsePclmulqdq);
       XLAT(0x3f0, OpRorx);
+      case 0x500 ... 0x7ff:
+        return OpAvx;
       default:
         return OpUd;
     }

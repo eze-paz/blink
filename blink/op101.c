@@ -154,6 +154,12 @@ static void Lmsw(P) {
 void Op101(P) {
   bool ismem;
   ismem = !IsModrmRegister(rde);
+#ifndef DISABLE_BMI2
+  if (Modrm(rde) == 0320) {
+    OpXgetbv(A);
+    return;
+  }
+#endif
   switch (ModrmReg(rde)) {
 #ifndef DISABLE_METAL
     case 0:

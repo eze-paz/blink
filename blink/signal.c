@@ -43,6 +43,11 @@ struct SignalFrame {
   struct siginfo_linux si;
   struct ucontext_linux uc;
   struct fpstate_linux fp;
+  u8 xstate_bv[8];  // the xsave header
+  u8 pad_[56];
+  u8 ymmh[16][16];
+  u8 magic2[4];
+  u8 pad2_[12];
 };
 
 bool IsSignalIgnoredByDefault(int sig) {
@@ -125,6 +130,14 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
   memcpy(sf.fp.xmm, m->xmm, sizeof(sf.fp.xmm));
   Write32(sf.fp.mxcsr, m->mxcsr);
   Write32(sf.fp.mxcr_mask, 0xffff);
+  memcpy(sf.ymmh, m->ymmh, sizeof(sf.ymmh));
+  Write64(sf.xstate_bv, 7);
+  Write32(sf.fp.padding_ + 48, 0x46505853);  // FP_XSTATE_MAGIC1
+  Write32(sf.fp.padding_ + 52, 836);         // extended size
+  Write64(sf.fp.padding_ + 56, 7);           // x87, sse, avx
+  Write32(sf.fp.padding_ + 64, 832);         // xstate size
+  Write32(sf.magic2, 0x46505845);            // FP_XSTATE_MAGIC2
+  Write64(sf.uc.uc__flags, 1);               // UC_FP_XSTATE
   // set the thread signal mask to the one specified by the signal
   // handler. by default, the signal being delivered will be added
   // within the mask unless the guest program specifies SA_NODEFER
@@ -227,6 +240,7 @@ void SigRestore(struct Machine *m) {
   }
 #endif
   memcpy(m->xmm, sf.fp.xmm, sizeof(sf.fp.xmm));
+  memcpy(m->ymmh, sf.ymmh, sizeof(sf.ymmh));
   m->mxcsr = Read32(sf.fp.mxcsr) & 0xffff;
   m->restored = true;
   atomic_store_explicit(&m->attention, true, memory_order_release);

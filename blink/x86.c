@@ -443,7 +443,8 @@ static int xed_vex_c4_scanner(struct XedDecodedInst *x, int *imm_width,
     ymm = !!(b2 & 4);
     xed_set_vex_prefix(x, b2 & 3);
     map = b1 & 31;
-    if ((b1 & 3) == XED_ILD_MAP3) {
+    if (map < XED_ILD_MAP1 || map > XED_ILD_MAP3) return XED_ERROR_BAD_MAP;
+    if (map == XED_ILD_MAP3) {
       *imm_width = xed_bytes2bits(1);
     }
     x->op.rde |= (u64)vrex << 63 | rexx << 17 | rexb << 15 | rexb << 10 |
@@ -474,7 +475,7 @@ static int xed_vex_c5_scanner(struct XedDecodedInst *x, int *vexvalid) {
     // rex.r:         1-bit
     b = x->bytes[length];
     rexr = !(b & 128);
-    vrex = !!(b & 64);
+    vrex = !(b & 64);  // inverted, as in the three byte form (walios)
     vexdest210 = (~b >> 3) & 7;
     ymm = (b >> 2) & 1;
     xed_set_vex_prefix(x, b & 3);
@@ -721,6 +722,22 @@ static int xed_imm_scanner(struct XedDecodedInst *x, int imm_width) {
   }
 }
 
+// walios: AVX gets opcode maps of its own, but for what works on general registers
+static void xed_set_vex_map(struct XedDecodedInst *x) {
+  switch (Mopcode(x->op.rde)) {
+    case 0x2F2:  // andn
+    case 0x2F3:  // blsr, blsmsk, blsi
+    case 0x2F5:  // bzhi, pdep, pext
+    case 0x2F6:  // mulx
+    case 0x2F7:  // bextr, shlx, shrx, sarx
+    case 0x3F0:  // rorx
+      break;
+    default:
+      x->op.rde += (u64)XED_VEX_MAP << 48;
+      break;
+  }
+}
+
 static int xed_decode_instruction_length(struct XedDecodedInst *x) {
   int e;
   int has_sib = 0;
@@ -735,7 +752,9 @@ static int xed_decode_instruction_length(struct XedDecodedInst *x) {
   if ((e = xed_modrm_scanner(x, &disp_width, &has_sib))) return e;
   if (has_sib && (e = xed_sib_scanner(x, &disp_width))) return e;
   if ((e = xed_disp_scanner(x, disp_width))) return e;
-  return xed_imm_scanner(x, imm_width);
+  if ((e = xed_imm_scanner(x, imm_width))) return e;
+  if (vexvalid) xed_set_vex_map(x);
+  return XED_ERROR_NONE;
 }
 
 /**

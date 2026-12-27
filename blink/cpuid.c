@@ -102,7 +102,7 @@ void OpCpuid(P) {
   ax = bx = cx = dx = 0;
   switch (Get32(m->ax)) {
     case 0:
-      ax = 7;
+      ax = 13;
       goto vendor;
     case 0x80000000:
       ax = 0x80000008;
@@ -152,6 +152,14 @@ void OpCpuid(P) {
       dx |= 1 << 26;   // sse2
       cx |= 1 << 19;   // sse4.1
       cx |= 1 << 20;   // sse4.2
+#ifndef DISABLE_BMI2
+      cx |= 1 << 12;   // fma
+      cx |= 1 << 22;   // movbe
+      cx |= 1 << 26;   // xsave
+      cx |= 1 << 27;   // osxsave
+      cx |= 1 << 28;   // avx
+      cx |= 1 << 29;   // f16c
+#endif
 #ifndef DISABLE_X87
       dx |= 1 << 0;  // fpu
 #endif
@@ -170,6 +178,8 @@ void OpCpuid(P) {
           bx |= 1 << 18;  // rdseed
           cx |= 1 << 22;  // rdpid
 #ifndef DISABLE_BMI2
+          bx |= 1 << 3;   // bmi1
+          bx |= 1 << 5;   // avx2
           bx |= 1 << 8;   // bmi2
           bx |= 1 << 19;  // adx
 #endif
@@ -181,6 +191,7 @@ void OpCpuid(P) {
     case 0x80000001:
       jit = !IsJitDisabled(&m->system->jit);
       cx |= 1 << 0;     // lahf
+      cx |= 1 << 5;     // lzcnt
       cx |= jit << 31;  // jit
       dx |= 1 << 0;     // fpu
       dx |= 1 << 8;     // cmpxchg8b
@@ -250,6 +261,22 @@ void OpCpuid(P) {
           break;
       }
       break;
+#ifndef DISABLE_BMI2
+    case 13:  // xsave: x87, sse, avx
+      switch (Get32(m->cx)) {
+        case 0:
+          ax = 7;
+          bx = cx = 832;
+          break;
+        case 2:
+          ax = 256;
+          bx = 576;
+          break;
+        default:
+          break;
+      }
+      break;
+#endif
     case 6:  // thermal and power management leaf
       ax = 0x00000077;
       bx = 0x00000002;

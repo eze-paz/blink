@@ -65,9 +65,27 @@ static void OpCrc32(P) {
                    1 << RegLog2(rde)));
 }
 
+static void OpMovbe(P) {
+  u8 *p, *r = RegRexrReg(m, rde);
+  int i, n = Rexw(rde) ? 8 : Osz(rde) ? 2 : 4;
+  u64 x = 0;
+  if (Opcode(rde) & 1) {
+    p = ComputeReserveAddressWrite(A, n);
+    for (i = 0; i < n; ++i) p[i] = r[n - 1 - i];
+  } else {
+    p = ComputeReserveAddressRead(A, n);
+    for (i = 0; i < n; ++i) x = x << 8 | p[i];
+    if (n == 2) {
+      Put16(r, x);
+    } else {
+      Put64(r, x);
+    }
+  }
+}
+
 void Op2f01(P) {
-  if (!Rep(rde) && !Osz(rde)) {
-    OpUdImpl(m);  // TODO: movbe
+  if (!Rep(rde) && !IsModrmRegister(rde)) {
+    OpMovbe(A);
   } else if (Rep(rde) == 2) {  // 66 F2: crc32 of a word
     OpCrc32(A);
   } else {

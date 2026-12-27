@@ -199,10 +199,8 @@ void OpShx(P) {
     OpShrx(A);
   } else if (Rep(rde) == 3) {
     OpSarx(A);
-#ifndef TINY
   } else {
-    OpUdImpl(m);
-#endif
+    OpBextr(A);
   }
 }
 

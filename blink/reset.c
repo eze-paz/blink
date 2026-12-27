@@ -29,7 +29,7 @@
 #define LDBL 3
 #define RINT 0
 
-static void ResetFpu(struct Machine *m) {
+void ResetFpu(struct Machine *m) {
 #ifndef DISABLE_X87
   long i;
   for (i = 0; i < 8; ++i) {
@@ -85,6 +85,7 @@ static void ResetSse(struct Machine *m) {
   //         0b00000000000000000001111110000000
   m->mxcsr = 0x1f80;
   memset(m->xmm, 0, sizeof(m->xmm));
+  memset(m->ymmh, 0, sizeof(m->ymmh));
 }
 
 void ResetCpu(struct Machine *m) {

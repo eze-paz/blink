@@ -255,7 +255,7 @@ struct Elf {
 };
 
 struct OpCache {
-  u8 stash[16];   // for memory ops that overlap page
+  _Alignas(16) u8 stash[32];   // for memory ops that overlap page
   u64 codevirt;   // current rip page in guest memory
   u8 *codehost;   // current rip page in host memory
   u32 stashsize;  // for writes that overlap page
@@ -474,6 +474,7 @@ struct Machine {               //
 #ifdef BLINK_BLOCKCACHE
   struct BlockCache *bcache;             // decoded straight-line runs (walios)
 #endif
+  _Alignas(16) u8 ymmh[16][16];  // high halves of the ymm registers (walios)
 };  //
 
 extern _Thread_local siginfo_t g_siginfo;
@@ -813,6 +814,16 @@ void AdvanceIp(struct Machine *, long);
 void SkewIp(struct Machine *, long, long);
 
 void Op2f01(P);
+void OpAvx(P);
+void OpAndn(P);
+void OpBls(P);
+void OpBextr(P);
+void OpXsave(P);
+void OpXrstor(P);
+void OpXgetbv(P);
+void OpFxsave(P);
+void OpFxrstor(P);
+void ResetFpu(struct Machine *);
 void OpTest(P);
 void OpAlui(P);
 void LoadAluArgs(P);

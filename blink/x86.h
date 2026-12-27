@@ -29,6 +29,9 @@
 #define XED_ILD_MAP6    6
 #define XED_ILD_BAD_MAP 7
 
+// walios: VEX maps 1, 2 and 3 (AVX) are given out as 5, 6 and 7 (avx.c)
+#define XED_VEX_MAP 4
+
 #define XED_GEN_MODE_REAL      0
 #define XED_GEN_MODE_PROTECTED 1
 #define XED_GEN_MODE_V86       2  // unimplemented

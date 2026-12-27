@@ -200,6 +200,15 @@ int GetFlagClobbers(u64 rde) {
     case 0x03F:  // aas
     case 0x0D5:  // aad
     case 0x217:  // ptest
+    case 0x52E:  // vucomiss
+    case 0x52F:  // vcomiss
+    case 0x60E:  // vtestps
+    case 0x60F:  // vtestpd
+    case 0x617:  // vptest
+    case 0x760:  // vpcmpestrm
+    case 0x761:  // vpcmpestri
+    case 0x762:  // vpcmpistrm
+    case 0x763:  // vpcmpistri
     case 0x360:  // pcmpestrm
     case 0x361:  // pcmpestri
     case 0x362:  // pcmpistrm
@@ -280,6 +289,11 @@ int GetFlagClobbers(u64 rde) {
       } else {
         return 0;
       }
+    case 0x2f2:  // andn
+    case 0x2f3:  // blsr, blsmsk, blsi
+      return CF | ZF | SF | OF | AF | PF;
+    case 0x2f7:
+      return Osz(rde) || Rep(rde) ? 0 : CF | ZF | SF | OF | AF | PF;  // bextr
     case 0x2f5:
       if (Rep(rde)) {
         return 0;  // pdep, pext
