@@ -685,6 +685,31 @@ static bool Effects(const struct XedDecodedInst *x, struct Eff *f) {
     MEMOP(16, false);
     return true;
   }
+  if (op >= 0x500) {  // AVX: what Vex() translates
+    s = Ymm(rde) ? 32 : 16;
+    switch (op) {
+      case 0x510: case 0x511:
+        MEMOP(rep == 2 ? 8 : rep == 3 ? 4 : s, op == 0x511);
+        break;
+      case 0x528: case 0x56F: case 0x554 ... 0x557: case 0x5DB: case 0x5DF: case 0x5EB: case 0x5EF:
+        MEMOP(s, false);
+        break;
+      case 0x529: case 0x52B: case 0x57F: case 0x5E7:
+        MEMOP(s, true);
+        break;
+      case 0x577:
+        return true;
+      case 0x550: case 0x5D7:
+        WREG(8);
+        return true;
+      default:
+        if (op > 0x5FE || !VBinary(op - 0x400)) return false;
+        MEMOP(s, false);
+        break;
+    }
+    f->wr = 0;
+    return true;
+  }
   switch (op) {
     case 0x050 ... 0x057:
       f->base = 4, f->disp = -8, f->size = 8, f->write = true, f->areg = 4, f->adj = -8;
@@ -1819,6 +1844,223 @@ static int SseV(struct Em *e, unsigned op) {
     default:
       return -1;
   }
+}
+
+// ---- AVX (opcode maps 5 to 7, see avx.c) ----
+//
+// The moves, logic and integer arithmetic compilers and libc use all the time, and plain float
+// arithmetic; the rest is left to the handler. The two halves of a ymm register are independent
+// for all of these, so each is done on its own: low ones first.
+
+#define kOffHalf(r, h) \
+  ((h) ? offsetof(struct Machine, ymmh) + 16 * (r) : kOffXmm(r))
+
+static void VexReg(struct Em *e, unsigned r, unsigned h) {
+  GetM(e), VMem(e, 0x00, kOffHalf(r, h));
+}
+static void VexRm(struct Em *e, unsigned h) {
+  if (IsModrmRegister(e->rde)) {
+    VexReg(e, RexbRm(e->rde), h);
+  } else {
+    HostAddr(e, false), VMem(e, 0x00, h * 16);
+  }
+}
+static void VexZeroHigh(struct Em *e, unsigned r) {
+  GetM(e), VZero(e), VMem(e, 0x0b, kOffHalf(r, 1));
+}
+static void VConst(struct Em *e, u8 byte) {
+  u8 b[16];
+  memset(b, byte, 16);
+  VOp(e, 0x0c);
+  WBytes(e->c, b, 16);
+}
+
+static bool Vex(struct Em *e, unsigned op) {
+  u64 rde = e->rde;
+  unsigned r = RexrReg(rde), v = Vreg(rde), x = RexbRm(rde), sel = Rep(rde) | Osz(rde);
+  unsigned h, i, k, j, n = Ymm(rde) ? 2 : 1, imm = e->uimm0 & 255;
+  bool mem = !IsModrmRegister(rde), store = false, align = false;
+  u32 sub;
+  u8 lanes[16];
+  if (!NEWOPS || !IsSse(rde)) return false;
+  switch (op) {
+    case 0x529: case 0x52B: case 0x5E7:  // vmovaps, vmovntps, vmovntdq
+      store = true;
+      // fallthrough
+    case 0x528:
+      if (Rep(rde)) return false;
+      align = true;
+      goto move;
+    case 0x57F:  // vmovdqa (66), vmovdqu (f3)
+      store = true;
+      // fallthrough
+    case 0x56F:
+      if (sel != 1 && sel != 3) return false;
+      align = sel == 1;
+      goto move;
+    case 0x511:
+      store = true;
+      // fallthrough
+    case 0x510:
+      if (!Rep(rde)) goto move;
+      if (!mem) return false;
+      k = Rep(rde) == 2 ? 8 : 4;  // vmovsd, vmovss: memory
+      Guard(e, k, store, false, false);
+      if (store) {
+        HostAddr(e, true);
+        GetM(e), Mem(e, k == 8 ? 0x29 : 0x28, 0, kOffXmm(r));
+        Mem(e, k == 8 ? 0x37 : 0x36, 0, 0);
+      } else {
+        GetM(e), HostAddr(e, false);
+        VMem(e, k == 8 ? 0x5d : 0x5c, 0);  // v128.load64_zero, load32_zero
+        VMem(e, 0x0b, kOffXmm(r));
+        VexZeroHigh(e, r);
+      }
+      GuardElse(e, store);
+      return true;
+    case 0x5F0:  // vlddqu
+      if (sel != 2) return false;
+    move:
+      // (Guard asks for 16-byte alignment only: one that a 32-byte move would fault for on x86 is
+      // let through)
+      Guard(e, n * 16, store, align, false);
+      for (h = 0; h < n; ++h) {
+        if (!store) {
+          GetM(e), VexRm(e, h), VMem(e, 0x0b, kOffHalf(r, h));
+        } else if (mem) {
+          HostAddr(e, true), VexReg(e, r, h), VMem(e, 0x0b, h * 16);
+        } else {
+          GetM(e), VexReg(e, r, h), VMem(e, 0x0b, kOffHalf(x, h));
+        }
+      }
+      if (n == 1 && !(store && mem)) VexZeroHigh(e, store ? x : r);
+      GuardElse(e, store);
+      return true;
+    case 0x577:  // vzeroupper
+      if (n == 2) return false;
+      for (i = 0; i < 16; ++i) VexZeroHigh(e, i);
+      return true;
+    case 0x5D7:  // vpmovmskb
+    case 0x550:  // vmovmskps, vmovmskpd
+      if (mem || Rep(rde) || (op == 0x5D7 && !Osz(rde))) return false;
+      sub = op == 0x5D7 ? 0x64 : Osz(rde) ? 0xc4 : 0xa4;
+      VexReg(e, x, 0), VOp(e, sub);
+      if (n == 2) {
+        VexReg(e, x, 1), VOp(e, sub);
+        I32(e, op == 0x5D7 ? 16 : Osz(rde) ? 2 : 4), Op(e, 0x74), Op(e, 0x72);
+      }
+      Op(e, 0xad);
+      Set(e, L_Z);
+      StoreRegFrom(e, r, L_Z);
+      return true;
+    case 0x558: case 0x559: case 0x55C: case 0x55E:  // vadd, vmul, vsub, vdiv
+      j = op == 0x558 ? 0 : op == 0x55C ? 1 : op == 0x559 ? 2 : 3;
+      if (!Rep(rde)) {
+        Guard(e, n * 16, false, false, true);
+        for (h = 0; h < n; ++h) {
+          GetM(e), VexReg(e, v, h), VexRm(e, h);
+          VOp(e, (Osz(rde) ? 0xf0 : 0xe4) + j);
+          VMem(e, 0x0b, kOffHalf(r, h));
+        }
+        if (n == 1) VexZeroHigh(e, r);
+      } else {
+        k = Rep(rde) == 2 ? 8 : 4;
+        Guard(e, k, false, false, true);
+        GetM(e);
+        GetM(e), Mem(e, k == 8 ? 0x2b : 0x2a, 0, kOffXmm(v));
+        if (mem) {
+          HostAddr(e, false), Mem(e, k == 8 ? 0x2b : 0x2a, 0, 0);
+        } else {
+          GetM(e), Mem(e, k == 8 ? 0x2b : 0x2a, 0, kOffXmm(x));
+        }
+        Op(e, (k == 8 ? 0xa0 : 0x92) + j);
+        Mem(e, k == 8 ? 0x39 : 0x38, 0, kOffXmm(r));
+        if (r != v) {
+          if (k == 4) {
+            GetM(e), GetM(e), Mem(e, 0x28, 0, kOffXmm(v) + 4), Mem(e, 0x36, 0, kOffXmm(r) + 4);
+          }
+          GetM(e), GetM(e), Mem(e, 0x29, 0, kOffXmm(v) + 8), Mem(e, 0x37, 0, kOffXmm(r) + 8);
+        }
+        VexZeroHigh(e, r);
+      }
+      GuardElse(e, false);
+      return true;
+    case 0x600:  // vpshufb: a control byte with its high bit set gives 0, as swizzle has it for >= 16
+      if (sel != 1) return false;
+      Guard(e, n * 16, false, false, false);
+      for (h = 0; h < n; ++h) {
+        GetM(e), VexReg(e, v, h), VexRm(e, h), VConst(e, 0x8f), VOp(e, 0x4e), VOp(e, 0x0e);
+        VMem(e, 0x0b, kOffHalf(r, h));
+      }
+      if (n == 1) VexZeroHigh(e, r);
+      GuardElse(e, false);
+      return true;
+    case 0x658: case 0x659: case 0x678: case 0x679: case 0x618: case 0x619:
+      // vpbroadcastd, q, b, w; vbroadcastss, sd
+      if (sel != 1) return false;
+      k = op == 0x678 ? 1 : op == 0x679 ? 2 : op == 0x659 || op == 0x619 ? 8 : 4;
+      for (i = 0; i < 16; ++i) lanes[i] = i % k;
+      Guard(e, k, false, false, false);
+      for (h = n; h--;) {  // (the high half first: the low one may be the source)
+        GetM(e);
+        if (mem) {
+          HostAddr(e, false), VMem(e, k == 1 ? 7 : k == 2 ? 8 : k == 4 ? 9 : 10, 0);
+        } else {
+          VexReg(e, x, 0), VexReg(e, x, 0), VShuffle(e, lanes);
+        }
+        VMem(e, 0x0b, kOffHalf(r, h));
+      }
+      if (n == 1) VexZeroHigh(e, r);
+      GuardElse(e, false);
+      return true;
+    case 0x719: case 0x739:  // vextractf128, vextracti128
+      if (sel != 1 || n == 1) return false;
+      Guard(e, 16, true, false, false);
+      if (mem) {
+        HostAddr(e, true), VexReg(e, r, imm & 1), VMem(e, 0x0b, 0);
+      } else {
+        GetM(e), VexReg(e, r, imm & 1), VMem(e, 0x0b, kOffXmm(x));
+        VexZeroHigh(e, x);
+      }
+      GuardElse(e, true);
+      return true;
+    case 0x718: case 0x738:  // vinsertf128, vinserti128
+      if (sel != 1 || n == 1) return false;
+      Guard(e, 16, false, false, false);
+      h = imm & 1;
+      GetM(e), VexRm(e, 0), VMem(e, 0x0b, kOffHalf(r, h));
+      if (r != v) GetM(e), VexReg(e, v, !h), VMem(e, 0x0b, kOffHalf(r, !h));
+      GuardElse(e, false);
+      return true;
+    default:
+      break;
+  }
+  // dst = vvvv op r/m
+  sub = 0;
+  switch (op) {
+    case 0x554: case 0x5DB: sub = 0x4e; break;  // vandps, vpand
+    case 0x555: case 0x5DF: sub = 0x4f; break;  // vandnps, vpandn
+    case 0x556: case 0x5EB: sub = 0x50; break;  // vorps, vpor
+    case 0x557: case 0x5EF: sub = 0x51; break;  // vxorps, vpxor
+    default:
+      if (op >= 0x560 && op <= 0x5FE) sub = VBinary(op - 0x400);
+      break;
+  }
+  if (!sub || Rep(rde) || (op >= 0x560 && !Osz(rde))) return false;
+  Guard(e, n * 16, false, false, false);
+  for (h = 0; h < n; ++h) {
+    GetM(e);
+    if (sub == 0x4f) {  // ~vvvv & r/m
+      VexRm(e, h), VexReg(e, v, h);
+    } else {
+      VexReg(e, v, h), VexRm(e, h);
+    }
+    VOp(e, sub);
+    VMem(e, 0x0b, kOffHalf(r, h));
+  }
+  if (n == 1) VexZeroHigh(e, r);
+  GuardElse(e, false);
+  return true;
 }
 
 static bool Sse(struct Em *e, unsigned op) {
@@ -3060,6 +3302,7 @@ static bool Native(struct Em *e, bool *ends) {
       StoreRegFrom(e, 0, L_Z);
       return true;
     default:
+      if (op >= 0x500) return Vex(e, op);
       if (op >= 0x100) return Sse(e, op);
       return false;
   }
@@ -3068,6 +3311,10 @@ static bool Native(struct Em *e, bool *ends) {
 // call Blink's handler, as the interpreter would. top: in straight-line code (not in one arm
 // of an if), so what is known statically afterwards can change
 static bool KeepsRegs(unsigned op) {  // handlers that write no general register
+  if (op >= 0x500) {
+    return op != 0x52C && op != 0x52D && op != 0x550 && op != 0x57E && op != 0x5C5 && op != 0x5D7 &&
+           !(op >= 0x714 && op <= 0x717) && !(op >= 0x760 && op <= 0x763);
+  }
   return (op >= 0x110 && op <= 0x117) || (op >= 0x128 && op <= 0x12B) || op == 0x12E ||
          op == 0x12F || (op >= 0x151 && op <= 0x16F) || (op >= 0x170 && op <= 0x176) ||
          op == 0x17C || op == 0x17D || op == 0x17F || op == 0x1C2 || op == 0x1C4 || op == 0x1C6 ||
