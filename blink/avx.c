@@ -221,39 +221,93 @@ static u32 FmaS(u32 a, u32 b, u32 c, u32 negab, u32 negc, int rc) {
   return r.i;
 }
 
+static int Clz128(unsigned __int128 x) {
+  return x >> 64 ? 63 - bsr((u64)(x >> 64)) : 127 - bsr((u64)x);
+}
+
+// x >> n, with a last bit that says whether anything but zeros went over the edge
+static unsigned __int128 ShiftJam(unsigned __int128 x, int n) {
+  if (!n) return x;
+  if (n > 127) return !!x;
+  return x >> n | !!(x << (128 - n));
+}
+
+// In integers: exact in every rounding mode and for subnormals, which the C
+// library's isn't in wasm.
 static u64 FmaD(u64 a, u64 b, u64 c, u64 negab, u64 negc, int rc) {
-  int err;
-  double p, q, s, t, e;
-  union DoublePun x, y, z, r;
-  if ((a << 1) > (u64)0xffe0000000000000) return a | 0x0008000000000000;
-  if ((b << 1) > (u64)0xffe0000000000000) return b | 0x0008000000000000;
-  if ((c << 1) > (u64)0xffe0000000000000) return c | 0x0008000000000000;
-  x.i = a ^ negab;
-  y.i = b;
-  z.i = c ^ negc;
-  r.f = fma(x.f, y.f, z.f);
-  if ((r.i << 1) > (u64)0xffe0000000000000) return 0xfff8000000000000;
-  if (!rc || isinf(x.f) || isinf(y.f) || isinf(z.f)) return r.i;
-  if (isinf(r.f)) {
-    if (rc == 3 || (rc == 1 && r.f > 0) || (rc == 2 && r.f < 0)) {
-      r.f = copysign(DBL_MAX, r.f);
+  bool neg, negp;
+  int ea, eb, ec, ep, e, n;
+  u64 ma, mb, mc, r, inf = (u64)0x7ff << 52, frac = ((u64)1 << 52) - 1;
+  unsigned __int128 p, q, rem, half;
+  if ((a << 1) > inf << 1) return a | 0x0008000000000000;
+  if ((b << 1) > inf << 1) return b | 0x0008000000000000;
+  if ((c << 1) > inf << 1) return c | 0x0008000000000000;
+  a ^= negab;
+  c ^= negc;
+  negp = (a ^ b) >> 63;
+  neg = c >> 63;
+  if ((a & inf) == inf || (b & inf) == inf) {
+    if (!(a << 1) || !(b << 1) || ((c << 1) == inf << 1 && neg != negp)) {
+      return 0xfff8000000000000;  // 0 * inf, inf - inf
     }
-    return r.i;
+    return (u64)negp << 63 | inf;
   }
-  p = x.f * y.f;
-  q = fma(x.f, y.f, -p);  // a * b == p + q
-  s = p + z.f;
-  t = s - p;
-  e = (p - (s - t)) + (z.f - t);  // p + c == s + e
-  err = SignOf((s - r.f) + (e + q));
-  if (!err) {
-    if (!r.f && !(p == 0 && z.f == 0 && signbit(p) == signbit(z.f))) {
-      r.f = rc == 1 ? -0. : 0.;
+  if ((c & inf) == inf) return c;
+  ea = a >> 52 & 0x7ff, eb = b >> 52 & 0x7ff, ec = c >> 52 & 0x7ff;
+  ma = (a & frac) | (u64)!!ea << 52;
+  mb = (b & frac) | (u64)!!eb << 52;
+  mc = (c & frac) | (u64)!!ec << 52;
+  if (!ma || !mb) {
+    if (mc) return c;
+    return (u64)(neg == negp ? neg : rc == 1) << 63;
+  }
+  // both as a 128-bit integer with its highest bit at 125, times 2^e
+  p = (unsigned __int128)ma * mb;
+  ep = (ea ? ea : 1) + (eb ? eb : 1) - 2 * 1075;
+  n = Clz128(p) - 2;
+  p <<= n, ep -= n;
+  q = mc;
+  e = ep;
+  if (mc) {
+    ec = (ec ? ec : 1) - 1075;
+    n = Clz128(q) - 2;
+    q <<= n, ec -= n;
+    if (ec > ep) {
+      p = ShiftJam(p, ec - ep);
+      e = ec;
+    } else {
+      q = ShiftJam(q, ep - ec);
     }
-  } else if (Upward(err, !!signbit(r.f), rc)) {
-    r.f = nextafter(r.f, rc == 1 ? -INFINITY : rc == 2 ? INFINITY : 0.);
   }
-  return r.i;
+  if (neg == negp || !mc) {
+    p += q;
+    neg = negp;
+  } else if (p > q) {
+    p -= q;
+    neg = negp;
+  } else if (p < q) {
+    p = q - p;
+  } else {
+    return (u64)(rc == 1) << 63;
+  }
+  n = Clz128(p);
+  p <<= n;
+  e += 127 - n + 1023;  // the biased exponent
+  if (e < 2047) {
+    if (e <= 0) p = ShiftJam(p, 1 - e), e = 1;
+    r = ((u64)(e - 1) << 52) + (u64)(p >> 75);
+    half = (unsigned __int128)1 << 74;
+    rem = p & (half * 2 - 1);
+    switch (rc) {
+      case 0: r += rem > half || (rem == half && (r & 1)); break;
+      case 1: r += neg && rem; break;
+      case 2: r += !neg && rem; break;
+      default: break;
+    }
+  } else {
+    r = rc == 3 || (rc == 1 && !neg) || (rc == 2 && neg) ? inf - 1 : inf;
+  }
+  return (u64)neg << 63 | r;
 }
 
 static void OpFma(P, int n) {
