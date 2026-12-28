@@ -7019,9 +7019,12 @@ void OpSyscall(P) {
     Put64(m->ax, ax != -1 ? ax : -(XlatErrno(errno) & 0xfff));
   }
   unassert(--m->sysdepth >= 0);
-  CollectGarbage(m, mark);  // (first: it writes to live shared pages)
+  if (m->nlivecopies) LiveCommit(m, mark);
+  // (the locks first: a fork holds that lock, and what this thread is freeing while the process is
+  // copied is half freed in the child)
   CollectPageLocks(m);
   unassert(!m->pagelocks.i || m->sysdepth);
+  CollectGarbage(m, mark);
   m->insyscall = false;
   SwapUnsafe(m);
 }

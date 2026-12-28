@@ -414,8 +414,8 @@ void LiveCommit(struct Machine *m, size_t mark) {
       }
       LiveOut(m, c->a + i, c->now + i, j - i);
     }
-    free(c->was);
     --m->nlivecopies;
+    free(c->was);
   }
 }
 
