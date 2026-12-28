@@ -1995,6 +1995,13 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     s->memstat.reserved += pages;
     flags |= PAGE_SHM | PAGE_RSRV;
     live = (u64)seg << 34 | (fd == -1 ? 0 : offset);
+  } else if (fd != -1 && !shared && (seg = LiveSegment(fd, offset, size, LIVE_EXISTING))) {
+    // (Linux shows what others store through their shared maps in a private one until it is
+    // written to, and Wine depends on it)
+    vss_delta += pages;
+    s->memstat.reserved += pages;
+    flags |= PAGE_SHM | PAGE_COW | PAGE_RSRV;
+    live = (u64)seg << 34 | offset;
   } else if (fd != -1 || shared) {
     vss_delta += pages;
     s->memstat.reserved += pages;
@@ -2220,6 +2227,38 @@ static u8 *FindPteSlot(struct System *s, i64 virt, bool split, bool *is2m) {
       if ((pt = SplitReserve(s, mi, pt)) == (u64)-1 || !(pt & PAGE_V)) return 0;
     }
   }
+}
+
+// A store to the page of a private map that still shows a live one: it becomes a copy. Returns the
+// page's entry, without PAGE_RW if it may not be written; 0 if there is no memory.
+u64 LivePrivate(struct Machine *m, i64 page) {
+  u8 *slot;
+  bool is2m;
+  u64 a, pt, mine, live;
+  if (m->nofault) {
+    errno = ENOBUFS;
+    return 0;
+  }
+  for (;;) {
+    if (!(slot = FindPteSlot(m->system, page, false, &is2m)) || is2m) {
+      efault();
+      return 0;
+    }
+    pt = LoadPte(slot);
+    if (!(pt & PAGE_COW)) return FindPageTableEntry(m, page);  // another thread did
+    if (!(pt & PAGE_RW)) return pt;
+    if (!(live = LiveEntry(m, pt)) || (a = AllocateAnonymousPage(m->system)) == (u64)-1) return 0;
+    LiveIn(FindHostPage(a), live & PAGE_TA, 4096);
+    mine = (a & (PAGE_TA | PAGE_HOST)) | (pt & ~(u64)(PAGE_TA | PAGE_RSRV | PAGE_SHM | PAGE_COW));
+    if (CasPte(slot, pt, mine)) break;
+    FreeAnonymousPage(m->system, FindHostPage(a));
+    m->system->rss -= 1;
+  }
+  m->system->memstat.committed += 1;
+  m->system->memstat.reserved -= 1;
+  InvalidateSystem(m->system, true, !(pt & PAGE_XD));
+  LiveDropOne(pt, page);
+  return FindPageTableEntry(m, page);
 }
 
 // The protection all of [virt, virt + size) has, as ReserveVirtual() takes it, if that is private

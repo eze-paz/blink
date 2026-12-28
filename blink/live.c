@@ -121,7 +121,9 @@ u64 LiveEntry(struct Machine *m, u64 entry) {
     c->page = page << 12;
     c->key = key;
   }
-  return (entry & ~(u64)(PAGE_TA | PAGE_RSRV)) | c->page;
+  entry = (entry & ~(u64)(PAGE_TA | PAGE_RSRV)) | c->page;
+  if (entry & PAGE_COW) entry &= ~(u64)PAGE_RW;  // see LivePrivate()
+  return entry;
 }
 
 // ---- code ----
@@ -455,6 +457,13 @@ void LiveDrop(void) {
   g_liveany = false;
   atomic_fetch_add(&g_livegen, 1);
   for (i = 0; i < ARRAYLEN(g_livegone); ++i) LiveDropSlot(i);
+}
+
+// the page of a private map became the process's own
+void LiveDropOne(u64 entry, i64 virt) {
+  if (!(entry & PAGE_XD)) LiveCodeDrop(virt & -4096);
+  atomic_fetch_add(&g_livegen, 1);
+  WaliShmDrop((entry & PAGE_TA) >> (12 + LIVE_IDX), 1);
 }
 
 void LiveDropAll(void) {  // the program is replaced

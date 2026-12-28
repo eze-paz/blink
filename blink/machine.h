@@ -108,6 +108,7 @@
 #define PAGE_LAZY  0x0001000000000000  // with PAGE_RSRV: PAGE_TA bits say which page of which file
 #define PAGE_ACC   0x0002000000000000  // used since the swap clock last came by
 #define PAGE_SHM   0x0004000000000000  // live shared memory, see live.c
+#define PAGE_COW   0x0008000000000000  // with PAGE_SHM: a private map, the first store gets a page of its own
 #define PAGE_GROW  0x0010000000000000  // for future support of MAP_GROWSDOWN
 #define PAGE_MUG   0x0020000000000000  // host page magic mapped individually
 #define PAGE_FILE  0x0040000000000000  // page has tracking bit in s->filemap
@@ -552,6 +553,7 @@ static inline bool IsReserve2M(u64 entry) {
   return (entry & kReserve2M) == kReserve2M;
 }
 u64 FindPageTableEntry(struct Machine *, u64);
+u64 LivePrivate(struct Machine *, i64);
 bool CheckMemoryInvariants(struct System *) nosideeffect dontdiscard;
 i64 ReserveVirtual(struct System *, i64, i64, u64, int, i64, bool, bool);
 char *FormatPml4t(struct Machine *);

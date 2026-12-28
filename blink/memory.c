@@ -348,6 +348,12 @@ u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
     m->segvcode = SEGV_MAPERR_LINUX;
     return (u8 *)efault0();
   }
+  if (UNLIKELY(entry & PAGE_COW) && (need & PAGE_RW) && !m->metal &&
+      (entry & mask) == (need & ~(u64)PAGE_RW) &&
+      !(entry = LivePrivate(m, virt & -4096))) {
+    m->segvcode = SEGV_MAPERR_LINUX;
+    return PageFault(m, mask, need, 0);
+  }
   if ((entry & mask) != need) {
     m->segvcode = SEGV_ACCERR_LINUX;
     PageFault(m, mask, need, entry);
@@ -442,6 +448,9 @@ bool IsValidMemory(struct Machine *m, i64 virt, i64 size, int prot) {
     if (!(pte = FindPageTableEntry(m, p))) {
       return false;
     }
+    if (UNLIKELY(pte & PAGE_COW) && (prot & PROT_WRITE) && !(pte = LivePrivate(m, p))) {
+      return false;
+    }
     if ((pte & mask) != need) {
       errno = EFAULT;
       return false;
@@ -461,8 +470,12 @@ int VirtualCopy(struct Machine *m, i64 v, char *r, u64 n, bool d) {
       if (!(live = TakeLive(m))) return -1;
       if (d) {
         LiveIn(r, live, k);
-      } else {
+      } else if ((p = LookupLive(m, v, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW, &live))) {
+        memcpy(p, r, k);  // (a private map's page, now its own)
+      } else if (live) {
         LiveOut(m, live, r, k);
+      } else {
+        return -1;
       }
     } else if (d) {
       memcpy(r, p, k);

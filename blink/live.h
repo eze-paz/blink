@@ -8,6 +8,8 @@
 // Live shared memory (walios): the pages of a shared map are in a memory outside this process's
 // own, one for all processes, so a store in one is there for the others at once. See live.c.
 
+#define LIVE_EXISTING 16  // LiveSegment(): only if other maps of the file are live
+
 u32 LiveSegment(int, i64, i64, int);
 u8 *ResolveLive(struct Machine *, i64, bool, u32 *);
 u64 LiveEntry(struct Machine *, u64);
@@ -25,6 +27,7 @@ void LiveUnmap(u64, i64);
 bool LiveUnmapped(void);
 void LiveDrop(void);
 void LiveDropAll(void);
+void LiveDropOne(u64, i64);
 void LiveSync(u64, i64);
 void LiveLock(P, size_t);
 void LiveCommitLocked(struct Machine *);
