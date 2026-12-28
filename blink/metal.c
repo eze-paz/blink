@@ -117,12 +117,20 @@ relegated void OpPopSeg(P) {
 }
 
 relegated void OpMovEvqpSw(P) {
+  if (!m->metal) {
+    UserMovEvqpSw(A);
+    return;
+  }
   WriteRegisterOrMemory(rde, GetModrmRegisterWordPointerWriteOszRexw(A),
                         GetSegment(A, ModrmReg(rde))->sel);
 }
 
 relegated void OpMovSwEvqp(P) {
   u64 x;
+  if (!m->metal) {
+    UserMovSwEvqp(A);
+    return;
+  }
   x = ReadMemory(rde, GetModrmRegisterWordPointerReadOszRexw(A));
   SetSegment(A, ModrmReg(rde), x, false);
 }

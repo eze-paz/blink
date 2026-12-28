@@ -68,6 +68,55 @@ bool IsSignalSerious(int sig) {
          sig == SIGKILL_LINUX;
 }
 
+// what the processor said about the thread's last fault (as in Linux, a signal that is not
+// about one shows the last one too)
+static void WriteTrap(struct Machine *m, struct ucontext_linux *uc) {
+  int trapno, err = 0;
+  switch (m->trapno) {
+    case 0:
+    case kMachineDivideError:
+    case kMachineEscape:
+    case kMachineExitTrap:
+    case kMachineFatalSystemSignal:
+      trapno = 0;
+      break;
+    case 1:  // debug
+    case 3:  // breakpoint
+    case 4:  // overflow
+      trapno = m->trapno;
+      break;
+    case kMachineDecodeError:
+    case kMachineUndefinedInstruction:
+      trapno = 6;
+      break;
+    case 13:  // a wrong selector
+      trapno = 13;
+      err = m->segverr;
+      break;
+    case kMachineSegmentationFault:
+      trapno = 14;
+      err = m->segverr;
+      Write64(uc->cr2, m->faultaddr);
+      break;
+    case kMachineFpuException:
+      trapno = 16;
+      break;
+    case kMachineSimdException:
+      trapno = 19;
+      break;
+    case kMachineHalt:
+    case kMachineProtectionFault:
+      trapno = 13;
+      break;
+    default:  // int $n, which only the kernel may
+      trapno = 13;
+      err = (u8)m->trapno << 3 | 2;
+      break;
+  }
+  Write64(uc->trapno, trapno);
+  Write64(uc->err, err);
+}
+
 void DeliverSignal(struct Machine *m, int sig, int code) {
   u64 sp;
   struct SignalFrame sf;
@@ -86,10 +135,10 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
              DescribeSignal(sig), code, m->faultaddr);
   } else {
     SYS_LOGF("delivering %s, {.si_code = %d}", DescribeSignal(sig), code);
-    if (sig == SIGTRAP_LINUX) {
-      Write64(sf.uc.trapno, m->trapno);
-    }
   }
+  WriteTrap(m, &sf.uc);
+  Write16(sf.uc.cs, m->cs.sel);
+  Write16(sf.uc.ss, m->ss.sel);
   Write64(sf.uc.sigmask, m->sigmask);
   memcpy(sf.uc.r8, m->r8, 8);
   memcpy(sf.uc.r9, m->r9, 8);

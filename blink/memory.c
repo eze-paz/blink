@@ -312,13 +312,20 @@ MapError:
   return (uintptr_t)efault0();
 }
 
+// the page fault error code: 1 the page is there, 2 a write, 4 a program, 16 fetching code
+static u8 *PageFault(struct Machine *m, u64 mask, u64 need, u64 entry) {
+  m->segverr = (entry & PAGE_U ? 1 : 0) | (need & PAGE_RW ? 2 : 0) | 4 |
+               (mask == PAGE_XD && !need ? 16 : 0);
+  return 0;
+}
+
 u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
   u8 *host;
   u64 entry;
   if (!m->metal || m->mode.omode == XED_MODE_LONG ||
       (m->mode.genmode != XED_GEN_MODE_REAL && (m->system->cr0 & CR0_PG))) {
     if (!(entry = FindPageTableEntry(m, virt & -4096))) {
-      return 0;
+      return PageFault(m, mask, need, 0);
     }
   } else if (virt >= 0 && virt <= 0xffffffff &&
              (virt & 0xffffffff) + 4095 < kRealSize) {
@@ -330,6 +337,7 @@ u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
   }
   if ((entry & mask) != need) {
     m->segvcode = SEGV_ACCERR_LINUX;
+    PageFault(m, mask, need, entry);
     return (u8 *)efault0();
   }
 #ifndef DISABLE_JIT

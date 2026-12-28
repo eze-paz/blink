@@ -463,6 +463,7 @@ struct Machine {               //
   bool boop;                             //
   i8 trapno;                             //
   i8 segvcode;                           //
+  u16 segverr;                           // error code of the last memory or selector fault
   struct MachineTlb tlb[BLINK_TLB_ENTRIES];  // power of 2
   sigjmp_buf onhalt;                     //
   struct sigaltstack_linux sigaltstack;  //
@@ -801,6 +802,9 @@ void OpOutDxAl(P);
 void OpOutDxAx(P);
 void OpMovSwEvqp(P);
 void OpMovEvqpSw(P);
+void UserMovSwEvqp(P);
+void UserMovEvqpSw(P);
+void UserIret(P);
 void OpPushSeg(P);
 void OpPopSeg(P);
 

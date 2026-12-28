@@ -876,7 +876,9 @@ static void OpInto(P) {
 }
 
 static void OpIret(P) {
-  if (m->mode.genmode == XED_GEN_MODE_REAL) {
+  if (!m->metal) {
+    UserIret(A);
+  } else if (m->mode.genmode == XED_GEN_MODE_REAL) {
     OpRetf(A);
     if (!Osz(rde)) {
       // Intel V2A § 3.2 says that iretl should only update some parts of
@@ -1519,9 +1521,9 @@ static void OpEmms(P) {
 #define OpLgs         OpUd
 #define OpLss         OpUd
 #define OpMovCqRq     OpUd
-#define OpMovEvqpSw   OpUd
+#define OpMovEvqpSw   UserMovEvqpSw
 #define OpMovRqCq     OpUd
-#define OpMovSwEvqp   OpUd
+#define OpMovSwEvqp   UserMovSwEvqp
 #define OpOutDxAl     OpUd
 #define OpOutDxAx     OpUd
 #define OpOutImmAl    OpUd
@@ -1534,7 +1536,7 @@ static void OpEmms(P) {
 #define OpRdmsr       OpUd
 #define OpRetf        OpUd
 #define OpInto        OpUd
-#define OpIret        OpUd
+#define OpIret        UserIret
 #define OpWrmsr       OpUd
 #define OpUd0GvqpEvqp OpUd
 #endif
