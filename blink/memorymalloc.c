@@ -21,7 +21,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -926,6 +925,10 @@ void SwapSeal(void) {
 }
 
 #ifdef __wasm__
+// Not by syscall(): that can be any system call, so fork too, and asyncify then instruments whatever
+// can get here, which is all that touches guest memory (10% slower, swap or no swap)
+__attribute__((import_module("wali"), import_name("SYS_memfd_create"))) long long WaliMemfdCreate(
+    const char *, int);
 __attribute__((import_module("wali"), import_name("SYS_fadvise"))) long long WaliFadvise(
     int, long long, long long, int);
 #endif
@@ -943,7 +946,7 @@ static bool SwapOpen(void) {
   int fd = -1, own, i;
   if (g_swap.slot != -1) return true;
 #ifdef __wasm__
-  fd = syscall(SYS_memfd_create, "swap", 1);
+  if ((fd = WaliMemfdCreate("swap", 1 /* MFD_CLOEXEC */)) < 0) fd = -1;
 #endif
   if (fd == -1) {
     char tmpl[] = "/tmp/.blink-swap-XXXXXX";
