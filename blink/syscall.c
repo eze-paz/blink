@@ -282,8 +282,12 @@ bool DeliverSignalRecursively(struct Machine *m, int sig) {
   }
   m->restored = false;
   m->insyscall = false;
+  SwapUnsafe(m);
   SignalActor(m);
   m->insyscall = true;
+  // (the handler's translations are of pages it didn't lock)
+  atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+  SwapSafe(m);
   m->restored = false;
   if (issigsuspend) {
     unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
@@ -450,6 +454,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     LOCK(&m->system->mmap_lock);
     LOCK(&m->system->pagelocks_lock);
     LOCK(&m->system->fds.lock);
+    unassert(SwapLock());
     LOCK(&m->system->machines_lock);
 #ifndef HAVE_PTHREAD_PROCESS_SHARED
     LOCK(&g_bus->futexes.lock);
@@ -457,7 +462,10 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 #ifdef HAVE_JIT
     LOCK(&m->system->jit.lock);
 #endif
+    SwapSeal();
     LockLazyFiles(true);
+  } else {
+    SwapSeal();
   }
   pid = fork();
 #ifdef __HAIKU__
@@ -474,6 +482,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     UNLOCK(&g_bus->futexes.lock);
 #endif
     UNLOCK(&m->system->machines_lock);
+    SwapUnlock(true);
     UNLOCK(&m->system->fds.lock);
     UNLOCK(&m->system->pagelocks_lock);
     UNLOCK(&m->system->mmap_lock);
@@ -1292,6 +1301,7 @@ static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
   u8 *mi;
   u64 pt;
   i64 virt, end, step;
+  bool locked;
   unsigned level;
   struct FileMap *fm;
   struct System *s = m->system;
@@ -1302,6 +1312,7 @@ static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
   if (!IsValidAddrSize(addr, len)) return einval();
   BEGIN_NO_PAGE_FAULTS;
   LOCK(&s->mmap_lock);
+  locked = SwapLock();
   for (virt = addr, end = addr + len; virt < end; virt += step) {
     step = 4096;
     for (pt = s->cr3, level = 39;; level -= 9) {
@@ -1315,11 +1326,16 @@ static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
         if (!(pt & (PAGE_RSRV | PAGE_MAP | PAGE_MUG)) && (pt & PAGE_HOST) &&
             (!(pt & PAGE_FILE) || !(fm = GetFileMap(s, virt)) || fm->offset == -1)) {
           memset(FindHostPage(pt), 0, 4096);
+        } else if (IsSwapEntry(pt) &&
+                   (!(pt & PAGE_FILE) || !(fm = GetFileMap(s, virt)) || fm->offset == -1)) {
+          while (IsSwapEntry(pt) && !CasPte(mi, pt, pt & ~(PAGE_TA | PAGE_LAZY))) pt = LoadPte(mi);
+          if (IsSwapEntry(pt)) PutLazyPage(pt);
         }
         break;
       }
     }
   }
+  SwapUnlock(locked);
   UNLOCK(&s->mmap_lock);
   END_NO_PAGE_FAULTS;
   return 0;
@@ -6636,9 +6652,9 @@ void OpSyscall(P) {
   // adding locking logic to the tranlation lookaside buffer, we need to
   // ensure any memory references the system call performs will tlb miss
   m->insyscall = true;
-  if (!m->sysdepth++) {
-    atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
-  }
+  ++m->sysdepth;
+  atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+  SwapSafe(m);
   // to make system calls simpler and safer, any temporary memory that's
   // allocated will be added to a free list to be collected later. since
   // OpSyscall() is potentially recursive when SA_RESTART signals happen
@@ -6939,4 +6955,5 @@ void OpSyscall(P) {
   unassert(!m->pagelocks.i || m->sysdepth);
   CollectGarbage(m, mark);
   m->insyscall = false;
+  SwapUnsafe(m);
 }

@@ -2629,6 +2629,7 @@ void Blink(struct Machine *m) {
   for (;;) {
     if (!(rc = sigsetjmp(m->onhalt, 1))) {
       m->canhalt = true;
+      SwapUnsafe(m);
       Actor(m);
     }
     m->sysdepth = 0;
@@ -2638,6 +2639,7 @@ void Blink(struct Machine *m) {
     m->insyscall = false;
     CollectPageLocks(m);
     CollectGarbage(m, 0);
+    SwapUnsafe(m);
     if (IsMakingPath(m)) {
       AbandonPath(m);
     }

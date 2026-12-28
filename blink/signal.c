@@ -284,8 +284,12 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
 
 int ConsumeSignal(struct Machine *m, int *delivered, bool *restart) {
   int rc;
+  bool running = atomic_load(&m->running);
   if (m->metal) return 0;
+  // (its owner may be waiting for an eviction, and that for this thread)
+  if (running) SwapSafe(m);
   LOCK(&m->system->sig_lock);
+  if (running) SwapUnsafe(m);
   rc = ConsumeSignalImpl(m, delivered, restart);
   UNLOCK(&m->system->sig_lock);
   return rc;
@@ -322,6 +326,7 @@ void EnqueueSignal(struct Machine *m, int sig) {
 
 void CheckForSignals(struct Machine *m) {
   int sig;
+  if (!atomic_load_explicit(&m->killed, memory_order_acquire)) SwapPoint(m);
   if (atomic_load_explicit(&m->killed, memory_order_acquire)) {
     SysExit(m, 0);
 #ifndef DISABLE_JIT

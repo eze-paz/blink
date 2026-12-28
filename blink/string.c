@@ -129,6 +129,15 @@ static u64 SubtractCx(P, u64 x) {
   return cx;
 }
 
+// A repeated instruction can go through all of memory: it stops where it is when something wants
+// the thread (a signal, room for more pages), and starts again from there, as on a processor.
+static bool RepPause(struct Machine *m) {
+  if (LIKELY(!atomic_load_explicit(&m->attention, memory_order_acquire)) || !m->oplen) return false;
+  m->ip -= m->oplen;
+  m->oplen = 0;
+  return true;
+}
+
 static void StringOp(P, int op) {
   bool stop;
   unsigned n;
@@ -197,7 +206,7 @@ static void StringOp(P, int op) {
     } else {
       break;
     }
-  } while (!stop);
+  } while (!stop && !(ReadCx(A) && RepPause(m)));
   atomic_thread_fence(memory_order_release);
   IGNORE_RACES_END();
 }
@@ -255,7 +264,7 @@ static bool RepFast(P, int op) {
       AddSi(A, b);
     }
     AddDi(A, b);
-    SubtractCx(A, k);
+    if (SubtractCx(A, k) && RepPause(m)) break;
   }
   atomic_thread_fence(memory_order_release);
   IGNORE_RACES_END();
@@ -317,7 +326,7 @@ static void RepMovsbEnhanced(P) {
           diactual = AddressDi(A);
           siactual = AddressSi(A);
         }
-      } while (cx);
+      } while (cx && !RepPause(m));
       atomic_thread_fence(memory_order_release);
       IGNORE_RACES_END();
     }
@@ -343,7 +352,7 @@ static void RepStosbEnhanced(P) {
       AddDi(A, n);
       cx = SubtractCx(A, n);
       if (cx) diactual = AddressDi(A);
-    } while (cx);
+    } while (cx && !RepPause(m));
     atomic_thread_fence(memory_order_release);
     IGNORE_RACES_END();
   }

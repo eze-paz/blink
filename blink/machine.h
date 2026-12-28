@@ -106,6 +106,7 @@
 #define PAGE_MAP   0x0000000000000800  // PAGE_TA bits are a linear host mmap
 #define PAGE_TA    0x0000fffffffff000  // bits used for host, or real address
 #define PAGE_LAZY  0x0001000000000000  // with PAGE_RSRV: PAGE_TA bits say which page of which file
+#define PAGE_ACC   0x0002000000000000  // used since the swap clock last came by
 #define PAGE_GROW  0x0010000000000000  // for future support of MAP_GROWSDOWN
 #define PAGE_MUG   0x0020000000000000  // host page magic mapped individually
 #define PAGE_FILE  0x0040000000000000  // page has tracking bit in s->filemap
@@ -446,6 +447,7 @@ struct Machine {               //
   int sysdepth;                          //
   _Atomic(bool) killed;                  // [attention] slay this thread
   _Atomic(bool) invalidated;             // the tlb must be flushed
+  _Atomic(bool) running;                 // may hold host addresses of pages it hasn't locked
   bool restored;                         // [attention] rt_sigreturn()'d
   bool selfmodifying;                    // [attention] need usmc restore
   bool reserving;                        //
@@ -510,7 +512,16 @@ u64 AllocateAnonymousPage(struct System *);
 void FreeAnonymousPage(struct System *, u8 *);
 u64 ReadLazyPage(struct System *, u8 *, u64);
 void DropLazyPage(struct System *, u64);
-void PutLazyPages(u64, u64);
+void PutLazyPage(u64);
+extern _Atomic(bool) g_swapon;
+bool IsSwapEntry(u64);
+bool SwapLock(void);
+void SwapUnlock(bool);
+void SwapSafe(struct Machine *);
+void SwapUnsafe(struct Machine *);
+void SwapPoint(struct Machine *);
+void SwapRoom(void);
+void SwapSeal(void);
 void LockLazyFiles(bool);
 bool IsLazyFd(int);
 u64 SplitReserve(struct System *, u8 *, u64);

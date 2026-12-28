@@ -70,6 +70,7 @@ u8 *GetPageAddress(struct System *s, u64 entry, bool is_cr3) {
 }
 
 u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
+  bool locked;
   u64 x, page;
   unassert(entry & PAGE_RSRV);
   unassert(!HasLinearMapping());
@@ -80,13 +81,26 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
   }
   do {
     if (entry & PAGE_LAZY) {
-      // a private page of a file is being accessed for the first time
+      // a private page of a file is being accessed for the first time, or one that was swapped out
+      locked = false;
+      if (!atomic_load(&m->running) && IsSwapEntry(entry)) {
+        // evictions don't wait for system calls: none may come between reading and the entry
+        SwapRoom();
+        locked = SwapLock();
+        if (LoadPte(pslot) != entry) {
+          SwapUnlock(locked);
+          entry = LoadPte(pslot);
+          continue;
+        }
+      }
       if ((page = ReadLazyPage(m->system, pslot, entry)) == (u64)-1) {
+        SwapUnlock(locked);
         m->segvcode = SEGV_MAPERR_LINUX;
         entry = 0;
         break;
       }
       if (!page) {  // another thread was faster, or unmapped it
+        SwapUnlock(locked);
         entry = LoadPte(pslot);
         continue;
       }
@@ -95,12 +109,13 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
       if (CasPte(pslot, entry, x)) {
         m->system->memstat.committed += 1;
         m->system->memstat.reserved -= 1;
-        PutLazyPages(entry, 1);
+        PutLazyPage(entry);
         entry = x;
       } else {
         DropLazyPage(m->system, page);
         entry = LoadPte(pslot);
       }
+      SwapUnlock(locked);
     } else if (entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) {
       // a file-mapped page is being accessed for the first time
       unassert((entry & (PAGE_HOST | PAGE_MAP)) == (PAGE_HOST | PAGE_MAP));
@@ -260,6 +275,11 @@ TryAgain:
   } while ((level -= 9) >= 12);
   if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {
     return 0;
+  }
+  if (UNLIKELY(atomic_load_explicit(&g_swapon, memory_order_relaxed)) && !(entry & PAGE_ACC) &&
+      level == 12 && !m->metal) {
+    if (!CasPte(pslot, entry, entry | PAGE_ACC)) goto TryAgain;
+    entry |= PAGE_ACC;
   }
   // system calls lock the pages they access
   // this prevents race conditions w/ munmap

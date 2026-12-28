@@ -21,6 +21,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -51,6 +53,7 @@
 struct Allocator {
   pthread_mutex_t_ lock;
   struct HostPage *pages GUARDED_BY(lock);
+  long free;  // how many
 } g_allocator = {
     PTHREAD_MUTEX_INITIALIZER_,
 };
@@ -146,6 +149,7 @@ void FreeAnonymousPage(struct System *s, u8 *page) {
   h->page = page;
   h->next = g_allocator.pages;
   g_allocator.pages = h;
+  ++g_allocator.free;
   UNLOCK(&g_allocator.lock);
 }
 
@@ -159,9 +163,11 @@ void FreeAnonymousPage(struct System *s, u8 *page) {
 static struct LazyFile {
   int fd;
   u64 refs;  // 0 = free
+  bool swap;  // the pages are of memory swapped out (see g_swap)
   struct stat st;
 } g_lazy[1024];
 static pthread_mutex_t_ g_lazy_lock = PTHREAD_MUTEX_INITIALIZER_;
+static void SwapPut(u64);
 
 void LockLazyFiles(bool lock) {  // around fork
   if (lock) {
@@ -205,6 +211,7 @@ static int GetLazyFile(int fd, i64 offset, i64 pages) {
       slot = -1;
     } else {
       g_lazy[slot].st = st;
+      g_lazy[slot].swap = false;
     }
   }
   if (slot != -1) g_lazy[slot].refs += pages;
@@ -230,16 +237,26 @@ static int LazySlot(u64 entry) {
   return (entry & PAGE_TA) >> (12 + kLazyPageBits);
 }
 
-// give back n references of entry's slot
-void PutLazyPages(u64 entry, u64 n) {
+// give back n references of a slot
+static void PutLazyRef(int slot, u64 n) {
   int fd = -1, err = errno;
-  struct LazyFile *f = g_lazy + LazySlot(entry);
+  struct LazyFile *f = g_lazy + slot;
   LOCK(&g_lazy_lock);
   unassert(f->refs >= n);
   if (!(f->refs -= n)) fd = f->fd;
   UNLOCK(&g_lazy_lock);
   if (fd != -1) VfsClose(fd);
   errno = err;
+}
+
+// the entry is gone from the page table: so is its reference
+void PutLazyPage(u64 entry) {
+  if (g_lazy[LazySlot(entry)].swap) {
+    LOCK(&g_lazy_lock);
+    SwapPut(entry);
+    UNLOCK(&g_lazy_lock);
+  }
+  PutLazyRef(LazySlot(entry), 1);
 }
 
 // The pages around a touched one come with it, as Linux's fault-around does (64 KB there too):
@@ -265,6 +282,8 @@ static void LazyAround(u8 *pslot, u64 entry, i64 pgno, i64 size, int *lo, int *h
 u64 ReadLazyPage(struct System *s, u8 *pslot, u64 entry) {
   u8 *pg;
   ssize_t rc;
+  bool swap;
+  u8 *all;
   int i, n, lo, hi, fd, err = errno;
   long got = 0;
   u64 e, x, page, pages[kLazyAround];
@@ -280,6 +299,7 @@ u64 ReadLazyPage(struct System *s, u8 *pslot, u64 entry) {
   }
   ++f->refs;
   fd = f->fd;
+  swap = f->swap;
   LazyAround(pslot, entry, offset >> 12, f->st.st_size, &lo, &hi);
   UNLOCK(&g_lazy_lock);
   if (hi - lo > 1) {
@@ -290,7 +310,17 @@ u64 ReadLazyPage(struct System *s, u8 *pslot, u64 entry) {
     }
     // all of it (but the end of the file) in one read, or a page at a time below
     x = MIN((i64)n << 12, f->st.st_size - (offset + ((i64)lo << 12)));
-    if (n == hi - lo && VfsPreadv(fd, iov, n, offset + ((i64)lo << 12)) == (ssize_t)x) {
+    rc = -1;
+    if (n < hi - lo) {
+    } else if (!swap) {
+      rc = VfsPreadv(fd, iov, n, offset + ((i64)lo << 12));
+    } else if ((all = (u8 *)malloc(x))) {  // (one read for the walios kernel, not n)
+      if ((rc = pread(fd, all, x, offset + ((i64)lo << 12))) == (ssize_t)x) {
+        for (i = 0; i < n; ++i) memcpy(iov[i].iov_base, all + i * 4096, 4096);
+      }
+      free(all);
+    }
+    if (rc == (ssize_t)x) {
       for (i = 0; i < n; ++i) {
         if (i == -lo) continue;
         e = entry + ((u64)(i64)(lo + i) << 12);
@@ -298,12 +328,12 @@ u64 ReadLazyPage(struct System *s, u8 *pslot, u64 entry) {
                    (pages[i] & (PAGE_TA | PAGE_HOST)) | (e & ~(PAGE_TA | PAGE_RSRV | PAGE_LAZY)))) {
           s->memstat.committed += 1;
           s->memstat.reserved -= 1;
-          PutLazyPages(e, 1);
+          PutLazyPage(e);
         } else {
           DropLazyPage(s, pages[i]);
         }
       }
-      PutLazyPages(entry, 1);
+      PutLazyRef(f - g_lazy, 1);
       errno = err;
       return pages[-lo];
     }
@@ -323,8 +353,12 @@ u64 ReadLazyPage(struct System *s, u8 *pslot, u64 entry) {
       }
     }
     // (past the end of the file: zeros, as pages of the pool are)
+    if (swap && got < 4096) {
+      DropLazyPage(s, page);
+      page = -1;
+    }
   }
-  PutLazyPages(entry, 1);
+  PutLazyRef(f - g_lazy, 1);
   errno = err;
   return page;
 }
@@ -448,8 +482,10 @@ static void FreeFileMaps(struct System *s) {
 void CleanseMemory(struct System *s, size_t size) {
   i64 oldrss;
   if (s->memchurn >= (s->rss >> 1)) {
+    bool locked = SwapLock();
     (void)(oldrss = s->rss);
     FreeEmptyPageTables(s, s->cr3, 1);
+    SwapUnlock(locked);
     MEM_LOGF("freed %" PRId64 " page tables", oldrss - s->rss);
     s->memchurn = 0;
   }
@@ -661,6 +697,7 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
 #endif
     ResetInstructionCache(m);
     m->insyscall = false;
+    m->invalidated = true;  // the translations are the parent's, for its system call
     m->nofault = false;
     m->sysdepth = 0;
     m->sigdepth = 0;
@@ -719,33 +756,571 @@ void FreeMachine(struct Machine *m) {
   }
 }
 
-u64 AllocateAnonymousPage(struct System *s) {
-  u8 *page;
+////////////////////////////////////////////////////////////////////////////////
+// Swap (walios). The host gives a wasm program 4 GB at most, less on a small device, and a
+// guest may use more. Once the host has refused memory, pages the guest has not used lately
+// go to a file nobody else sees; their entries say where, as those of a file's untouched pages
+// do (PAGE_LAZY above), and they are read back when touched.
+//
+// A thread may hold the host address of any page while it runs an instruction, so pages only
+// leave while every thread is `safe`: between two instructions, or in a system call, which
+// locks the pages it uses (PAGE_LOCKS). A program that never runs out pays for two stores a
+// system call.
+
+#define kSwapPages 256  // written at once
+#ifdef HAVE_THREADS
+#define SWAP_COND_INITIALIZER PTHREAD_COND_INITIALIZER
+#else
+#define SWAP_COND_INITIALIZER 0
+#endif
+static struct Swap {
+  pthread_mutex_t_ lock;  // the evictor's; and whoever must not meet one
+  _Atomic(struct Machine *) owner;
+  _Atomic(bool) stop;  // the evictor wants everybody safe
+  _Atomic(bool) want;  // somebody saw few free pages, and could not evict there and then
+  pthread_mutex_t_ stoplock;
+  pthread_cond_t_ cond;
+  void *spare;  // memory kept for the day the host has no more: untouched, so it costs nothing
+  size_t sparelen;
+  long total;  // pages in the pool or in use
+  long low;    // fewer free pages than this: evict
+  long batch;  // how many at a time
+  int slot;    // of g_lazy, or -1: no file yet
+  u64 *used;   // a bit for each page of the file; under g_lazy_lock, as slot is
+  size_t words, next;
+  i64 hand;  // the clock's
+  struct timespec retry;
+  u8 *buf;
+  struct SwapPage {
+    u8 *pslot;
+    u64 was, now;
+  } *pages;
+} g_swap = {
+    .lock = PTHREAD_MUTEX_INITIALIZER_,
+    .stoplock = PTHREAD_MUTEX_INITIALIZER_,
+    .cond = SWAP_COND_INITIALIZER,
+    .slot = -1,
+};
+_Atomic(bool) g_swapon;
+
+// this thread holds no host address of a page it has not locked
+void SwapSafe(struct Machine *m) {
+  atomic_store(&m->running, false);
+  if (atomic_load(&g_swap.stop)) {
+    LOCK(&g_swap.stoplock);
+    unassert(!pthread_cond_broadcast(&g_swap.cond));
+    UNLOCK(&g_swap.stoplock);
+  }
+}
+
+// it may, from here on (once an eviction under way is over)
+void SwapUnsafe(struct Machine *m) {
+  for (;;) {
+    atomic_store(&m->running, true);
+    if (!atomic_load(&g_swap.stop)) return;
+    atomic_store(&m->running, false);
+    LOCK(&g_swap.stoplock);
+    unassert(!pthread_cond_broadcast(&g_swap.cond));
+    while (atomic_load(&g_swap.stop)) {
+      unassert(!pthread_cond_wait(&g_swap.cond, &g_swap.stoplock));
+    }
+    UNLOCK(&g_swap.stoplock);
+  }
+}
+
+static void SwapResume(void) {
+  LOCK(&g_swap.stoplock);
+  atomic_store(&g_swap.stop, false);
+  unassert(!pthread_cond_broadcast(&g_swap.cond));
+  UNLOCK(&g_swap.stoplock);
+}
+
+// all other threads safe, and without translations; false = the program is ending
+static bool SwapStop(struct Machine *self) {
+  int r;
+  bool busy;
+  struct Dll *e;
+  struct Machine *m;
+  struct timespec deadline;
+  struct System *s = self->system;
+  atomic_store(&g_swap.stop, true);
+  for (;;) {
+    if (atomic_load(&s->killer)) {  // (it may be waiting for this thread)
+      SwapResume();
+      return false;
+    }
+    busy = false;
+    LOCK(&s->machines_lock);
+    for (e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {
+      m = MACHINE_CONTAINER(e);
+      if (m != self && atomic_load(&m->running)) {
+        atomic_store_explicit(&m->attention, true, memory_order_release);
+        busy = true;
+      }
+    }
+    UNLOCK(&s->machines_lock);
+    if (!busy) break;
+    LOCK(&g_swap.stoplock);
+    deadline = AddTime(GetTime(), FromMilliseconds(1));
+    r = pthread_cond_timedwait(&g_swap.cond, &g_swap.stoplock, &deadline);
+    unassert(r == 0 || r == ETIMEDOUT || r == EINTR);
+    UNLOCK(&g_swap.stoplock);
+  }
+  InvalidateSystem(s, true, false);
+  return true;
+}
+
+// Keeps evictions away from system calls that change the page table other than an entry at a
+// time. true = to be given to SwapUnlock
+bool SwapLock(void) {
+  if (g_machine && atomic_load(&g_swap.owner) == g_machine) return false;
+  LOCK(&g_swap.lock);
+  atomic_store(&g_swap.owner, g_machine);
+  return true;
+}
+
+void SwapUnlock(bool locked) {
+  if (!locked) return;
+  atomic_store(&g_swap.owner, 0);
+  UNLOCK(&g_swap.lock);
+}
+
+bool IsSwapEntry(u64 entry) {
+  return (entry & (PAGE_V | PAGE_RSRV | PAGE_LAZY)) == (PAGE_V | PAGE_RSRV | PAGE_LAZY) &&
+         g_lazy[LazySlot(entry)].swap;
+}
+
+static u64 SwapIndex(u64 entry) {
+  return ((entry & PAGE_TA) >> 12) & (((u64)1 << kLazyPageBits) - 1);
+}
+
+// the page of the file that entry stands for is free. Under g_lazy_lock.
+static void SwapPut(u64 entry) {
+  if (LazySlot(entry) == g_swap.slot) {
+    g_swap.used[SwapIndex(entry) / 64] &= ~((u64)1 << (SwapIndex(entry) & 63));
+  }
+}
+
+// Around fork: parent and child both have entries for the file as it is, so neither writes to
+// it again; each starts a new one. This one goes when its last page is read or unmapped.
+void SwapSeal(void) {
+  int slot;
+  LOCK(&g_lazy_lock);
+  slot = g_swap.slot;
+  g_swap.slot = -1;
+  free(g_swap.used);
+  g_swap.used = 0;
+  g_swap.words = g_swap.next = 0;
+  UNLOCK(&g_lazy_lock);
+  if (slot != -1) PutLazyRef(slot, 1);
+}
+
+#ifdef __wasm__
+__attribute__((import_module("wali"), import_name("SYS_fadvise"))) long long WaliFadvise(
+    int, long long, long long, int);
+#endif
+
+// "not needed in memory": the walios kernel, whose files are in memory, puts it on the disk
+static void SwapToDisk(int fd) {
+#ifdef __wasm__
+  WaliFadvise(fd, 0, 0, 4 /* POSIX_FADV_DONTNEED */);
+#else
+  (void)fd;
+#endif
+}
+
+static bool SwapOpen(void) {
+  int fd = -1, own, i;
+  if (g_swap.slot != -1) return true;
+#ifdef __wasm__
+  fd = syscall(SYS_memfd_create, "swap", 1);
+#endif
+  if (fd == -1) {
+    char tmpl[] = "/tmp/.blink-swap-XXXXXX";
+    if ((fd = mkstemp(tmpl)) == -1) return false;
+    unlink(tmpl);
+  }
+  own = fcntl(fd, F_DUPFD_CLOEXEC, kLazyFd);
+  if (own == -1) own = fcntl(fd, F_DUPFD_CLOEXEC, 512);  // (a host with a lower limit)
+  close(fd);
+  if (own == -1) return false;
+  LOCK(&g_lazy_lock);
+  for (i = 0; i < ARRAYLEN(g_lazy) && g_lazy[i].refs; ++i) (void)0;
+  if (i < ARRAYLEN(g_lazy)) {
+    memset(&g_lazy[i].st, 0, sizeof(g_lazy[i].st));
+    g_lazy[i].st.st_size = (i64)1 << (kLazyPageBits + 12);
+    g_lazy[i].fd = own;
+    g_lazy[i].refs = 1;
+    g_lazy[i].swap = true;
+    g_swap.slot = i;
+  }
+  UNLOCK(&g_lazy_lock);
+  if (g_swap.slot != -1) return true;
+  close(own);
+  return false;
+}
+
+// a free page of the file, near the last one; -1 = none. Under g_lazy_lock.
+static i64 SwapTake(void) {
   size_t i, n;
+  u64 *p, w;
+  for (i = 0; i < g_swap.words; ++i) {
+    n = (g_swap.next / 64 + i) % g_swap.words;
+    w = g_swap.used[n];
+    if (!i) w |= ((u64)1 << (g_swap.next & 63)) - 1;
+    if (~w) {
+      n = n * 64 + bsf(~w);
+      goto Found;
+    }
+  }
+  if (g_swap.words && ~g_swap.used[g_swap.next / 64 % g_swap.words]) {
+    n = g_swap.next / 64 % g_swap.words;
+    n = n * 64 + bsf(~g_swap.used[n]);
+    goto Found;
+  }
+  n = g_swap.words;
+  if (n * 64 >= (size_t)1 << (kLazyPageBits - 1)) return -1;
+  if (!(p = (u64 *)realloc(g_swap.used, (n * 2 + 64) * 8))) return -1;
+  memset(p + n, 0, (n + 64) * 8);
+  g_swap.used = p;
+  g_swap.words = n * 2 + 64;
+  n *= 64;
+Found:
+  g_swap.used[n / 64] |= (u64)1 << (n & 63);
+  g_swap.next = n + 1;
+  if (g_swap.next >= g_swap.words * 64) g_swap.next = 0;
+  return n;
+}
+
+// pages not used since the hand last came by: -> how many. (Used = a translation was made of
+// it, see FindPageTableEntry; they are all dropped before each eviction.)
+static long SwapPick(struct System *s, struct SwapPage *v, long want) {
+  u8 *mi;
+  u64 pt;
+  int level, laps = 0;
+  long n = 0;
+  i64 virt = g_swap.hand;
+  const u64 kind = PAGE_V | PAGE_U | PAGE_XD | PAGE_HOST;
+  while (n < want) {
+    if (virt >= 0x800000000000) {
+      virt = 0;
+      if (++laps == 3) break;
+    }
+    for (pt = s->cr3, level = 39;; level -= 9) {
+      mi = GetPageAddress(s, pt, level == 39) + ((virt >> level) & 511) * 8;
+      pt = LoadPte(mi);
+      if (level == 12 || !(pt & PAGE_V) || (pt & PAGE_PS)) break;
+    }
+    if (level > 12) {
+      virt = (virt & -((i64)1 << level)) + ((i64)1 << level);
+      continue;
+    }
+    do {
+      pt = LoadPte(mi);
+      // private memory, and not code: what is decoded or translated of that isn't looked up again
+      if ((pt & (kind | PAGE_RSRV | PAGE_MAP | PAGE_MUG | PAGE_LOCKS)) == kind) {
+        if ((pt & PAGE_ACC) && laps < 2) {
+          CasPte(mi, pt, pt & ~PAGE_ACC);
+        } else {
+          v[n].pslot = mi;
+          v[n].was = pt;
+          ++n;
+        }
+      }
+      mi += 8;
+      virt += 4096;
+    } while ((virt & 0x1fffff) && n < want);
+  }
+  g_swap.hand = virt;
+  return n;
+}
+
+static bool IsZeroPage(const u8 *p) {
+  int i;
+  u64 x;
+  for (i = 0; i < 4096; i += 8) {
+    memcpy(&x, p + i, 8);
+    if (x) return false;
+  }
+  return true;
+}
+
+// n pages, one after the other in the file, whose bytes are in g_swap.buf
+static bool SwapWrite(struct System *s, struct SwapPage *v, int n) {
+  u64 pt;
+  int i, fd;
+  bool kept;
+  ssize_t rc;
+  size_t got = 0, size = (size_t)n * 4096;
+  if (!n) return true;
+  fd = g_lazy[LazySlot(v[0].now)].fd;
+  while (got < size) {
+    rc = pwrite(fd, g_swap.buf + got, size - got, ((off_t)SwapIndex(v[0].now) << 12) + got);
+    if (rc > 0) {
+      got += rc;
+    } else if (!(rc == -1 && errno == EINTR)) {
+      break;
+    }
+  }
+  for (i = 0; i < n; ++i) {
+    kept = false;
+    if (got < size) {  // no room: the page stays (unless it was unmapped meanwhile)
+      for (;;) {
+        pt = LoadPte(v[i].pslot);
+        if (!(pt & PAGE_LAZY) || ((pt ^ v[i].now) & PAGE_TA)) break;
+        if (CasPte(v[i].pslot, pt,
+                   (pt & ~(PAGE_TA | PAGE_RSRV | PAGE_LAZY)) |
+                       (v[i].was & (PAGE_TA | PAGE_HOST)))) {
+          PutLazyPage(pt);
+          s->memstat.committed += 1;
+          s->memstat.reserved -= 1;
+          s->rss += 1;
+          kept = true;
+          break;
+        }
+      }
+    }
+    if (!kept) {
+      ClearPage(FindHostPage(v[i].was));
+      FreeAnonymousPage(s, FindHostPage(v[i].was));
+    }
+  }
+  return got == size;
+}
+
+static bool SwapEvict(struct System *s) {
+  u8 *page;
+  int k = 0;
+  u64 entry;
+  bool ok = true;
+  long i, n, gone = 0;
+  i64 idx = -1, last = -1;
+  struct SwapPage *v = g_swap.pages;
+  if (!(n = SwapPick(s, v, g_swap.batch))) return false;
+  LOCK(&g_lazy_lock);
+  g_lazy[g_swap.slot].refs += n;
+  UNLOCK(&g_lazy_lock);
+  for (i = 0; i < n && ok; ++i) {
+    if (idx == -1) {
+      LOCK(&g_lazy_lock);
+      idx = SwapTake();
+      UNLOCK(&g_lazy_lock);
+      if (idx == -1) break;
+    }
+    if (k && (k == kSwapPages || idx != last + 1)) {
+      ok = SwapWrite(s, v + i - k, k);
+      k = 0;
+      if (!ok) break;
+    }
+    entry = (v[i].was & ~(PAGE_TA | PAGE_HOST | PAGE_ACC)) | PAGE_RSRV | PAGE_LAZY |
+            (u64)g_swap.slot << (12 + kLazyPageBits) | (u64)idx << 12;
+    if (!CasPte(v[i].pslot, v[i].was, entry)) {  // a system call has it: it stays
+      if (k) {
+        ok = SwapWrite(s, v + i - k, k);
+        k = 0;
+      }
+      continue;
+    }
+    ++gone;
+    s->memstat.committed -= 1;
+    s->memstat.reserved += 1;
+    s->rss -= 1;
+    page = FindHostPage(v[i].was);
+    if (IsZeroPage(page) && CasPte(v[i].pslot, entry, entry & ~(PAGE_TA | PAGE_LAZY))) {
+      FreeAnonymousPage(s, page);
+      LOCK(&g_lazy_lock);  // (its place goes to the next one)
+      --g_lazy[g_swap.slot].refs;
+      UNLOCK(&g_lazy_lock);
+      if (k) {
+        ok = SwapWrite(s, v + i - k, k);
+        k = 0;
+      }
+      continue;
+    }
+    v[i].now = entry;
+    memcpy(g_swap.buf + k * 4096, page, 4096);
+    ++k;
+    last = idx;
+    idx = -1;
+  }
+  if (k && !SwapWrite(s, v + i - k, k)) ok = false;
+  LOCK(&g_lazy_lock);
+  if (idx != -1) {
+    g_swap.used[idx / 64] &= ~((u64)1 << (idx & 63));
+    g_swap.next = idx;
+  }
+  UNLOCK(&g_lazy_lock);
+  if (n - gone) PutLazyRef(g_swap.slot, n - gone);
+  SwapToDisk(g_lazy[g_swap.slot].fd);
+  return ok && gone;
+}
+
+static void AddPages(u8 *p, long n) {
+  long i;
   struct HostPage *h;
   LOCK(&g_allocator.lock);
-  if ((h = g_allocator.pages)) {
-    g_allocator.pages = h->next;
-    UNLOCK(&g_allocator.lock);
-    page = h->page;
-    FreeHostPage(h);
-    goto Finished;
-  } else {
-    UNLOCK(&g_allocator.lock);
-  }
-  n = 64;
-  page = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE,
-                           MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0);
-  if (!page) return -1;
-  LOCK(&g_allocator.lock);
-  for (i = n; i-- > 1;) {
+  for (i = n; i--;) {
     unassert((h = NewHostPage()));
-    h->page = page + i * 4096;
+    h->page = p + i * 4096;
     h->next = g_allocator.pages;
     g_allocator.pages = h;
   }
+  g_allocator.free += n;
+  g_swap.total += n;
   UNLOCK(&g_allocator.lock);
-Finished:
+}
+
+// makes room; the caller is safe
+static bool SwapOut(struct Machine *m) {
+  void *p;
+  bool ok = true;
+  int err = errno;
+  static bool said;
+  struct timespec now;
+  bool locked = SwapLock();
+  if (!locked) return false;
+  if (g_allocator.free < g_swap.low * 2) {
+    // the host may have memory again, now that another program has ended
+    now = GetTime();
+    if (CompareTime(now, g_swap.retry) >= 0) {
+      g_swap.retry = AddTime(now, FromMilliseconds(1000));
+      if ((p = AllocateBig(g_swap.sparelen, PROT_READ | PROT_WRITE,
+                           MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0))) {
+        FreeBig(p, g_swap.sparelen);
+        if ((p = AllocateBig(g_swap.batch * 4096, PROT_READ | PROT_WRITE,
+                             MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0))) {
+          AddPages((u8 *)p, g_swap.batch);
+          goto Done;
+        }
+      }
+    }
+    ok = false;
+    if (SwapOpen() && SwapStop(m)) {
+      ok = SwapEvict(m->system);
+      SwapResume();
+    }
+    if (!ok && !said) {
+      said = true;
+      LOGF("no room to swap: %s", DescribeHostErrno(errno));
+    }
+  }
+Done:
+  SwapUnlock(locked);
+  errno = err;
+  return ok;
+}
+
+// few pages are left
+static void SwapWanted(void) {
+  struct Machine *m = g_machine;
+  if (!m || atomic_load(&g_swap.owner) == m) return;
+  if (atomic_load(&m->running) || m->nofault) {
+    atomic_store(&g_swap.want, true);
+    atomic_store_explicit(&m->attention, true, memory_order_release);
+  } else if (m->insyscall) {
+    SwapOut(m);
+  }
+}
+
+// before a swapped page is read in by a system call, which keeps evictions away meanwhile
+void SwapRoom(void) {
+  if (g_allocator.free < g_swap.low) SwapWanted();
+}
+
+// between two instructions
+void SwapPoint(struct Machine *m) {
+  if (m->insyscall) return;
+  if (atomic_load(&g_swap.want) || atomic_load(&g_swap.stop)) {
+    SwapSafe(m);
+    if (atomic_exchange(&g_swap.want, false)) SwapOut(m);
+    SwapUnsafe(m);
+  }
+}
+
+// BLINK_SWAP_AT=<MB>: as if the host had no more than that (tests)
+static long SwapAt(void) {
+  static long at = -1;
+  const char *e;
+  if (at == -1) at = (e = getenv("BLINK_SWAP_AT")) ? atol(e) * 256 : 0;
+  return at;
+}
+
+// The host has no more memory: swap from here on, with what was kept for it.
+static bool SwapStart(void) {
+  u8 *p;
+  long n;
+  bool ok = false;
+  LOCK(&g_swap.stoplock);
+  if (atomic_load(&g_swapon)) {
+    ok = g_allocator.free > 0;  // another thread was here first
+  } else if (g_swap.spare) {
+    FreeBig(g_swap.spare, g_swap.sparelen);
+    g_swap.spare = 0;
+    n = g_swap.sparelen / 4096 / 4;  // the rest is for the emulator itself
+    if ((p = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE,
+                               MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0))) {
+      g_swap.batch = MIN(n / 2, 4096);
+      g_swap.low = MIN(n / 4, 2048);
+      if ((g_swap.buf = (u8 *)malloc(kSwapPages * 4096)) &&
+          (g_swap.pages = (struct SwapPage *)malloc(g_swap.batch * sizeof(*g_swap.pages)))) {
+        AddPages(p, n);
+        atomic_store(&g_swapon, true);
+        ok = true;
+      } else {
+        free(g_swap.buf);
+        FreeBig(p, n * 4096);
+      }
+    }
+  }
+  UNLOCK(&g_swap.stoplock);
+  return ok;
+}
+
+// keep a sixteenth of the program's memory (from 64 MB on) out of its reach
+static void SwapSpare(void) {
+  void *p;
+  size_t want;
+  if (atomic_load_explicit(&g_swapon, memory_order_relaxed)) return;
+  if (g_swap.total < 16384 || g_swap.sparelen / 4096 * 32 > g_swap.total) return;
+  LOCK(&g_swap.stoplock);
+  want = ROUNDUP((size_t)g_swap.total * 4096 / 16, 65536);
+  if (!atomic_load(&g_swapon) && g_swap.sparelen < want &&
+      (p = AllocateBig(want, PROT_READ | PROT_WRITE, MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0))) {
+    FreeBig(g_swap.spare, g_swap.sparelen);
+    g_swap.spare = p;
+    g_swap.sparelen = want;
+  }
+  UNLOCK(&g_swap.stoplock);
+}
+
+u64 AllocateAnonymousPage(struct System *s) {
+  u8 *page;
+  size_t i, n = 64;
+  struct HostPage *h;
+  if (UNLIKELY(atomic_load_explicit(&g_swapon, memory_order_relaxed)) &&
+      g_allocator.free < g_swap.low) {
+    SwapWanted();
+  }
+  for (;;) {
+    LOCK(&g_allocator.lock);
+    if ((h = g_allocator.pages)) {
+      g_allocator.pages = h->next;
+      --g_allocator.free;
+      UNLOCK(&g_allocator.lock);
+      break;
+    }
+    UNLOCK(&g_allocator.lock);
+    if ((!SwapAt() || g_swap.total < SwapAt() || atomic_load(&g_swapon)) &&
+        (page = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE,
+                                  MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0))) {
+      AddPages(page, n);
+      SwapSpare();
+    } else if (!SwapStart()) {
+      return -1;
+    }
+  }
+  page = h->page;
+  FreeHostPage(h);
   s->rss += 1;
   i = TrackHostPage(page);
   unassert(!(i & ~PAGE_TA));
@@ -1099,7 +1674,7 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
     return true;  // call is responsible for freeing
   } else if (entry & PAGE_RSRV) {
     s->memstat.reserved -= 1;
-    if (entry & PAGE_LAZY) PutLazyPages(entry, 1);
+    if (entry & PAGE_LAZY) PutLazyPage(entry);
     return false;
   } else {
     unassert(!"impossible memory");
@@ -1201,8 +1776,10 @@ static void RemoveVirtual(struct System *s, i64 virt, i64 size,
         // crawl an old pointer to a free page table. free page
         // tables may be crawled because they always get zero'd
         // before being put into a freelist fifo that cools off
+        bool locked = SwapLock();
         FreePageTable(s, GetPageAddress(s, LoadPte(pde), i == 39));
         StorePte(pde, 0);
+        SwapUnlock(locked);
       }
       break;
     }
@@ -1618,7 +2195,8 @@ i64 GetAnonymousFlags(struct System *s, i64 virt, i64 size) {
   while (virt < end) {
     if (!(mi = FindPteSlot(s, virt, false, &is2m))) return -1;
     pt = LoadPte(mi);
-    if (pt & (PAGE_MAP | PAGE_MUG | PAGE_FILE | PAGE_LAZY)) return -1;
+    if (pt & (PAGE_MAP | PAGE_MUG | PAGE_FILE)) return -1;
+    if ((pt & PAGE_LAZY) && !IsSwapEntry(pt)) return -1;
     if (!first) {
       first = 1;
       flags = pt & kind;
@@ -1637,6 +2215,7 @@ bool MoveVirtual(struct System *s, i64 from, i64 to, i64 size) {
   u64 a, b;
   u8 *pa, *pb;
   bool is2m, ok = true;
+  bool locked = SwapLock();
   for (i = 0; i < size;) {
     if (!(pa = FindPteSlot(s, from + i, false, &is2m))) {
       ok = false;
@@ -1646,7 +2225,7 @@ bool MoveVirtual(struct System *s, i64 from, i64 to, i64 size) {
       i = ((from + i) & -(i64)0x200000) + 0x200000 - from;
       continue;
     }
-    if (!(LoadPte(pa) & PAGE_RSRV)) {
+    if (!(LoadPte(pa) & PAGE_RSRV) || (LoadPte(pa) & PAGE_LAZY)) {
       if (!(pb = FindPteSlot(s, to + i, true, &is2m))) {
         ok = false;
         break;
@@ -1664,6 +2243,7 @@ bool MoveVirtual(struct System *s, i64 from, i64 to, i64 size) {
     }
     i += 4096;
   }
+  SwapUnlock(locked);
   InvalidateSystem(s, true, false);
   return ok;
 }
