@@ -264,6 +264,14 @@ void PutLazyPage(u64 entry) {
 // code and data are touched in runs, and each read is a call to the kernel.
 #define kLazyAround 16
 
+// a thread's own, for good: a program that swaps needs it all the time
+static u8 *SwapBuffer(void) {
+  struct Machine *m = g_machine;
+  if (!m) return 0;
+  if (!m->swapbuf) m->swapbuf = (u8 *)malloc(kLazyAround * 4096);
+  return m->swapbuf;
+}
+
 // the neighbours in pslot's page table that are the file's next pages, not read yet: -> their
 // range [*lo, *hi) in pages from pslot's
 static void LazyAround(u8 *pslot, u64 entry, i64 pgno, i64 size, int *lo, int *hi) {
@@ -315,11 +323,10 @@ u64 ReadLazyPage(struct System *s, u8 *pslot, u64 entry) {
     if (n < hi - lo) {
     } else if (!swap) {
       rc = VfsPreadv(fd, iov, n, offset + ((i64)lo << 12));
-    } else if ((all = (u8 *)malloc(x))) {  // (one read for the walios kernel, not n)
+    } else if ((all = SwapBuffer())) {  // (one read for the walios kernel, not n)
       if ((rc = pread(fd, all, x, offset + ((i64)lo << 12))) == (ssize_t)x) {
         for (i = 0; i < n; ++i) memcpy(iov[i].iov_base, all + i * 4096, 4096);
       }
-      free(all);
     }
     if (rc == (ssize_t)x) {
       for (i = 0; i < n; ++i) {
@@ -572,6 +579,7 @@ static void FreeMachineUnlocked(struct Machine *m) {
   CollectPageLocks(m);
   CollectGarbage(m, 0);
   free(m->pagelocks.p);
+  free(m->swapbuf);
   free(m->freelist.p);
 #ifdef BLINK_BLOCKCACHE
   FreeBlockCache(m);
@@ -698,6 +706,7 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
 #endif
     ResetInstructionCache(m);
     m->insyscall = false;
+    m->swapbuf = 0;
     m->invalidated = true;  // the translations are the parent's, for its system call
     m->nofault = false;
     m->sysdepth = 0;

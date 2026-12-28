@@ -448,6 +448,7 @@ struct Machine {               //
   _Atomic(bool) killed;                  // [attention] slay this thread
   _Atomic(bool) invalidated;             // the tlb must be flushed
   _Atomic(bool) running;                 // may hold host addresses of pages it hasn't locked
+  u8 *swapbuf;                           // pages of the swap file are read in here
   bool restored;                         // [attention] rt_sigreturn()'d
   bool selfmodifying;                    // [attention] need usmc restore
   bool reserving;                        //

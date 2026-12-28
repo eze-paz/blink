@@ -2658,11 +2658,63 @@ static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   return rc;
 }
 
+// The host takes so many pieces a call, and a buffer's pages are in as many as there are of them
+// once memory has been in use for a while: a big one goes in parts, as programs don't expect less
+// than they asked for of a file, or of a write that may wait. (offset -1: the file's position)
+static i64 MoveBytes(struct Machine *m, i32 fildes, i64 addr, u64 size, i64 offset, bool write,
+                     ssize_t (*impl)(int, const struct iovec *, int)) {
+  i64 rc;
+  int i;
+  bool more;
+  struct stat st;
+  struct Iovs iv;
+  u64 done = 0, part, got;
+#define MOVE_BYTES                                                                            \
+  (offset == -1 ? impl(fildes, iv.p, iv.i)                                                    \
+   : write      ? VfsPwritev(fildes, iv.p, iv.i, offset + done)                               \
+                : VfsPreadv(fildes, iv.p, iv.i, offset + done))
+  do {
+    part = size - done;
+    if (atomic_load_explicit(&g_swapon, memory_order_relaxed)) {
+      part = MIN(part, 4 << 20);  // these pages stay in memory until it is done
+    }
+    InitIovs(&iv);
+    if ((rc = AppendIovsReal(m, &iv, addr + done, part, write ? PROT_READ : PROT_WRITE)) != -1) {
+      for (got = i = 0; i < iv.i; ++i) got += iv.p[i].iov_len;
+      if (!done) {
+        RESTARTABLE(rc = MOVE_BYTES);
+      } else {
+        rc = MOVE_BYTES;
+      }
+    }
+    FreeIovs(&iv);
+    if (rc == -1) {
+      if (!done) return -1;
+      break;
+    }
+    done += rc;
+    more = rc > 0 && rc == got && done < size &&
+           (write || (!VfsFstat(fildes, &st) && S_ISREG(st.st_mode)));
+    if (more) {
+      --m->sysdepth;
+      CollectPageLocks(m);
+      ++m->sysdepth;
+      atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+    }
+  } while (more);
+#undef MOVE_BYTES
+  if (write) {
+    SetReadAddr(m, addr, done);
+  } else {
+    SetWriteAddr(m, addr, done);
+  }
+  return done;
+}
+
 static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   i64 rc;
   int oflags;
   struct Fd *fd;
-  struct Iovs iv;
   ssize_t (*readv_impl)(int, const struct iovec *, int);
   if (size > NUMERIC_MAX(size_t)) return eoverflow();
   LOCK(&m->system->fds.lock);
@@ -2678,12 +2730,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
   if (size) {
-    InitIovs(&iv);
-    if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
-      RESTARTABLE(rc = readv_impl(fildes, iv.p, iv.i));
-      if (rc != -1) SetWriteAddr(m, addr, rc);
-    }
-    FreeIovs(&iv);
+    rc = MoveBytes(m, fildes, addr, size, -1, false, readv_impl);
   } else {
     rc = 0;
   }
@@ -2694,7 +2741,6 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   i64 rc;
   int oflags;
   struct Fd *fd;
-  struct Iovs iv;
   ssize_t (*writev_impl)(int, const struct iovec *, int);
   if (size > NUMERIC_MAX(size_t)) return eoverflow();
   LOCK(&m->system->fds.lock);
@@ -2710,12 +2756,7 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_RDONLY) return ebadf();
   if (size) {
-    InitIovs(&iv);
-    if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
-      RESTARTABLE(rc = writev_impl(fildes, iv.p, iv.i));
-      if (rc != -1) SetReadAddr(m, addr, rc);
-    }
-    FreeIovs(&iv);
+    rc = MoveBytes(m, fildes, addr, size, -1, true, writev_impl);
   } else {
     rc = 0;
   }
@@ -2747,16 +2788,11 @@ static long CheckFdAccess(struct Machine *m, i32 fildes, bool writable,
 static i64 SysPread(struct Machine *m, i32 fildes, i64 addr, u64 size,
                     u64 offset) {
   ssize_t rc;
-  struct Iovs iv;
   if (size > NUMERIC_MAX(size_t)) return eoverflow();
   if (CheckFdAccess(m, fildes, false, EBADF) == -1) return -1;
   if (size) {
-    InitIovs(&iv);
-    if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
-      RESTARTABLE(rc = VfsPreadv(fildes, iv.p, iv.i, offset));
-      if (rc != -1) SetWriteAddr(m, addr, rc);
-    }
-    FreeIovs(&iv);
+    if ((i64)offset < 0) return einval();
+    rc = MoveBytes(m, fildes, addr, size, offset, false, 0);
   } else {
     rc = 0;
   }
@@ -2766,16 +2802,11 @@ static i64 SysPread(struct Machine *m, i32 fildes, i64 addr, u64 size,
 static i64 SysPwrite(struct Machine *m, i32 fildes, i64 addr, u64 size,
                      u64 offset) {
   ssize_t rc;
-  struct Iovs iv;
   if (size > NUMERIC_MAX(size_t)) return eoverflow();
   if (CheckFdAccess(m, fildes, true, EBADF) == -1) return -1;
   if (size) {
-    InitIovs(&iv);
-    if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
-      RESTARTABLE(rc = VfsPwritev(fildes, iv.p, iv.i, offset));
-      if (rc != -1) SetReadAddr(m, addr, rc);
-    }
-    FreeIovs(&iv);
+    if ((i64)offset < 0) return einval();
+    rc = MoveBytes(m, fildes, addr, size, offset, true, 0);
   } else {
     rc = 0;
   }
