@@ -2633,6 +2633,9 @@ void Actor(struct Machine *mm) {
 
 void Blink(struct Machine *m) {
   int rc;
+#ifdef __wasm__
+  WaliThreadReg(m->tid, &m->remotesigs, &m->attention);
+#endif
   for (;;) {
     if (!(rc = sigsetjmp(m->onhalt, 1))) {
       m->canhalt = true;

@@ -517,6 +517,10 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     atomic_store(&m->system->sigfdgot, 0);
 #endif
     RemoveOtherThreads(m->system);
+#ifdef __wasm__
+    m->remotesigs = 0;
+    WaliThreadReg(m->tid, &m->remotesigs, &m->attention);
+#endif
 #ifdef BLINK_WASMJIT
     ForgetWasmJit(m);  // the child instance's table lacks the generated functions
 #endif
@@ -558,9 +562,6 @@ static void *OnSpawn(void *arg) {
   struct Machine *m = (struct Machine *)arg;
   THR_LOGF("pid=%d tid=%d OnSpawn", m->system->pid, m->tid);
   m->thread = pthread_self();
-#ifdef __wasm__
-  WaliThreadReg(m->tid, &m->remotesigs, &m->attention);
-#endif
   if (!(rc = sigsetjmp(m->onhalt, 1))) {
     m->canhalt = true;
     unassert(!pthread_sigmask(SIG_SETMASK, &m->spawn_sigmask, 0));
@@ -5928,10 +5929,10 @@ static int SysTgkill(struct Machine *m, int pid, int tid, int sig) {
   if (pid < 1 || tid < 1) return einval();
   if (pid != m->system->pid) {  // a thread of another process (Wine's server stops threads so)
     if (!(0 <= sig && sig <= 64)) return einval();
-    if (tid == pid) return SysKill(m, pid, sig);
 #ifdef __wasm__
     long long rc;
     if ((rc = WaliThreadKill(pid, tid, sig)) < 0) {
+      if (tid == pid) return SysKill(m, pid, sig);  // not one of Blink's
       errno = -rc;
       return -1;
     }

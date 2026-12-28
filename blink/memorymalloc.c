@@ -573,7 +573,7 @@ struct System *NewSystem(struct XedMachineMode mode) {
 static void FreeMachineUnlocked(struct Machine *m) {
   THR_LOGF("pid=%d tid=%d FreeMachine", m->system->pid, m->tid);
 #ifdef __wasm__
-  if (m->tid != m->system->pid) WaliThreadReg(m->tid, 0, 0);
+  WaliThreadReg(m->tid, 0, 0);
 #endif
   UnlockRobustFutexes(m);
   if (IsMakingPath(m)) {
