@@ -548,11 +548,19 @@ static int SysVfork(struct Machine *m) {
   return SysFork(m);
 }
 
+#ifdef __wasm__
+__attribute__((import_module("wali"), import_name("SYS_thread_kill"))) long long WaliThreadKill(
+    int, int, int);
+#endif
+
 static void *OnSpawn(void *arg) {
   int rc;
   struct Machine *m = (struct Machine *)arg;
   THR_LOGF("pid=%d tid=%d OnSpawn", m->system->pid, m->tid);
   m->thread = pthread_self();
+#ifdef __wasm__
+  WaliThreadReg(m->tid, &m->remotesigs, &m->attention);
+#endif
   if (!(rc = sigsetjmp(m->onhalt, 1))) {
     m->canhalt = true;
     unassert(!pthread_sigmask(SIG_SETMASK, &m->spawn_sigmask, 0));
@@ -4655,6 +4663,7 @@ static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
   CatchBlockedSignals(m, set);
   atomic_fetch_or(&m->system->sigwaiting, set);
   for (;;) {
+    TakeRemoteSignals(m);
     if ((got = m->signals & set)) {
       sig = bsf(got) + 1;
       m->signals &= ~((u64)1 << (sig - 1));
@@ -5819,6 +5828,7 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
 
 static int SysSigpending(struct Machine *m, i64 setaddr) {
   u8 word[8];
+  TakeRemoteSignals(m);
   Write64(word, m->signals | atomic_load(&m->system->sigfdgot));
   return CopyToUserWrite(m, setaddr, word, 8);
 }
@@ -5916,7 +5926,20 @@ static int SysTkill(struct Machine *m, int tid, int sig) {
 
 static int SysTgkill(struct Machine *m, int pid, int tid, int sig) {
   if (pid < 1 || tid < 1) return einval();
-  if (pid != m->system->pid) return eperm();
+  if (pid != m->system->pid) {  // a thread of another process (Wine's server stops threads so)
+    if (!(0 <= sig && sig <= 64)) return einval();
+    if (tid == pid) return SysKill(m, pid, sig);
+#ifdef __wasm__
+    long long rc;
+    if ((rc = WaliThreadKill(pid, tid, sig)) < 0) {
+      errno = -rc;
+      return -1;
+    }
+    return 0;
+#else
+    return eperm();
+#endif
+  }
 #ifdef HAVE_THREADS
   return SysTkill(m, tid, sig);
 #else

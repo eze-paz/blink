@@ -44,6 +44,7 @@
 #include "blink/map.h"
 #include "blink/pml4t.h"
 #include "blink/random.h"
+#include "blink/signal.h"
 #include "blink/thread.h"
 #include "blink/timespec.h"
 #include "blink/types.h"
@@ -571,6 +572,9 @@ struct System *NewSystem(struct XedMachineMode mode) {
 
 static void FreeMachineUnlocked(struct Machine *m) {
   THR_LOGF("pid=%d tid=%d FreeMachine", m->system->pid, m->tid);
+#ifdef __wasm__
+  if (m->tid != m->system->pid) WaliThreadReg(m->tid, 0, 0);
+#endif
   UnlockRobustFutexes(m);
   if (IsMakingPath(m)) {
     AbandonJit(&m->system->jit, m->path.jb);
@@ -718,6 +722,7 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
     m->sysdepth = 0;
     m->sigdepth = 0;
     m->signals = 0;
+    m->remotesigs = 0;
   } else {
     memset(m, 0, sizeof(*m));
     ResetCpu(m);

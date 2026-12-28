@@ -295,12 +295,27 @@ void SigRestore(struct Machine *m) {
   atomic_store_explicit(&m->attention, true, memory_order_release);
 }
 
+// Signals another process sent to this thread (tgkill): the walios kernel sets the bits and
+// `attention`, and interrupts what the thread is blocked in (see SysTgkill).
+void TakeRemoteSignals(struct Machine *m) {
+  int sig;
+  u64 got;
+  if (!atomic_load_explicit(&m->remotesigs, memory_order_relaxed)) return;
+  got = atomic_exchange(&m->remotesigs, 0);
+  while (got) {
+    sig = bsf(got) + 1;
+    got &= got - 1;
+    EnqueueSignal(m, sig);
+  }
+}
+
 static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
   int sig;
   i64 handler;
   u64 signals;
   if (delivered) *delivered = 0;
   if (restart) *restart = true;
+  TakeRemoteSignals(m);
   // look for a pending signal that isn't currently masked
   while ((signals = m->signals & ~m->sigmask)) {
     sig = bsr(signals) + 1;
@@ -376,6 +391,7 @@ void EnqueueSignal(struct Machine *m, int sig) {
 void CheckForSignals(struct Machine *m) {
   int sig;
   if (!atomic_load_explicit(&m->killed, memory_order_acquire)) SwapPoint(m);
+  TakeRemoteSignals(m);
   if (atomic_load_explicit(&m->killed, memory_order_acquire)) {
     SysExit(m, 0);
 #ifndef DISABLE_JIT
@@ -388,6 +404,7 @@ void CheckForSignals(struct Machine *m) {
       TerminateSignal(m, sig, 0);
     }
   } else {
-    atomic_store_explicit(&m->attention, false, memory_order_relaxed);
+    atomic_store(&m->attention, false);
+    if (atomic_load(&m->remotesigs)) atomic_store(&m->attention, true);  // came just now
   }
 }

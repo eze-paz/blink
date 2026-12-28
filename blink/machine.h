@@ -442,6 +442,7 @@ struct Machine {               //
   struct JitPath path;                   // under construction jit route
   _Atomicish(u64) signals;               // [attention] pending delivery
   _Atomicish(u64) sigmask;               // signals that've been blocked
+  _Atomic(u64) remotesigs;               // [attention] other processes' tgkill()s
   i64 bofram[2];                         // helps debug bootloading code
   i64 faultaddr;                         // used for tui error reporting
   struct System *system;                 //
