@@ -2365,12 +2365,13 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
     INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(fildes, &msg, flags));
     if (rc != -1) {
       Write32(gm.flags, UnXlatMsgFlags(msg.msg_flags));
-      unassert(CopyToUserWrite(m, msgaddr, &gm, sizeof(gm)) != -1);
 #ifndef DISABLE_ANCILLARY
       if (ReceiveAncillary(m, &gm, &msg, flags) == -1) {
         return -1;
       }
 #endif
+      // (after the control data: its length and MSG_CTRUNC go back too)
+      unassert(CopyToUserWrite(m, msgaddr, &gm, sizeof(gm)) != -1);
       if (Read64(gm.name)) {
         StoreSockaddr(m, Read64(gm.name),
                       msgaddr + offsetof(struct msghdr_linux, namelen),
