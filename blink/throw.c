@@ -79,7 +79,7 @@ void HaltMachine(struct Machine *m, int code) {
     case kMachineUndefinedInstruction:
       RestoreIp(m);
       m->faultaddr = m->ip;
-      DeliverSignalToUser(m, SIGILL_LINUX, ILL_ILLOPC_LINUX);
+      DeliverSignalToUser(m, SIGILL_LINUX, ILL_ILLOPN_LINUX);
       break;
     case kMachineProtectionFault:
       RestoreIp(m);

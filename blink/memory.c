@@ -548,14 +548,24 @@ u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
   }
 }
 
+// the address of memory about to be written: it has to be writable
+u8 *ResolveAddressWrite(struct Machine *m, i64 v) {
+  u8 *r;
+  u64 need;
+  if (HasLinearMapping()) return ToHost(v);
+  need = Cpl(m) == 3 ? PAGE_U | PAGE_RW : 0;
+  if ((r = LookupAddress2(m, v, need, need))) return r;
+  ThrowSegmentationFault(m, v);
+}
+
 static u8 *AccessRam2(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp,
-                      bool copy, bool protect_rom) {
+                      bool copy, bool write) {
   u8 *a, *b;
   unsigned k;
   unassert(n <= 4096);
   if ((v & 4095) + n <= 4096) {
-    a = ResolveAddress(m, v);
-    if (!protect_rom || !IsRomAddress(m, a)) return a;
+    a = write ? ResolveAddressWrite(m, v) : ResolveAddress(m, v);
+    if (!write || !IsRomAddress(m, a)) return a;
     if (copy) memcpy(tmp, a, n);
     return tmp;
   }
@@ -563,13 +573,13 @@ static u8 *AccessRam2(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp,
   k = 4096;
   k -= v & 4095;
   unassert(k <= 4096);
-  a = ResolveAddress(m, v);
-  b = ResolveAddress(m, v + k);
+  a = write ? ResolveAddressWrite(m, v) : ResolveAddress(m, v);
+  b = write ? ResolveAddressWrite(m, v + k) : ResolveAddress(m, v + k);
   if (copy) {
     memcpy(tmp, a, k);
     memcpy(tmp + k, b, n - k);
   }
-  if (protect_rom) {
+  if (write) {
     if (IsRomAddress(m, a)) a = NULL;
     if (IsRomAddress(m, b)) b = NULL;
   }
