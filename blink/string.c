@@ -28,6 +28,7 @@
 #include "blink/bus.h"
 #include "blink/endian.h"
 #include "blink/flags.h"
+#include "blink/likely.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/modrm.h"

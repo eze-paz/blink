@@ -36,6 +36,7 @@
 #include "blink/errno.h"
 #include "blink/fds.h"
 #include "blink/jit.h"
+#include "blink/likely.h"
 #include "blink/linux.h"
 #include "blink/log.h"
 #include "blink/machine.h"
