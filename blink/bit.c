@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/bus.h"
 #include "blink/flags.h"
+#include "blink/live.h"
 #include "blink/machine.h"
 #include "blink/modrm.h"
 #include "blink/rde.h"
@@ -58,6 +59,7 @@ void OpBit(P) {
   } else {
     v = MaskAddress(Eamode(rde), ComputeAddress(A) + bitdisp);
     p = ReserveAddress(m, v, 1 << w, op != 4);
+    if (m->stashaddr && Lock(rde)) LiveLock(A, 1 << w);
   }
   if (Lock(rde)) LockBus(p);
   y = 1;

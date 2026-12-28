@@ -38,6 +38,7 @@
 #include "blink/likely.h"
 #include "blink/linux.h"
 #include "blink/log.h"
+#include "blink/live.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/map.h"
@@ -579,6 +580,8 @@ static void FreeMachineUnlocked(struct Machine *m) {
   CollectGarbage(m, 0);
   free(m->pagelocks.p);
   free(m->swapbuf);
+  free(m->livecache);
+  free(m->livecopies);
   free(m->freelist.p);
 #ifdef BLINK_BLOCKCACHE
   FreeBlockCache(m);
@@ -663,6 +666,7 @@ void RemoveOtherThreads(struct System *s) {
 
 void FreeSystem(struct System *s) {
   THR_LOGF("pid=%d FreeSystem", s->pid);
+  LiveDropAll();
   unassert(dll_is_empty(s->machines));  // Use KillOtherThreads & FreeMachine
   FreeHostPages(s);
   unassert(!pthread_mutex_destroy(&s->machines_lock));
@@ -698,6 +702,9 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
   if (parent) {
     memcpy(m, parent, sizeof(*m));
     memset(&m->path, 0, sizeof(m->path));
+    m->livecache = 0;
+    m->livecopies = 0;
+    m->nlivecopies = 0;
     memset(&m->freelist, 0, sizeof(m->freelist));
     memset(&m->pagelocks, 0, sizeof(m->pagelocks));
 #ifdef BLINK_BLOCKCACHE
@@ -737,6 +744,7 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
 
 void CollectGarbage(struct Machine *m, size_t mark) {
   long i;
+  if (m->nlivecopies) LiveCommit(m, mark);
   for (i = mark; i < m->freelist.n; ++i) {
     free(m->freelist.p[i]);
   }
@@ -1643,13 +1651,18 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
   long pagesize;
   unassert(entry & PAGE_V);
   if (entry & PAGE_FILE) UnmarkFilePage(s, virt);
-  if (!(entry & PAGE_XD) && !(entry & PAGE_RSRV)) {
+  if (!(entry & PAGE_XD) && (entry & (PAGE_RSRV | PAGE_SHM)) != PAGE_RSRV) {
     *executable_code_was_made_non_executable = true;
 #ifndef DISABLE_JIT
     if (!IsJitDisabled(&s->jit)) {
       ResetJitPage(&s->jit, virt);
     }
 #endif
+  }
+  if (entry & PAGE_SHM) {
+    s->memstat.reserved -= 1;
+    LiveUnmap(entry, virt);
+    return false;
   }
   if ((entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST) {
     unassert(~entry & PAGE_RSRV);
@@ -1857,6 +1870,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   unassert(s->mode.omode == XED_MODE_LONG);
 
   // determine memory protection
+  u32 seg;
+  u64 live = 0;  // of the next page: its segment and place there (live.c)
   prot = GetProtection(flags);
   sysprot = DetermineHostProtection(prot);
 
@@ -1974,6 +1989,12 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     flags |= PAGE_HOST | PAGE_MAP;
     vss_delta += pages;
     rss_delta += pages;
+  } else if (shared && (fd == -1 || !FindSharedRun(fd, offset, ROUNDUP(size, 4096))) &&
+             (seg = LiveSegment(fd, fd == -1 ? 0 : offset, size, prot))) {
+    vss_delta += pages;
+    s->memstat.reserved += pages;
+    flags |= PAGE_SHM | PAGE_RSRV;
+    live = (u64)seg << 34 | (fd == -1 ? 0 : offset);
   } else if (fd != -1 || shared) {
     vss_delta += pages;
     s->memstat.reserved += pages;
@@ -2012,7 +2033,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
         pt = LoadPte(mi);
         if (level == 21 && !(pt & PAGE_V) && IsWhole2M(virt, end) &&
             (flags & PAGE_RSRV) &&
-            !(flags & (PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_FILE))) {
+            !(flags & (PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_FILE | PAGE_SHM))) {
           StorePte(mi, flags | kReserve2M);
           virt += 0x200000;
           goto Mapped;
@@ -2040,7 +2061,10 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           ++rss_delta;
         } else
 #endif
-        if (lazy != -1) {
+        if (flags & PAGE_SHM) {
+          entry = live | flags | PAGE_V;
+          live += 4096;
+        } else if (lazy != -1) {
           entry = (u64)lazy << (12 + kLazyPageBits) | (u64)offset | PAGE_LAZY |
                   PAGE_V | (flags & ~(PAGE_MAP | PAGE_MUG | PAGE_HOST));
           offset += 4096;
@@ -2164,6 +2188,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           // (rss_delta is 0 when as many pages came as went: threads still have to forget the old ones)
           InvalidateSystem(s, replaced || mutated || rss_delta,
                            executable_code_was_made_non_executable);
+          LiveDrop();
           return result;
         }
         if (level != 12 || ++ti == 512) {
@@ -2208,7 +2233,7 @@ i64 GetAnonymousFlags(struct System *s, i64 virt, i64 size) {
   while (virt < end) {
     if (!(mi = FindPteSlot(s, virt, false, &is2m))) return -1;
     pt = LoadPte(mi);
-    if (pt & (PAGE_MAP | PAGE_MUG | PAGE_FILE)) return -1;
+    if (pt & (PAGE_MAP | PAGE_MUG | PAGE_FILE | PAGE_SHM)) return -1;
     if ((pt & PAGE_LAZY) && !IsSwapEntry(pt)) return -1;
     if (!first) {
       first = 1;
@@ -2322,7 +2347,8 @@ int FreeVirtual(struct System *s, i64 virt, i64 size) {
   s->vss += vss_delta;
   s->rss += rss_delta;
   s->memchurn -= vss_delta;
-  InvalidateSystem(s, !!rss_delta, executable_code_was_made_non_executable);
+  InvalidateSystem(s, rss_delta || LiveUnmapped(), executable_code_was_made_non_executable);
+  LiveDrop();
   return rc;
 }
 
@@ -2494,7 +2520,8 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
             executable_code_was_made_non_executable = true;
           }
           // check for exec -> non-exec
-          if (!(pt & PAGE_XD) && (pt2 & PAGE_XD) && !(pt & PAGE_RSRV)) {
+          if (!(pt & PAGE_XD) && (pt2 & PAGE_XD) &&
+              (pt & (PAGE_RSRV | PAGE_SHM)) != PAGE_RSRV) {
             executable_code_was_made_non_executable = true;
 #ifdef HAVE_JIT
             if (!IsJitDisabled(&s->jit)) {
@@ -2596,6 +2623,8 @@ int SyncVirtual(struct System *s, i64 virt, i64 size, int sysflags) {
         if (HasLinearMapping() && (pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
                                       (PAGE_HOST | PAGE_MAP)) {
           AddPageToRanges(&ranges, virt, end);
+        } else if (pt & PAGE_SHM) {
+          if (sysflags & MS_SYNC) LiveSync(pt, 1);
         } else if ((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
                    (PAGE_HOST | PAGE_MAP | PAGE_MUG)) {
           u8 *page, *real;

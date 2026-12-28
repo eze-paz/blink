@@ -229,7 +229,8 @@ static relegated void OpXlatAlBbb(P) {
   v = MaskAddress(Eamode(rde), Get64(m->bx) + Get8(m->ax));
   v = DataSegment(A, v);
   SetReadAddr(m, v, 1);
-  m->al = Load8(ResolveAddress(m, v));
+  u8 b[1];
+  m->al = Load8(Load(m, v, 1, b));
 }
 
 static void OpXchgZvqp(P) {
@@ -243,7 +244,7 @@ static void OpXchgZvqp(P) {
 static void OpCmpxchg8b(P) {
   uint8_t *p;
   uint32_t d, a;
-  p = GetModrmRegisterXmmPointerRead8(A);
+  p = GetModrmRegisterXmmPointerWrite8(A);
   if (Lock(rde)) LockBus(p);
   a = Read32(p + 0);
   d = Read32(p + 4);
@@ -262,7 +263,7 @@ static void OpCmpxchg8b(P) {
 static void OpCmpxchg16b(P) {
   uint8_t *p;
   uint64_t d, a;
-  p = GetModrmRegisterXmmPointerRead16(A);
+  p = GetModrmRegisterXmmPointerWrite16(A);
   if (Lock(rde)) LockBus(p);
   a = Read64(p + 0);
   d = Read64(p + 8);
@@ -345,27 +346,31 @@ static void OpBswapZvqp(P) {
 }
 
 static void OpMovAlOb(P) {
-  i64 addr = AddressOb(A);
-  SetWriteAddr(m, addr, 1);
-  Put8(m->ax, Load8(ResolveAddress(m, addr)));
+  u8 b[1];
+  Put8(m->ax, Load8(Load(m, AddressOb(A), 1, b)));
 }
 
 static void OpMovObAl(P) {
+  u8 b[1];
+  void *p[2];
   i64 addr = AddressOb(A);
-  SetReadAddr(m, addr, 1);
-  Store8(ResolveAddressWrite(m, addr), Get8(m->ax));
+  Store8(BeginStore(m, addr, 1, p, b), Get8(m->ax));
+  EndStore(m, addr, 1, p, b);
 }
 
 static void OpMovRaxOvqp(P) {
+  u8 b[8];
   i64 v = DataSegment(A, disp);
-  SetReadAddr(m, v, 1 << RegLog2(rde));
-  WriteRegister(rde, m->ax, ReadMemory(rde, ResolveAddress(m, v)));
+  WriteRegister(rde, m->ax, ReadMemory(rde, Load(m, v, 1 << RegLog2(rde), b)));
 }
 
 static void OpMovOvqpRax(P) {
+  u8 b[8];
+  void *p[2];
   i64 v = DataSegment(A, disp);
-  SetWriteAddr(m, v, 1 << RegLog2(rde));
-  WriteMemory(rde, ResolveAddressWrite(m, v), Get64(m->ax));
+  size_t n = 1 << RegLog2(rde);
+  WriteMemory(rde, BeginStore(m, v, n, p, b), Get64(m->ax));
+  EndStore(m, v, n, p, b);
 }
 
 static void OpMovEbGb(P) {

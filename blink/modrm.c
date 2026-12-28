@@ -21,6 +21,8 @@
 #include "blink/assert.h"
 #include "blink/builtin.h"
 #include "blink/endian.h"
+#include "blink/likely.h"
+#include "blink/live.h"
 #include "blink/machine.h"
 #include "blink/x86.h"
 
@@ -122,7 +124,12 @@ u8 *ComputeReserveAddressRead8(P) {
 }
 
 u8 *ComputeReserveAddressWrite(P, size_t n) {
-  return ReserveAddress(m, ComputeAddress(A), n, true);
+  u8 *p = ReserveAddress(m, ComputeAddress(A), n, true);
+  if (UNLIKELY(m->stashaddr) &&
+      (Lock(rde) || Mopcode(rde) == 0x86 || Mopcode(rde) == 0x87)) {
+    LiveLock(A, n);
+  }
+  return p;
 }
 
 u8 *ComputeReserveAddressWrite1(P) {
@@ -293,27 +300,29 @@ u8 *GetModrmRegisterXmmPointerWrite16(P) {
   return GetModrmRegisterXmmPointerWrite(A, 16);
 }
 
-static u8 *GetVectorAddress(P, size_t n) {
+static u8 *GetVectorAddress(P, size_t n, bool writable) {
   u8 *p;
   i64 v;
   if (IsModrmRegister(rde)) {
     p = XmmRexbRm(m, rde);
   } else {
     v = ComputeAddress(A);
-    SetReadAddr(m, v, n);
-    if ((v & (n - 1)) || !(p = LookupAddress(m, v))) {
-      ThrowSegmentationFault(m, v);
-    }
+    if (v & (n - 1)) ThrowSegmentationFault(m, v);
+    p = ReserveAddress(m, v, n, writable);
   }
   return p;
 }
 
 u8 *GetMmxAddress(P) {
-  return GetVectorAddress(A, 8);
+  return GetVectorAddress(A, 8, false);
 }
 
 u8 *GetXmmAddress(P) {
-  return GetVectorAddress(A, 16);
+  return GetVectorAddress(A, 16, false);
+}
+
+u8 *GetXmmAddressWrite(P) {
+  return GetVectorAddress(A, 16, true);
 }
 
 u8 *GetModrmReadBW(P) {

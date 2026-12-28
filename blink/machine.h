@@ -107,6 +107,7 @@
 #define PAGE_TA    0x0000fffffffff000  // bits used for host, or real address
 #define PAGE_LAZY  0x0001000000000000  // with PAGE_RSRV: PAGE_TA bits say which page of which file
 #define PAGE_ACC   0x0002000000000000  // used since the swap clock last came by
+#define PAGE_SHM   0x0004000000000000  // live shared memory, see live.c
 #define PAGE_GROW  0x0010000000000000  // for future support of MAP_GROWSDOWN
 #define PAGE_MUG   0x0020000000000000  // host page magic mapped individually
 #define PAGE_FILE  0x0040000000000000  // page has tracking bit in s->filemap
@@ -464,6 +465,20 @@ struct Machine {               //
   i8 trapno;                             //
   i8 segvcode;                           //
   u16 segverr;                           // error code of the last memory or selector fault
+  u32 liveaddr;                          // LookupAddress2() found a live shared page, here (live.c)
+  u32 stashlive;                         // the stash is a copy of what is here
+  u32 livest[2];                         // BeginStore(): the store goes here
+  struct LiveLock {                      // a locked instruction at work on the stash
+    bool on;
+    u32 flags;
+    u64 rde, uimm0;
+    i64 disp;
+    u8 old[16], regs[128];
+  } livelock;                            //
+  struct LiveCache *livecache;           //
+  u32 livegen;                           //
+  u32 nlivecopies;                       //
+  struct LiveCopy *livecopies;           //
   struct MachineTlb tlb[BLINK_TLB_ENTRIES];  // power of 2
   sigjmp_buf onhalt;                     //
   struct sigaltstack_linux sigaltstack;  //

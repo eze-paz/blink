@@ -29,6 +29,7 @@
 #include "blink/endian.h"
 #include "blink/flags.h"
 #include "blink/likely.h"
+#include "blink/live.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/modrm.h"
@@ -219,6 +220,7 @@ static void StringOp(P, int op) {
 // raises any fault exactly as before.
 static bool RepFast(P, int op) {
   u8 *d, *q;
+  u32 dl, ql;
   u64 cx, di, si = 0, k, b, i;
   unsigned n = 1 << RegLog2(rde);
   if (Eamode(rde) != XED_MODE_LONG || GetFlag(m->flags, FLAGS_DF)) return false;
@@ -232,8 +234,27 @@ static bool RepFast(P, int op) {
       k = MIN(k, (4096 - (si & 4095)) / n);
     }
     k = MIN(k, cx);
-    d = k ? LookupAddress2(m, di, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW) : 0;
-    q = d && op == STRING_MOVS ? LookupAddress2(m, si, PAGE_U, PAGE_U) : d;
+    dl = ql = 0;
+    d = k ? LookupLive(m, di, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW, &dl) : 0;
+    q = d;
+    if ((d || dl) && op == STRING_MOVS) {
+      q = LookupLive(m, si, PAGE_U, PAGE_U, &ql);
+    }
+    if (UNLIKELY(dl || ql) && (d || dl) && (op != STRING_MOVS || q || ql) &&
+        !(dl && ql && dl < ql + k * n && ql < dl + k * n)) {  // live.c
+      u8 t[4096];
+      b = k * n;
+      if (op == STRING_STOS) {
+        for (i = 0; i < b; i += n) memcpy(t + i, m->ax, n);
+        LiveOut(m, dl, t, b);
+      } else {
+        LiveMove(m, d, dl, q, ql, b);
+        AddSi(A, b);
+      }
+      AddDi(A, b);
+      if (SubtractCx(A, k) && RepPause(m)) break;
+      continue;
+    }
     if (!d || !q || IsRomAddress(m, d)) {  // one element the normal way
       u8 sb[2][8];
       void *p[2];
@@ -274,6 +295,7 @@ static bool RepFast(P, int op) {
 
 static void RepMovsbEnhanced(P) {
   u8 *direal, *sireal;
+  u32 dl, sl;
   u64 diactual, siactual, cx;
   u16 dilow, silow;
   long diremain, siremain, i, n;
@@ -291,8 +313,8 @@ static void RepMovsbEnhanced(P) {
       IGNORE_RACES_START();
       atomic_thread_fence(memory_order_acquire);
       do {
-        direal = ResolveAddressWrite(m, diactual);
-        sireal = ResolveAddress(m, siactual);
+        direal = ResolveLive(m, diactual, true, &dl);
+        sireal = ResolveLive(m, siactual, false, &sl);
         dilow = Get16(m->di);
         silow = Get16(m->si);
         if (!GetFlag(m->flags, FLAGS_DF)) {
@@ -301,7 +323,10 @@ static void RepMovsbEnhanced(P) {
           siremain = 4096 - (siactual & 4095);
           siremain = MIN(siremain, 65536 - silow);
           n = MIN(cx, MIN(diremain, siremain));
-          if (!IsRomAddress(m, direal)) {
+          if (dl || sl) {
+            if (dl && dl > sl && dl - sl < n) n = dl - sl;  // (the bytes just written are read again)
+            LiveMove(m, direal, dl, sireal, sl, n);
+          } else if (!IsRomAddress(m, direal)) {
             for (i = 0; i < n; ++i) {
               direal[i] = sireal[i];
             }
@@ -314,7 +339,10 @@ static void RepMovsbEnhanced(P) {
           siremain = (siactual & 4095) + 1;
           siremain = MIN(siremain, (long)silow + 1);
           n = MIN(cx, MIN(diremain, siremain));
-          if (!IsRomAddress(m, direal)) {
+          if (dl || sl) {
+            n = 1;
+            LiveMove(m, direal, dl, sireal, sl, n);
+          } else if (!IsRomAddress(m, direal)) {
             for (i = 0; i < n; ++i) {
               direal[-i] = sireal[-i];
             }
@@ -336,6 +364,7 @@ static void RepMovsbEnhanced(P) {
 
 static void RepStosbEnhanced(P) {
   u8 *direal;
+  u32 dl;
   u64 diactual, cx;
   u16 dilow;
   unsigned diremain, n;
@@ -344,12 +373,18 @@ static void RepStosbEnhanced(P) {
     SetWriteAddr(m, diactual, cx);
     IGNORE_RACES_START();
     do {
-      direal = ResolveAddressWrite(m, diactual);
+      direal = ResolveLive(m, diactual, true, &dl);
       dilow = Get16(m->di);
       diremain = 4096 - (diactual & 4095);
       diremain = MIN(diremain, 65536 - dilow);
       n = MIN(cx, diremain);
-      if (!IsRomAddress(m, direal)) memset(direal, m->al, n);
+      if (dl) {
+        u8 t[4096];
+        memset(t, m->al, n);
+        LiveOut(m, dl, t, n);
+      } else if (!IsRomAddress(m, direal)) {
+        memset(direal, m->al, n);
+      }
       AddDi(A, n);
       cx = SubtractCx(A, n);
       if (cx) diactual = AddressDi(A);

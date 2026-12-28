@@ -31,6 +31,8 @@
 #include "blink/endian.h"
 #include "blink/errno.h"
 #include "blink/linux.h"
+#include "blink/likely.h"
+#include "blink/live.h"
 #include "blink/log.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
@@ -219,7 +221,7 @@ void CollectPageLocks(struct Machine *m) {
 u64 FindPageTableEntry(struct Machine *m, u64 page) {
   u8 *pslot;
   i64 table;
-  u64 entry;
+  u64 entry, held;
   long tlbkey;
   unsigned level, index;
   if (UNLIKELY(atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
@@ -273,19 +275,28 @@ TryAgain:
       break;
     }
   } while ((level -= 9) >= 12);
-  if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {
-    return 0;
+  if (UNLIKELY(entry & PAGE_SHM) && !m->metal) {
+    held = entry;
+    if (!(entry = LiveEntry(m, entry))) {
+      m->segvcode = SEGV_MAPERR_LINUX;
+      return 0;
+    }
+  } else {
+    if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {
+      return 0;
+    }
+    held = entry;
   }
-  if (UNLIKELY(atomic_load_explicit(&g_swapon, memory_order_relaxed)) && !(entry & PAGE_ACC) &&
+  if (UNLIKELY(atomic_load_explicit(&g_swapon, memory_order_relaxed)) && !(entry & (PAGE_ACC | PAGE_SHM)) &&
       level == 12 && !m->metal) {
     if (!CasPte(pslot, entry, entry | PAGE_ACC)) goto TryAgain;
-    entry |= PAGE_ACC;
+    held = entry |= PAGE_ACC;
   }
   // system calls lock the pages they access
   // this prevents race conditions w/ munmap
   if (m->insyscall && !m->nofault && !HasPageLock(m, page)) {
     if ((entry & PAGE_LOCKS) < PAGE_LOCKS) {
-      if (CasPte(pslot, entry, entry + PAGE_LOCK)) {
+      if (CasPte(pslot, held, held + PAGE_LOCK)) {
         unassert(LoadPte(pslot) & PAGE_LOCKS);
         if (RecordPageLock(m, page, pslot)) {
           entry += PAGE_LOCK;
@@ -314,6 +325,7 @@ MapError:
 
 // the page fault error code: 1 the page is there, 2 a write, 4 a program, 16 fetching code
 static u8 *PageFault(struct Machine *m, u64 mask, u64 need, u64 entry) {
+  m->liveaddr = 0;
   m->segverr = (entry & PAGE_U ? 1 : 0) | (need & PAGE_RW ? 2 : 0) | 4 |
                (mask == PAGE_XD && !need ? 16 : 0);
   return 0;
@@ -332,6 +344,7 @@ u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
     unassert(m->system->real);
     return m->system->real + virt;
   } else {
+    m->liveaddr = 0;
     m->segvcode = SEGV_MAPERR_LINUX;
     return (u8 *)efault0();
   }
@@ -350,9 +363,16 @@ u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
 #if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
   if ((need & PAGE_RW) && !(entry & PAGE_XD)) JitCodeWritten(m, virt);
 #endif
+  if (UNLIKELY(entry & PAGE_SHM) && !m->metal) {
+    if (mask == PAGE_XD && !need) return LiveCode(m, entry, virt);
+    m->liveaddr = (entry & PAGE_TA) | (virt & 4095);
+    m->segvcode = SEGV_MAPERR_LINUX;
+    return (u8 *)efault0();
+  }
   if ((host = GetPageAddress(m->system, entry, false))) {
     return host + (virt & 4095);
   } else {
+    m->liveaddr = 0;
     m->segvcode = SEGV_MAPERR_LINUX;
     return (u8 *)efault0();
   }
@@ -433,11 +453,18 @@ bool IsValidMemory(struct Machine *m, i64 virt, i64 size, int prot) {
 int VirtualCopy(struct Machine *m, i64 v, char *r, u64 n, bool d) {
   u8 *p;
   u64 k;
+  u32 live;
   k = 4096 - (v & 4095);
   while (n) {
     k = MIN(k, n);
-    if (!(p = LookupAddress(m, v))) return -1;
-    if (d) {
+    if (!(p = LookupAddress(m, v))) {
+      if (!(live = TakeLive(m))) return -1;
+      if (d) {
+        LiveIn(r, live, k);
+      } else {
+        LiveOut(m, live, r, k);
+      }
+    } else if (d) {
       memcpy(r, p, k);
     } else if (!IsRomAddress(m, p)) {
       memcpy(p, r, k);
@@ -479,16 +506,41 @@ int CopyToUserWrite(struct Machine *m, i64 addr, void *src, u64 n) {
 
 void CommitStash(struct Machine *m) {
   unassert(m->stashaddr);
-  if (m->opcache->writable) {
+  if (UNLIKELY(m->stashlive)) {
+    if (m->livelock.on) {
+      LiveCommitLocked(m);
+    } else if (m->opcache->writable) {
+      LiveOut(m, m->stashlive, m->opcache->stash, m->opcache->stashsize);
+    }
+    m->stashlive = 0;
+  } else if (m->opcache->writable) {
     CopyToUser(m, m->stashaddr, m->opcache->stash, m->opcache->stashsize);
   }
   m->stashaddr = 0;
 }
 
+// k bytes of one page
+static bool FetchPage(struct Machine *m, i64 v, u8 *dst, size_t k, u64 mask,
+                      u64 need) {
+  u8 *p;
+  u32 live;
+  if ((p = LookupLive(m, v, mask, need, &live))) {
+    IGNORE_RACES_START();
+    memcpy(dst, p, k);
+    IGNORE_RACES_END();
+  } else if (live) {
+    LiveIn(dst, live, k);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
   long k;
+  u32 live;
   u64 mask, need;
-  u8 *res, *p1, *p2;
+  u8 *res, *p1;
   if (writable) {
     SetWriteAddr(m, v, n);
   } else {
@@ -514,6 +566,7 @@ u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
     if ((res = LookupAddress2(m, v, mask, need))) {
       if (!IsRomAddress(m, res)) return res;
       p1 = res;
+      m->stashlive = 0;
       m->stashaddr = v;
       m->opcache->stashsize = n;
       m->opcache->writable = writable;
@@ -522,23 +575,29 @@ u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
       memcpy(res, p1, n);
       IGNORE_RACES_END();
       return res;
+    } else if ((live = TakeLive(m))) {
+      unassert(n <= sizeof(m->opcache->stash));
+      m->livelock.on = false;
+      m->stashlive = live;
+      m->stashaddr = v;
+      m->opcache->stashsize = n;
+      m->opcache->writable = writable;
+      LiveIn(m->opcache->stash, live, n);
+      return m->opcache->stash;
     } else {
       ThrowSegmentationFault(m, v);
     }
   }
   STATISTIC(++page_overlaps);
   unassert(n <= 4096);
+  m->stashlive = 0;
   m->stashaddr = v;
   m->opcache->stashsize = n;
   m->opcache->writable = writable;
   res = m->opcache->stash;
   k = 4096 - (v & 4095);
-  if ((p1 = LookupAddress2(m, v, mask, need))) {
-    if ((p2 = LookupAddress2(m, v + k, mask, need))) {
-      IGNORE_RACES_START();
-      memcpy(res, p1, k);
-      memcpy(res + k, p2, n - k);
-      IGNORE_RACES_END();
+  if (FetchPage(m, v, res, k, mask, need)) {
+    if (FetchPage(m, v + k, res + k, n - k, mask, need)) {
       return res;
     } else {
       ThrowSegmentationFault(m, v + k);
@@ -558,13 +617,32 @@ u8 *ResolveAddressWrite(struct Machine *m, i64 v) {
   ThrowSegmentationFault(m, v);
 }
 
+// the host address, or NULL and where the live page is; faults otherwise
+u8 *ResolveLive(struct Machine *m, i64 v, bool write, u32 *live) {
+  u8 *r;
+  u64 need;
+  *live = 0;
+  if (HasLinearMapping()) return ToHost(v);
+  need = Cpl(m) == 3 ? PAGE_U | (write ? PAGE_RW : 0) : 0;
+  if (!(r = LookupLive(m, v, need, need, live)) && !*live) {
+    ThrowSegmentationFault(m, v);
+  }
+  return r;
+}
+
 static u8 *AccessRam2(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp,
                       bool copy, bool write) {
   u8 *a, *b;
+  u32 la, lb;
   unsigned k;
   unassert(n <= 4096);
   if ((v & 4095) + n <= 4096) {
-    a = write ? ResolveAddressWrite(m, v) : ResolveAddress(m, v);
+    a = ResolveLive(m, v, write, &la);
+    if (write) m->livest[0] = la;
+    if (UNLIKELY(la)) {
+      if (copy) LiveIn(tmp, la, n);
+      return tmp;
+    }
     if (!write || !IsRomAddress(m, a)) return a;
     if (copy) memcpy(tmp, a, n);
     return tmp;
@@ -573,13 +651,15 @@ static u8 *AccessRam2(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp,
   k = 4096;
   k -= v & 4095;
   unassert(k <= 4096);
-  a = write ? ResolveAddressWrite(m, v) : ResolveAddress(m, v);
-  b = write ? ResolveAddressWrite(m, v + k) : ResolveAddress(m, v + k);
+  a = ResolveLive(m, v, write, &la);
+  b = ResolveLive(m, v + k, write, &lb);
   if (copy) {
-    memcpy(tmp, a, k);
-    memcpy(tmp + k, b, n - k);
+    LiveMove(m, tmp, 0, a, la, k);
+    LiveMove(m, tmp + k, 0, b, lb, n - k);
   }
   if (write) {
+    m->livest[0] = la;
+    m->livest[1] = lb;
     if (IsRomAddress(m, a)) a = NULL;
     if (IsRomAddress(m, b)) b = NULL;
   }
@@ -618,19 +698,18 @@ u8 *BeginLoadStore(struct Machine *m, i64 v, size_t n, void *p[2], u8 *b) {
 void EndStore(struct Machine *m, i64 v, size_t n, void *p[2], u8 *b) {
   unsigned k;
   unassert(n <= 4096);
-  if ((v & 4095) + n <= 4096) return;
+  if ((v & 4095) + n <= 4096) {
+    if (UNLIKELY(m->livest[0])) LiveOut(m, m->livest[0], b, n);
+    return;
+  }
   k = 4096;
   k -= v & 4095;
   unassert(n > k);
-#ifdef DISABLE_ROM
-  unassert(p[0]);
-  unassert(p[1]);
-  memcpy(p[0], b, k);
-  memcpy(p[1], b + k, n - k);
-#else
+  // (NULL: read-only memory of the metal mode, or a live page)
   if (p[0]) memcpy(p[0], b, k);
   if (p[1]) memcpy(p[1], b + k, n - k);
-#endif
+  if (UNLIKELY(m->livest[0])) LiveOut(m, m->livest[0], b, k);
+  if (UNLIKELY(m->livest[1])) LiveOut(m, m->livest[1], b + k, n - k);
 }
 
 void EndStoreNp(struct Machine *m, i64 v, size_t n, void *p[2], u8 *b) {
@@ -658,25 +737,30 @@ void *AddToFreeList(struct Machine *m, void *mem) {
 // page boundary, then it's copied, and the temporary memory is pushed
 // to the free list. Returns NULL w/ EFAULT or ENOMEM on error.
 void *Schlep(struct Machine *m, i64 addr, size_t size, u64 mask, u64 need) {
+  u32 live;
   char *copy;
-  size_t have;
+  size_t have, at, k;
   void *res, *page;
   if (!size) return 0;
-  if (!(page = LookupAddress2(m, addr, mask, need))) return 0;
+  if (!(page = LookupLive(m, addr, mask, need, &live)) && !live) return 0;
   have = 4096 - (addr & 4095);
   if (size <= have) {
+    if (live) return LiveBounce(m, live, size, !!(need & PAGE_RW));
     res = page;
   } else {
     if (!(copy = (char *)malloc(size))) return 0;
-    memcpy(copy, page, have);
-    for (; have < size; have += 4096) {
-      if (!(page = LookupAddress2(m, addr + have, mask, need))) {
-        free(copy);
+    if (!(res = AddToFreeList(m, copy))) return 0;
+    for (at = 0, k = have;;) {
+      LiveMove(m, (u8 *)copy + at, 0, (u8 *)page, live, k);
+      if (live && (need & PAGE_RW) && !LiveRegister(m, live, copy + at, k)) {
         return 0;
       }
-      memcpy(copy + have, page, MIN(4096, size - have));
+      if ((at += k) >= size) break;
+      k = MIN(4096, size - at);
+      if (!(page = LookupLive(m, addr + at, mask, need, &live)) && !live) {
+        return 0;
+      }
     }
-    res = AddToFreeList(m, copy);
   }
   return res;
 }
@@ -701,11 +785,15 @@ void *SchlepRW(struct Machine *m, i64 addr, size_t size) {
 // page boundary, then it's copied, and the temporary memory is pushed
 // to the free list. Returns NULL w/ EFAULT or ENOMEM on error.
 char *LoadStr(struct Machine *m, i64 addr) {
+  u32 live;
   size_t have;
   char *copy, *page, *p;
   have = 4096 - (addr & 4095);
   if (!addr) return 0;
-  if (!(page = (char *)LookupAddress2(m, addr, PAGE_U, PAGE_U))) return 0;
+  if (!(page = (char *)LookupLive(m, addr, PAGE_U, PAGE_U, &live)) &&
+      (!live || !(page = (char *)LiveBounce(m, live, have, false)))) {
+    return 0;
+  }
   if ((p = (char *)memchr(page, '\0', have))) {
     SetReadAddr(m, addr, p - page + 1);
     return page;
@@ -713,7 +801,10 @@ char *LoadStr(struct Machine *m, i64 addr) {
   if (!(copy = (char *)malloc(have + 4096))) return 0;
   memcpy(copy, page, have);
   for (;;) {
-    if (!(page = (char *)LookupAddress2(m, addr + have, PAGE_U, PAGE_U))) break;
+    if (!(page = (char *)LookupLive(m, addr + have, PAGE_U, PAGE_U, &live)) &&
+        (!live || !(page = (char *)LiveBounce(m, live, 4096, false)))) {
+      break;
+    }
     if ((p = (char *)memccpy(copy + have, page, '\0', 4096))) {
       SetReadAddr(m, addr, have + (p - (copy + have)) + 1);
       return (char *)AddToFreeList(m, copy);

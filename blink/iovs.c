@@ -27,6 +27,7 @@
 #include "blink/errno.h"
 #include "blink/limits.h"
 #include "blink/log.h"
+#include "blink/live.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/stats.h"
@@ -90,6 +91,7 @@ static int AppendIovs(struct Iovs *ib, void *base, size_t len) {
 int AppendIovsReal(struct Machine *m, struct Iovs *ib, i64 addr, u64 size,
                    int prot) {
   void *real;
+  u32 live;
   unsigned got;
   u64 have, mask, need;
   if (size > NUMERIC_MAX(ssize_t)) return einval();
@@ -104,9 +106,11 @@ int AppendIovsReal(struct Machine *m, struct Iovs *ib, i64 addr, u64 size,
     need |= PAGE_RW;
   }
   while (size && ib->i < GetIovMax()) {
-    if (!(real = LookupAddress2(m, addr, mask, need))) return efault();
+    real = LookupLive(m, addr, mask, need, &live);
     have = 4096 - (addr & 4095);
     got = MIN(size, have);
+    if (live) real = LiveBounce(m, live, got, !!(prot & PROT_WRITE));
+    if (!real) return efault();
     if (AppendIovs(ib, real, got) == -1) return -1;
     addr += got;
     size -= got;

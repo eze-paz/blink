@@ -69,6 +69,7 @@
 #include "blink/linux.h"
 #include "blink/loader.h"
 #include "blink/log.h"
+#include "blink/live.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
 #include "blink/map.h"
@@ -342,8 +343,11 @@ static struct Futex *FindFutex(struct Machine *m, i64 addr) {
 
 static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count) {
   int rc;
+  u32 live;
   struct Futex *f;
   if (!count) return 0;
+  LookupLive(m, uaddr, PAGE_U, PAGE_U, &live);
+  if (live) return LiveNotify(live, count);  // in any process
   LOCK(&g_bus->futexes.lock);
   if ((f = FindFutex(m, uaddr))) {
     LOCK(&f->lock);
@@ -713,6 +717,35 @@ static int LoadTimespecRW(struct Machine *m, i64 addr, struct timespec *ts) {
   return LoadTimespec(m, addr, ts, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW);
 }
 
+// the word is in live shared memory: waiters of all processes wait on its place there
+static int LiveFutexWait(struct Machine *m, u32 live, u32 expect,
+                         struct timespec deadline) {
+  int rc;
+  bool first;
+  struct timespec now, tick;
+  for (first = true;; first = false) {
+    if (m->killed) return eagain();
+    if (CheckInterrupt(m, true)) return eintr();
+    now = GetTime();
+    if (CompareTime(now, deadline) >= 0) {
+      tick.tv_sec = tick.tv_nsec = 0;
+    } else {
+      tick = SubtractTime(deadline, now);
+      if (tick.tv_sec || tick.tv_nsec > kPollingMs * 1000000) {
+        tick.tv_sec = 0;
+        tick.tv_nsec = kPollingMs * 1000000;
+      }
+    }
+    rc = LiveWait(live, expect, tick.tv_nsec);
+    if (!rc) return 0;
+    if (rc == 1) return first ? eagain() : 0;
+    if (!tick.tv_nsec) {
+      errno = ETIMEDOUT;
+      return -1;
+    }
+  }
+}
+
 static int SysFutexWait(struct Machine *m,  //
                         i64 uaddr,          //
                         i32 op,             //
@@ -720,6 +753,7 @@ static int SysFutexWait(struct Machine *m,  //
                         i64 timeout_addr) {
   int rc;
   u8 *mem;
+  u32 live;
   struct Futex *f;
   const struct timespec_linux *gtimeout;
   struct timespec now, tick, timeout, deadline;
@@ -745,7 +779,9 @@ static int SysFutexWait(struct Machine *m,  //
   } else {
     deadline = GetMaxTime();
   }
-  if (!(mem = LookupAddress(m, uaddr))) return -1;
+  if (!(mem = LookupLive(m, uaddr, PAGE_U, PAGE_U, &live))) {
+    return live ? LiveFutexWait(m, live, expect, deadline) : -1;
+  }
   LOCK(&g_bus->futexes.lock);
   if (Load32(mem) != expect) {
     UNLOCK(&g_bus->futexes.lock);
@@ -6983,9 +7019,9 @@ void OpSyscall(P) {
     Put64(m->ax, ax != -1 ? ax : -(XlatErrno(errno) & 0xfff));
   }
   unassert(--m->sysdepth >= 0);
+  CollectGarbage(m, mark);  // (first: it writes to live shared pages)
   CollectPageLocks(m);
   unassert(!m->pagelocks.i || m->sysdepth);
-  CollectGarbage(m, mark);
   m->insyscall = false;
   SwapUnsafe(m);
 }
