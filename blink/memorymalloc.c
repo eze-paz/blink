@@ -1211,7 +1211,7 @@ static bool SwapOut(struct Machine *m) {
     }
     if (!ok && !said) {
       said = true;
-      LOGF("no room to swap: %s", DescribeHostErrno(errno));
+      ERRF("no room to swap: %s", DescribeHostErrno(errno));
     }
   }
 Done:
