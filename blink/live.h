@@ -47,4 +47,15 @@ static inline u8 *LookupLive(struct Machine *m, i64 v, u64 mask, u64 need,
   return p;
 }
 
+// where [v, v + n) is if the thread remembers that page as a live one that allows `need`, else 0
+static inline u32 LiveHit(struct Machine *m, i64 v, size_t n, u64 need) {
+  struct MachineTlb *t = m->tlb + ((v >> 12) & (BLINK_TLB_ENTRIES - 1));
+  need |= PAGE_V | PAGE_SHM | PAGE_U;
+  if (t->page != (v & -4096) || (t->entry & need) != need || (v & 4095) + n > 4096 ||
+      atomic_load_explicit(&m->invalidated, memory_order_acquire)) {
+    return 0;
+  }
+  return (t->entry & PAGE_TA) | (v & 4095);
+}
+
 #endif /* BLINK_LIVE_H_ */

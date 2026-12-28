@@ -45,6 +45,7 @@
 #include "blink/blockcache.h"
 #include "blink/endian.h"
 #include "blink/flags.h"
+#include "blink/live.h"
 #include "blink/log.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
@@ -4239,6 +4240,13 @@ __attribute__((export_name("walijit_load"))) u64 JitLoad(struct Machine *m, i64 
                                                           u32 lg) {
   u8 b[8], *p;
   u64 x;
+  u32 live;
+  if ((live = LiveHit(m, va, 1u << lg, 0))) {
+    x = 0;
+    LiveIn(&x, live, 1u << lg);
+    m->oplen = 0;
+    return x;
+  }
   p = Load(m, va, 1u << lg, b);
   switch (lg) {
     case 0:
@@ -4263,6 +4271,12 @@ __attribute__((export_name("walijit_store"))) void JitStore(struct Machine *m, i
                                                             u32 lg, u64 x) {
   u8 b[8], *q;
   void *p[2];
+  u32 live;
+  if ((live = LiveHit(m, va, 1u << lg, PAGE_RW))) {
+    LiveOut(m, live, &x, 1u << lg);
+    m->oplen = 0;
+    return;
+  }
   q = BeginStore(m, va, 1u << lg, p, b);
   switch (lg) {
     case 0:
