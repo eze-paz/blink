@@ -5810,10 +5810,13 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
     } else {
       __builtin_unreachable();
     }
-    XlatLinuxToSigset(&ss, m->sigmask & ((u64)1 << (SIGTSTP_LINUX - 1) |
-                                         (u64)1 << (SIGTTIN_LINUX - 1) |
-                                         (u64)1 << (SIGTTOU_LINUX - 1)));
-    sigprocmask(SIG_BLOCK, &ss, 0);
+    set = m->sigmask & ((u64)1 << (SIGTSTP_LINUX - 1) |  //
+                        (u64)1 << (SIGTTIN_LINUX - 1) |  //
+                        (u64)1 << (SIGTTOU_LINUX - 1));
+    if (set) {
+      XlatLinuxToSigset(&ss, set);
+      sigprocmask(SIG_BLOCK, &ss, 0);
+    }
     if (atomic_load(&m->system->sigfdgot) & ~m->sigmask) {  // unblocked before a signalfd read it
       m->signals |= atomic_fetch_and(&m->system->sigfdgot, m->sigmask) & ~m->sigmask;
     }
@@ -6604,7 +6607,9 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
                       u64 sigsetsize) {
   i32 i, rc;
   u64 oldmask_guest = 0;
+#ifndef __wasm__
   sigset_t block, oldmask;
+#endif
   struct epoll_event *events;
   struct timespec now, waitfor;
   struct epoll_event_linux *gevents;
@@ -6633,8 +6638,10 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
             m, calloc(maxevents, sizeof(struct epoll_event_linux))))) {
     return -1;
   }
+#ifndef __wasm__
   unassert(!sigfillset(&block));
   unassert(!pthread_sigmask(SIG_BLOCK, &block, &oldmask));
+#endif
   if (sigmaskp_guest) {
     oldmask_guest = m->sigmask;
     m->sigmask = Read64(sigmaskp_guest->sigmask);
@@ -6648,7 +6655,16 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
       } else {
         waitfor = GetZeroTime();
       }
-#if defined(HAVE_EPOLL_PWAIT2) && !defined(MUSL_CROSS_MAKE)
+#ifdef __wasm__
+      // walios runs signal handlers when a call begins: GetTime()'s are seen here,
+      // epoll_wait()'s own end it with EINTR. So the mask, two calls, can stay.
+      if (CheckInterrupt(m, false)) {
+        rc = -1;
+        break;
+      }
+      rc = epoll_wait(epfd, events, maxevents,
+                      ConvertTimeToInt(ToMilliseconds(waitfor)));
+#elif defined(HAVE_EPOLL_PWAIT2) && !defined(MUSL_CROSS_MAKE)
       rc = epoll_pwait2(epfd, events, maxevents, &waitfor, &oldmask);
 #else
       rc = epoll_pwait(epfd, events, maxevents,
@@ -6669,7 +6685,9 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
     m->sigmask = oldmask_guest;
     SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
   }
+#ifndef __wasm__
   unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
+#endif
   if (rc != -1) {
     for (i = 0; i < rc; ++i) {
       Write32(gevents[i].events, events[i].events);
