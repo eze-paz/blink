@@ -334,6 +334,8 @@ static u8 *PageFault(struct Machine *m, u64 mask, u64 need, u64 entry) {
 u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
   u8 *host;
   u64 entry;
+  u32 wlen = m->opcache->wlen;
+  m->opcache->wlen = 0;
   if (!m->metal || m->mode.omode == XED_MODE_LONG ||
       (m->mode.genmode != XED_GEN_MODE_REAL && (m->system->cr0 & CR0_PG))) {
     if (!(entry = FindPageTableEntry(m, virt & -4096))) {
@@ -367,7 +369,7 @@ u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
   }
 #endif
 #if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
-  if ((need & PAGE_RW) && !(entry & PAGE_XD)) JitCodeWritten(m, virt);
+  if ((need & PAGE_RW) && !(entry & PAGE_XD) && wlen != kNoWrite) JitCodeWritten(m, virt, wlen);
 #endif
   if (UNLIKELY(entry & PAGE_SHM) && !m->metal) {
     if (mask == PAGE_XD && !need) return LiveCode(m, entry, virt);
@@ -576,6 +578,7 @@ u8 *ReserveAddress(struct Machine *m, i64 v, size_t n, bool writable) {
     need = 0;
   }
   if ((v & 4095) + n <= 4096) {
+    m->opcache->wlen = n;
     if ((res = LookupAddress2(m, v, mask, need))) {
       if (!IsRomAddress(m, res)) return res;
       p1 = res;
@@ -650,6 +653,7 @@ static u8 *AccessRam2(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp,
   unsigned k;
   unassert(n <= 4096);
   if ((v & 4095) + n <= 4096) {
+    m->opcache->wlen = n;
     a = ResolveLive(m, v, write, &la);
     if (write) m->livest[0] = la;
     if (UNLIKELY(la)) {
@@ -664,7 +668,9 @@ static u8 *AccessRam2(struct Machine *m, i64 v, size_t n, void *p[2], u8 *tmp,
   k = 4096;
   k -= v & 4095;
   unassert(k <= 4096);
+  m->opcache->wlen = k;
   a = ResolveLive(m, v, write, &la);
+  m->opcache->wlen = n - k;
   b = ResolveLive(m, v + k, write, &lb);
   if (copy) {
     LiveMove(m, tmp, 0, a, la, k);

@@ -171,6 +171,7 @@ struct BlockCache {
   u32 slotused;
   u32 nqueue;
   u32 fails;
+  u64 has[1024];  // the pages this thread ever decoded code of: a bit each, by JitPageBucket
   u32 epoch;     // g_jitepoch last seen: writes to decoded code since are looked at (JitCodeChanged)
   u32 nfree, capfree;
   i32 *freeslots;  // slots of regions dropped since, for new ones
@@ -235,9 +236,9 @@ void JitResetTlb(struct BlockCache *);
 bool JitDecodeBlock(struct Machine *, struct SrcBlock *, u64, bool);
 bool JitStale(struct Machine *, struct JitEntry *);
 extern _Atomic(unsigned) g_jitepoch;
-void JitCodeWritten(struct Machine *, long long);
+void JitCodeWritten(struct Machine *, long long, u32);
 void JitCodeChanged(struct Machine *, struct BlockCache *, bool);
-void JitArmPage(u64);
+void JitArmCode(struct BlockCache *, u64, unsigned);
 void JitAnnounce(struct Machine *);
 bool JitHostReorders(void);
 u64 JitLoad(struct Machine *, i64, u32);

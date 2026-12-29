@@ -2237,13 +2237,12 @@ static unsigned DecodeRun(struct Machine *m, u64 pc, bool spec,
                           struct BlockInsn t[BLINK_BLOCK_INSNS]) {
   u64 p, rde;
   unsigned n;
-#ifdef BLINK_WASMJIT
-  JitArmPage(pc);  // before its bytes are read
-  if ((pc & 4095) + 15 > 4096) JitArmPage(pc + 14);
-#endif
   for (n = 0, p = pc; n < BLINK_BLOCK_INSNS;) {
     if ((p ^ pc) & -4096) break;
     if ((n || spec) && (p & 4095) + 15 > 4096) break;
+#ifdef BLINK_WASMJIT
+    JitArmCode(m->bcache, p, 15);  // before its bytes are read
+#endif
     if (LoadInstruction2(m, p)) break;
     rde = m->xedd->op.rde;
     memcpy(t[n].xedd, m->xedd, kInstructionBytes);

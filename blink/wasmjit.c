@@ -443,37 +443,46 @@ static void ClearOplen(struct Em *e) {
 #define kJitRegionLive 0x4a524731u
 #define kJitRegionDead 0xdeadbeefu
 
-// Writes to code. A page some thread has decoded code of (blocks, translations) is armed: one bit
-// for the whole process, by a hash of the page. A write to an armed page (V8 writing machine
-// code, a loader patching code) disarms it and puts it in g_written; each thread catches up at its
+// Writes to code. The 64-byte lines some thread has decoded code of (blocks, translations) are
+// armed: a bit each for the whole process, by a hash of the page. A write to an armed line (V8
+// writing machine code, a loader patching code) disarms the page and puts it in g_written; one
+// beside them (the next function of a compiler, on the page of the last) costs nothing. Each thread catches up at its
 // next dispatch (the writing thread at once, through opcache->invalidated): it forgets the decoded
 // blocks of those pages, and the translations there whose bytes are not what they were made from.
 // V8 puts new functions next to running ones all the time: those stay (2026-12-25; every write
 // used to drop every translation of every thread).
-#define kXbits 17
+#define kXbits 16
 #define kWritten 256
-static _Atomic(u32) g_xbit[(1 << kXbits) / 32];
+static _Atomic(u64) g_xline[1 << kXbits];
 static _Atomic(u32) g_written[kWritten];  // the last buckets written to, by epoch
 static _Atomic(int) g_wlock;
 _Atomic(unsigned) g_jitepoch;
 static u32 JitPageBucket(u64 va) {
   return (u32)(((va >> 12) * 0x9E3779B97F4A7C15ull) >> (64 - kXbits));
 }
-static void ArmBucket(u32 h) {
-  if (!(atomic_load_explicit(g_xbit + h / 32, memory_order_relaxed) >> (h & 31) & 1)) {
-    atomic_fetch_or(g_xbit + h / 32, 1u << (h & 31));
-  }
+// the lines of n bytes at va, of the page va is on
+static u64 LineMask(u64 va, u64 n) {
+  u32 a = (va & 4095) >> 6, b = MIN((va & 4095) + n - 1, 4095) >> 6;
+  return ((u64)-1 >> (63 - b)) & ((u64)-1 << a);
 }
-void JitArmPage(u64 va) {
-  ArmBucket(JitPageBucket(va));
+static void ArmLines(struct BlockCache *bc, u64 va, u64 n) {
+  u32 h = JitPageBucket(va);
+  u64 x = LineMask(va, n);
+  bc->has[h / 64] |= 1ull << (h & 63);
+  if (~atomic_load_explicit(g_xline + h, memory_order_relaxed) & x) atomic_fetch_or(g_xline + h, x);
+}
+// n (at most 15) bytes of code are about to be read
+void JitArmCode(struct BlockCache *bc, u64 va, unsigned n) {
+  ArmLines(bc, va, n);
+  if ((va & 4095) + n > 4096) ArmLines(bc, (va & -4096) + 4096, (va & 4095) + n - 4096);
 }
 // called by LookupAddress2 for every write to a page mapped executable, before the write: the page
 // is announced when it is done, at this thread's next dispatch (else another thread could compare
 // the bytes in between)
-void JitCodeWritten(struct Machine *m, long long virt) {
+void JitCodeWritten(struct Machine *m, long long virt, u32 n) {  // n: 0 = maybe up to the page's end
   u32 i, h = JitPageBucket((u64)virt);
   struct OpCache *o = m->opcache;
-  if (!(atomic_load_explicit(g_xbit + h / 32, memory_order_relaxed) >> (h & 31) & 1)) return;
+  if (!(atomic_load_explicit(g_xline + h, memory_order_relaxed) & LineMask(virt, n ? n : 4096))) return;
   for (i = 0; i < o->nwritten; ++i) {
     if (i < ARRAYLEN(o->written) && o->written[i] == h) return;
   }
@@ -492,7 +501,7 @@ void JitAnnounce(struct Machine *m) {
     e += kWritten;  // every thread is too far behind: it looks at everything
   } else {
     for (i = 0; i < n; ++i, ++e) {
-      atomic_fetch_and(g_xbit + o->written[i] / 32, ~(1u << (o->written[i] & 31)));
+      atomic_store(g_xline + o->written[i], 0);
       atomic_store_explicit(g_written + e % kWritten, o->written[i], memory_order_relaxed);
     }
   }
@@ -524,13 +533,12 @@ static bool RegionChanged(struct Machine *m, struct JitRegion *rg, const struct 
   for (b = 0; b < rg->nb; ++b) {
     p = rg->pc[b];
     if (!InWritten(w, p) && ((p & 4095) + 15 <= 4096 || !InWritten(w, p + 14))) continue;
-    JitArmPage(p);  // it may stay: before its bytes are read
-    if ((p & 4095) + 15 > 4096) JitArmPage(p + 14);
     if (!(h = LookupAddress2(m, p & -4096, PAGE_XD, 0))) return true;
     for (k = rg->start[b]; k < rg->start[b + 1]; ++k, p += n) {
       x = (const struct XedDecodedInst *)rg->ins[k].xedd;
       n = Oplength(x->op.rde);
       i = 4096 - (p & 4095);
+      JitArmCode(m->bcache, p, n);  // it may stay: before its bytes are read
       if (memcmp(h + (p & 4095), x->bytes, MIN(i, n))) return true;
       if (n > i) {  // (only a block's one instruction reaches the next page)
         if (!(h2 = LookupAddress2(m, (p & -4096) + 4096, PAGE_XD, 0))) return true;
@@ -3839,13 +3847,16 @@ dontinline void JitCodeChanged(struct Machine *m, struct BlockCache *bc, bool al
   w.all = all;
   if (!all && e - bc->epoch < kWritten) {
     for (i = bc->epoch; i != e; ++i) {
-      w.h[w.n++] = atomic_load_explicit(g_written + i % kWritten, memory_order_relaxed);
+      n = atomic_load_explicit(g_written + i % kWritten, memory_order_relaxed);
+      if (!(bc->has[n / 64] >> (n & 63) & 1)) continue;  // none of this thread's code
+      w.h[w.n++] = n;
       w.mask |= 1ull << (w.h[w.n - 1] & 63);
     }
   }
   if (atomic_load(&g_jitepoch) - bc->epoch >= kWritten) w.all = true;  // too far behind
   if (w.all) w.n = 0, w.mask = -1, atomic_fetch_add(&alls, 1);
   bc->epoch = e;
+  if (!w.all && !w.n) return;
   for (i = 0, b = bc->b; i <= bc->bmask; ++i, ++b) {
     if (b->gen == bc->gen && b->pc != (u64)-1 &&
         (InWritten(&w, b->pc) || ((b->pc & 4095) + 15 > 4096 && InWritten(&w, b->pc + 14)))) {
@@ -4215,6 +4226,7 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
   static int notlb = -1;  // BLINK_WASMJIT_NOTLB: generated code takes the slow path for every access
   if (notlb < 0) notlb = !!getenv("BLINK_WASMJIT_NOTLB");
   if (!bc || notlb) return;
+  m->opcache->wlen = kNoWrite;
   if (!(h = LookupAddress2(m, page, PAGE_U | (write ? PAGE_RW : 0),
                            PAGE_U | (write ? PAGE_RW : 0)))) {
     return;

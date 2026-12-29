@@ -184,7 +184,7 @@ static void LiveCodeStore(struct Machine *m, u32 a, const void *src, size_t n) {
     if (c->page != a >> 12) continue;
     memcpy(c->b + (a & 4095), src, n);
 #if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
-    if (m) JitCodeWritten(m, c->virt);
+    if (m) JitCodeWritten(m, (c->virt & -4096) + (a & 4095), n);
 #endif
   }
   UnlockCode();

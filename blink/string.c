@@ -235,6 +235,7 @@ static bool RepFast(P, int op) {
     }
     k = MIN(k, cx);
     dl = ql = 0;
+    m->opcache->wlen = k * n;
     d = k ? LookupLive(m, di, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW, &dl) : 0;
     q = d;
     if ((d || dl) && op == STRING_MOVS) {

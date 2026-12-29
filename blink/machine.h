@@ -265,6 +265,8 @@ struct OpCache {
   bool writable;
   _Atomic(bool) invalidated;
   _Atomic(bool) resetall;  // with invalidated: mappings changed, forget all (else: only code was written, see JitCodeWritten)
+  u32 wlen;  // bytes the next LookupAddress2 is for, if it was told; 0 = up to the page's end
+#define kNoWrite 0xffffffffu  // ... it is not for a write
   u32 nwritten, written[64];  // pages of code this thread wrote to since its last dispatch
   u64 icache[BLINK_ICACHE_ENTRIES][kInstructionBytes / 8];
 };
