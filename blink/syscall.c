@@ -5817,6 +5817,11 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
       XlatLinuxToSigset(&ss, set);
       sigprocmask(SIG_BLOCK, &ss, 0);
     }
+#ifdef __wasm__
+    // walios delivers signals when a call begins: one that waits for this change
+    // must be seen here. Without one, the clock is read without the kernel.
+    if (!set && how != SIG_BLOCK_LINUX) GetTime();
+#endif
     if (atomic_load(&m->system->sigfdgot) & ~m->sigmask) {  // unblocked before a signalfd read it
       m->signals |= atomic_fetch_and(&m->system->sigfdgot, m->sigmask) & ~m->sigmask;
     }
