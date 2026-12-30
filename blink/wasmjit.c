@@ -2579,21 +2579,21 @@ static bool MulDiv(struct Em *e, unsigned lg, unsigned k) {
   return true;
 }
 
-// movs/stos with 4/8-byte elements, DF clear; with rep, only counts up to 64 (larger
-// ones go to the handler, whose RepFast copies a page at a time)
+// movs/stos, DF clear: 4/8-byte elements, with rep only counts up to 64 (larger ones go to the
+// handler, whose RepFast copies a page at a time), and single bytes (musl's memcpy ends in them)
 static bool StringOp(struct Em *e, unsigned op) {
   u64 rde = e->rde;
-  unsigned lg = Rexw(rde) ? 3 : 2, n = 1u << lg;
+  unsigned lg = !(op & 1) ? 0 : Rexw(rde) ? 3 : 2, n = 1u << lg;
   int out, top;
   if (Mode(rde) != XED_MODE_LONG || Eamode(rde) != XED_MODE_LONG || Osz(rde) ||
-      Lock(rde) || Sego(rde)) {
+      Lock(rde) || Sego(rde) || (!lg && Rep(rde))) {
     return false;
   }
   GetF(e);
   I32(e, 1 << FLAGS_DF), Op(e, 0x71), Op(e, 0x45);
   if (Rep(rde)) LoadReg(e, 1), I64(e, 64), Op(e, 0x58), Op(e, 0x71);  // rcx <= 64
   If(e, 0x40);
-  if (op == 0x0AB) {
+  if (op >= 0x0AA) {
     LoadReg(e, 0);
     if (lg == 2) Mask32(e);
     Set(e, L_Z);
@@ -2604,7 +2604,7 @@ static bool StringOp(struct Em *e, unsigned op) {
     top = Loop(e);
     LoadReg(e, 1), Op(e, 0x50), BrIf(e, out);
   }
-  if (op == 0x0A5) {
+  if (op <= 0x0A5) {
     LoadReg(e, 6), Set(e, L_VA);
     EmitLoad(e, lg);
     Set(e, L_Z);
@@ -2612,7 +2612,7 @@ static bool StringOp(struct Em *e, unsigned op) {
   LoadReg(e, 7), Set(e, L_VA);
   EmitStore(e, lg, L_Z);
   // registers advance only after the element is done (a fault restarts it)
-  if (op == 0x0A5) LoadReg(e, 6), I64(e, n), Op(e, 0x7c), Set(e, L_T), StoreRegFrom(e, 6, L_T);
+  if (op <= 0x0A5) LoadReg(e, 6), I64(e, n), Op(e, 0x7c), Set(e, L_T), StoreRegFrom(e, 6, L_T);
   LoadReg(e, 7), I64(e, n), Op(e, 0x7c), Set(e, L_T), StoreRegFrom(e, 7, L_T);
   if (Rep(rde)) {
     LoadReg(e, 1), I64(e, 1), Op(e, 0x7d), Set(e, L_T), StoreRegFrom(e, 1, L_T);
@@ -3199,8 +3199,8 @@ static bool Native(struct Em *e, bool *ends) {
       IncDec(e, 0, ModrmReg(rde));
       WriteEb(e, L_Z);
       return true;
-    case 0x0A5:  // movs (rep: small counts)
-    case 0x0AB:  // stos
+    case 0x0A4: case 0x0A5:  // movs (rep: small counts)
+    case 0x0AA: case 0x0AB:  // stos
       return StringOp(e, op);
     case 0x1C8 ... 0x1CF:  // bswap
       if (!IsPlain(rde)) return false;
