@@ -2347,8 +2347,8 @@ static dontinline void BlockDispatch(P) {
   }
 #ifdef BLINK_WASMJIT
   if (m->opcache->nwritten) JitAnnounce(m);
-  if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
-    atomic_exchange(&m->opcache->invalidated, false);  // before the reset (see memory.c)
+  if (atomic_load_explicit(&m->codestale, memory_order_acquire)) {
+    atomic_exchange(&m->codestale, false);  // before the reset (see memory.c)
   }
   if (atomic_load_explicit(&m->opcache->resetall, memory_order_acquire)) {  // mappings changed
     atomic_exchange(&m->opcache->resetall, false);
@@ -2358,8 +2358,8 @@ static dontinline void BlockDispatch(P) {
     JitCodeChanged(m, bc, false);
   }
 #else
-  if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
-    atomic_exchange(&m->opcache->invalidated, false);  // before the reset (see memory.c)
+  if (atomic_load_explicit(&m->codestale, memory_order_acquire)) {
+    atomic_exchange(&m->codestale, false);  // before the reset (see memory.c)
     atomic_exchange(&m->opcache->resetall, false);
     ResetInstructionCache(m);
   }
@@ -2392,7 +2392,7 @@ again:
       ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
       if (bc->grow) JitGrow(m, bc);
       if (atomic_load_explicit(&m->attention, memory_order_acquire) ||
-          atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
+          atomic_load_explicit(&m->codestale, memory_order_acquire)) {
         return;
       }
       pc = GetPc(m);
@@ -2457,7 +2457,7 @@ again:
     m->oplen = 0;
     if (m->ip != next ||
         atomic_load_explicit(&m->attention, memory_order_acquire) ||
-        atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire) ||
+        atomic_load_explicit(&m->codestale, memory_order_acquire) ||
         b->gen != bc->gen || b->pc != pc
 #ifdef BLINK_WASMJIT
         || atomic_load_explicit(&m->invalidated, memory_order_acquire)  // (FastRun trusts bc->tlb)

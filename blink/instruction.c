@@ -76,8 +76,8 @@ static int LoadInstructionSlow(struct Machine *m, u64 ip) {
 int LoadInstruction2(struct Machine *m, u64 pc) {
   unsigned key;
   u8 *addr, *page;
-  if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
-    atomic_exchange(&m->opcache->invalidated, false);  // before the reset (see memory.c)
+  if (atomic_load_explicit(&m->codestale, memory_order_acquire)) {
+    atomic_exchange(&m->codestale, false);  // before the reset (see memory.c)
     // (written code alone: the bytes are compared below, the dispatcher sees to the blocks)
     // (resetall stays set for the dispatcher)
     if (atomic_load(&m->opcache->resetall)) ResetOpcodes(m);

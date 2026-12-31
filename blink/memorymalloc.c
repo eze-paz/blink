@@ -1384,7 +1384,7 @@ void InvalidateSystem(struct System *s, bool tlb, bool icache) {
       }
       if (icache) {
         atomic_store_explicit(&m->opcache->resetall, true, memory_order_release);
-        atomic_store_explicit(&m->opcache->invalidated, true,
+        atomic_store_explicit(&m->codestale, true,
                               memory_order_release);
       }
     }

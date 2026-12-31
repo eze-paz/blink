@@ -263,8 +263,7 @@ struct OpCache {
   u8 *codehost;   // current rip page in host memory
   u32 stashsize;  // for writes that overlap page
   bool writable;
-  _Atomic(bool) invalidated;
-  _Atomic(bool) resetall;  // with invalidated: mappings changed, forget all (else: only code was written, see JitCodeWritten)
+  _Atomic(bool) resetall;  // with codestale: mappings changed, forget all (else: only code was written, see JitCodeWritten)
   u32 wlen;  // bytes the next LookupAddress2 is for, if it was told; 0 = up to the page's end
 #define kNoWrite 0xffffffffu  // ... it is not for a write
   u32 nwritten, written[64];  // pages of code this thread wrote to since its last dispatch
@@ -369,7 +368,11 @@ struct Machine {               //
   u8 oplen;                    // length of operation
   struct XedMachineMode mode;  // [dup] XED_MACHINE_MODE_REAL etc.
   bool threaded;               // must use synchronization
-  _Atomic(bool) attention;     // signals main interpreter loop
+  // translated code tests these four bytes at once
+  _Alignas(4) _Atomic(bool) attention;  // signals main interpreter loop
+  _Atomic(bool) invalidated;   // the tlb must be flushed
+  _Atomic(bool) codestale;     // decoded instructions must be forgotten
+  bool attnzero;               // always 0
   u32 flags;                   // x86 eflags register
   i64 stashaddr;               // it's our page overlap buffer
   union {                      // GENERAL REGISTER FILE
@@ -451,7 +454,6 @@ struct Machine {               //
   int sigdepth;                          //
   int sysdepth;                          //
   _Atomic(bool) killed;                  // [attention] slay this thread
-  _Atomic(bool) invalidated;             // the tlb must be flushed
   _Atomic(bool) running;                 // may hold host addresses of pages it hasn't locked
   u8 *swapbuf;                           // pages of the swap file are read in here
   bool restored;                         // [attention] rt_sigreturn()'d

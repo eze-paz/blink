@@ -210,14 +210,13 @@ __attribute__((export_name("walijit_attn"))) int WalijitAttn(void) {
 #define kOffRegs  offsetof(struct Machine, weg)
 #define kOffXmm(r) (offsetof(struct Machine, xmm) + 16 * (r))
 #define kOffMxcsr offsetof(struct Machine, mxcsr)
-#define kOffInval \
-  (offsetof(struct Machine, opcache) + offsetof(struct OpCache, invalidated))
 #define kOffSegBase(i)                                         \
   (offsetof(struct Machine, seg) + (i) * sizeof(struct DescriptorCache) + \
    offsetof(struct DescriptorCache, base))
 
 struct Em {
   struct Wbuf *c;
+  struct Wbuf *hints;  // u32 offset, u8 likely
   struct Machine *m;
   struct BlockCache *bc;
   struct JitRegion *rg;
@@ -343,6 +342,22 @@ static void If(struct Em *e, u8 blocktype) {
   WB(e->c, 0x04), WB(e->c, blocktype);
   ++e->depth;
 }
+// The browser is told which way these usually go (a "branch hint" section; one that doesn't know it
+// ignores it). Without that, V8 saves every live register on the way to each memory access, for the
+// sake of the call on its slow path.
+static void Hint(struct Em *e, bool likely) {  // for the if that comes next
+  u32 at = e->c->n;
+  WBytes(e->hints, &at, sizeof(at));
+  WB(e->hints, likely);
+}
+static void IfUsual(struct Em *e, u8 blocktype) {
+  Hint(e, true);
+  If(e, blocktype);
+}
+static void IfRare(struct Em *e, u8 blocktype) {
+  Hint(e, false);
+  If(e, blocktype);
+}
 static void Else(struct Em *e) {
   WB(e->c, 0x05);
 }
@@ -447,7 +462,7 @@ static void ClearOplen(struct Em *e) {
 // armed: a bit each for the whole process, by a hash of the page. A write to an armed line (V8
 // writing machine code, a loader patching code) disarms the page and puts it in g_written; one
 // beside them (the next function of a compiler, on the page of the last) costs nothing. Each thread catches up at its
-// next dispatch (the writing thread at once, through opcache->invalidated): it forgets the decoded
+// next dispatch (the writing thread at once, through m->codestale): it forgets the decoded
 // blocks of those pages, and the translations there whose bytes are not what they were made from.
 // V8 puts new functions next to running ones all the time: those stay (2026-12-25; every write
 // used to drop every translation of every thread).
@@ -488,7 +503,7 @@ void JitCodeWritten(struct Machine *m, long long virt, u32 n) {  // n: 0 = maybe
   }
   if (i < ARRAYLEN(o->written)) o->written[i] = h;
   if (i <= ARRAYLEN(o->written)) o->nwritten = i + 1;  // (one more than there is room for: too many)
-  atomic_store_explicit(&o->invalidated, true, memory_order_release);
+  atomic_store_explicit(&m->codestale, true, memory_order_release);
 }
 void JitAnnounce(struct Machine *m) {
   struct OpCache *o = m->opcache;
@@ -889,7 +904,7 @@ static void MemCheck(struct Em *e, u32 size, bool write) {
     Get(e, L_W0 + e->acc);
     WB(e->c, 0x22), WB(e->c, L_DL);  // local.tee
     Op(e, 0x45);
-    If(e, 0x40);
+    IfRare(e, 0x40);
     Get(e, L_VA);
     Get(e, L_VA), I64(e, size - 1), Op(e, 0x7c);
     Call(e, F_IMPORTS + g_nfun + (write ? 2 : 1));
@@ -955,7 +970,7 @@ static void FlagsForFault(struct Em *);
 
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
   MemCheck(e, 1u << lg, false);
-  If(e, 0x7e);
+  IfUsual(e, 0x7e);
   HostAddr(e, false);
   if (!HostReorders()) {
     Mem(e, kLoadOp[lg], 0, 0);
@@ -983,7 +998,7 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
 
 static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
   MemCheck(e, 1u << lg, true);
-  If(e, 0x40);
+  IfUsual(e, 0x40);
   HostAddr(e, true);
   if (!HostReorders()) {
     Get(e, val), Mem(e, kStoreOp[lg], 0, 0);
@@ -1339,9 +1354,11 @@ static unsigned Lg(u64 rde) {
 
 // i32: something needs the dispatcher (signal, code or page-table change)
 static void AttnCond(struct Em *e) {
-  GetM(e), Mem(e, 0x2d, 0, kOffAttn);
-  GetM(e), Mem(e, 0x2d, 0, kOffInval), Op(e, 0x72);
-  GetM(e), Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated)), Op(e, 0x72);
+  _Static_assert(!(kOffAttn & 3) && offsetof(struct Machine, invalidated) == kOffAttn + 1 &&
+                     offsetof(struct Machine, codestale) == kOffAttn + 2 &&
+                     offsetof(struct Machine, attnzero) == kOffAttn + 3,
+                 "tested as one word");
+  GetM(e), Mem(e, 0x28, 2, kOffAttn);
 #ifdef BLINK_JITBLOCK
   GetG(e), I32(e, kBlockTick), Op(e, 0x6a), Mem(e, 0x28, 2, 0), Op(e, 0x72);
 #endif
@@ -1416,7 +1433,7 @@ static void Exit(struct Em *e, u64 pc) {
   I64(e, pc), Set(e, L_NIP);
   if (t >= 0) {
     AttnCond(e);
-    If(e, 0x40);
+    IfRare(e, 0x40);
     Stat(e, JS_XATTN);
     TakeTick(e);
     Leave(e, 0);
@@ -1633,7 +1650,7 @@ static void Guard(struct Em *e, unsigned size, bool write, bool align, bool mx) 
     any = true;
   }
   if (!any) I32(e, 1);
-  If(e, 0x40);
+  IfUsual(e, 0x40);
 }
 // else: refill the page table for next time, run the handler; close the if
 static void GuardElse(struct Em *e, bool write) {
@@ -2593,8 +2610,12 @@ static bool StringOp(struct Em *e, unsigned op) {
   }
   GetF(e);
   I32(e, 1 << FLAGS_DF), Op(e, 0x71), Op(e, 0x45);
-  if (Rep(rde)) LoadReg(e, 1), I64(e, 64), Op(e, 0x58), Op(e, 0x71);  // rcx <= 64
-  If(e, 0x40);
+  if (Rep(rde)) {
+    LoadReg(e, 1), I64(e, 64), Op(e, 0x58), Op(e, 0x71);  // rcx <= 64
+    If(e, 0x40);
+  } else {
+    IfUsual(e, 0x40);
+  }
   if (op >= 0x0AA) {
     LoadReg(e, 0);
     if (lg == 2) Mask32(e);
@@ -3369,16 +3390,10 @@ static void Fallback(struct Em *e, bool last) {
   Mem(e, 0x29, 3, kOffIp);
   I64(e, e->next);
   Op(e, 0x52);
-  GetM(e);
-  Mem(e, 0x2d, 0, kOffAttn);
+  GetM(e);  // (invalidated too: the handler may have taken a lock, and what its last owner unmapped
+  Mem(e, 0x28, 2, kOffAttn);  // must be known now)
   Op(e, 0x72);
-  GetM(e);
-  Mem(e, 0x2d, 0, kOffInval);
-  Op(e, 0x72);
-  GetM(e);  // (the handler may have taken a lock: what its last owner unmapped must be known now)
-  Mem(e, 0x2d, 0, offsetof(struct Machine, invalidated));
-  Op(e, 0x72);
-  If(e, 0x40);
+  IfRare(e, 0x40);
   Stat(e, JS_XFB);
   Op(e, 0x0f);
   End(e);
@@ -3595,11 +3610,12 @@ static void RegionBody(struct Em *e) {
   End(e);  // out
 }
 
+// c: the function; hs: its entry of the branch hint section
 static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct JitRegion *rg,
-                            struct Wbuf *c) {
-  struct Wbuf body = {0};
-  struct Em e = {&body, m, bc};
-  u32 limit;
+                            struct Wbuf *c, struct Wbuf *hs) {
+  struct Wbuf body = {0}, hints = {0};
+  struct Em e = {&body, &hints, m, bc};
+  u32 limit, i, at;
   e.rg = rg;
   free(rg->sites), rg->sites = 0;
   body.n = 0;
@@ -3612,7 +3628,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   // an exit taken this often is worth translating the region again with its target
   limit = body.n * Knob(3);
   if (limit < BLINK_GROW_MIN) limit = BLINK_GROW_MIN;
-  body.n = 0;
+  body.n = hints.n = 0;
   RegionBody(&e);
   e.c = c;
   WB(c, 8);                 // locals
@@ -3627,6 +3643,11 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   Rebase(&e);
   GetAt(&e, &bc->ek), Mem(&e, 0x28, 2, 0), Set(&e, L_K);
   Reload(&e, e.loaded);
+  WUleb(hs, hints.n / 5);
+  for (i = 0; i < hints.n; i += 5) {
+    memcpy(&at, hints.p + i, 4);
+    WUleb(hs, c->n + at), WB(hs, 1), WB(hs, hints.p[i + 4]);
+  }
   WBytes(c, body.p, body.n);
   WriteBack(&e, e.stored);
   GetM(&e), Get(&e, L_NIP), Mem(&e, 0x37, 3, kOffIp);
@@ -3645,7 +3666,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   Get(&e, L_M);
   WB(c, 0x12), WUleb(c, F_IMPORTS + g_nfun);
   End(&e);  // function
-  WFree(&body);
+  WFree(&body), WFree(&hints);
 }
 
 // ---- modules ----
@@ -3683,7 +3704,7 @@ static void Section(struct Wbuf *mod, u8 id, struct Wbuf *body) {
 // tail call through blink.wasm's table) when it is live and nothing needs the dispatcher,
 // else returns; and the two window probes
 static void EmitNext(struct BlockCache *bc, struct Wbuf *c) {
-  struct Em e = {c, 0, bc};
+  struct Em e = {c, 0, 0, bc};
   enum { NX_PC = 1, NX_J = 2 };
   WB(c, 2), WB(c, 1), WB(c, 0x7e), WB(c, 1), WB(c, 0x7f);  // locals: i64 pc, i32 j
   GetM(&e), Mem(&e, 0x29, 3, kOffIp), Set(&e, NX_PC);
@@ -3710,7 +3731,7 @@ static void EmitNext(struct BlockCache *bc, struct Wbuf *c) {
 }
 // (first byte's address, last byte's) -> host delta of their page, 0 if not in the table
 static void EmitProbe(struct BlockCache *bc, struct Wbuf *c, bool write) {
-  struct Em e = {c, 0, bc};
+  struct Em e = {c, 0, 0, bc};
   WB(c, 1), WB(c, 1), WB(c, 0x7f);  // local: i32 entry
   TlbEntry(&e, 0);
   WB(c, 0x22), WB(c, 2);
@@ -3728,6 +3749,7 @@ static void EmitProbe(struct BlockCache *bc, struct Wbuf *c, bool write) {
 static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegion **q,
                        unsigned n, const i32 *slot) {
   struct Wbuf mod = {0}, sec = {0}, code = {0}, body = {0};
+  static const char kHints[] = "\x19metadata.code.branch_hint";
   unsigned i, k;
   int rc;
   char name[12];
@@ -3773,11 +3795,13 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
     WUleb(&sec, F_IMPORTS + i);
   }
   Section(&mod, 7, &sec);
+  WBytes(&sec, kHints, sizeof(kHints) - 1), WUleb(&sec, n);
   WUleb(&code, n + 3);
   for (i = 0; i < n + 3; ++i) {
     body.n = 0;
     if (i < n) {
-      TranslateRegion(m, bc, q[i], &body);
+      WUleb(&sec, F_IMPORTS + i);
+      TranslateRegion(m, bc, q[i], &body, &sec);
     } else if (i == n) {
       EmitNext(bc, &body);
     } else {
@@ -3786,6 +3810,7 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
     WUleb(&code, body.n);
     WBytes(&code, body.p, body.n);
   }
+  Section(&mod, 0, &sec);
   Section(&mod, 10, &code);
   JITSTAT(bc, JS_MODULES, 1);
   JITSTAT(bc, JS_BYTES, mod.n);

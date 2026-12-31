@@ -481,7 +481,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
     } else {                                                                    \
       StoreMiss(m, e, ip, va, lg, v);                                           \
       after;                                                                    \
-      if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) goto leave; \
+      if (atomic_load_explicit(&m->codestale, memory_order_acquire)) goto leave; \
     }                                                                           \
   } while (0)
 #define PUSH(v, after)                                                          \
@@ -697,7 +697,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
     m->ip = ip;
     if (UNLIKELY(atomic_load_explicit(&m->attention, memory_order_acquire) ||
                  atomic_load_explicit(&m->invalidated, memory_order_acquire) ||
-                 atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire) ||
+                 atomic_load_explicit(&m->codestale, memory_order_acquire) ||
                  bc->epoch != atomic_load_explicit(&g_jitepoch, memory_order_relaxed))) {
       return -1;
     }
