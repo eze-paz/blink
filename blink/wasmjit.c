@@ -808,22 +808,24 @@ static bool Effects(const struct XedDecodedInst *x, struct Eff *f) {
 static u32 JitTlbIndex(i64 va) {
   return ((u64)va >> 12 ^ (u64)va >> (12 + BLINK_JIT_TLB_MIX)) & (BLINK_JIT_TLB - 1);
 }
-static void TlbEntry(struct Em *e, u8 va) {  // &bc->tlb[JitTlbIndex(va)]
-  GetAt(e, e->bc->tlb);
+// JitTlbIndex(va) * 32: where the page's entry is in bc->tlb. The table's address goes into the
+// offset of the loads from it (TlbOff), which costs them nothing.
+static void TlbEntry(struct Em *e, u8 va) {
   Get(e, va);
-  I64(e, 12);
-  Op(e, 0x88);  // i64.shr_u
-  Get(e, va), I64(e, 12 + BLINK_JIT_TLB_MIX), Op(e, 0x88), Op(e, 0x85);
+  Get(e, va), I64(e, BLINK_JIT_TLB_MIX), Op(e, 0x88), Op(e, 0x85);  // shr_u, xor
+  I64(e, 12 - 5), Op(e, 0x88);
   Op(e, 0xa7);  // i32.wrap_i64
-  I32(e, BLINK_JIT_TLB - 1);
+  I32(e, (BLINK_JIT_TLB - 1) * sizeof(struct JitTlb));
   Op(e, 0x71);  // i32.and
-  I32(e, 5);
-  Op(e, 0x74);  // i32.shl (32-byte entries)
-  Op(e, 0x6a);  // i32.add
+  AddG(e);
 }
 
-static u32 TagOff(bool write) {
-  return write ? offsetof(struct JitTlb, wtag) : offsetof(struct JitTlb, rtag);
+static u32 TlbOff(struct Em *e, u32 field) {
+  _Static_assert(sizeof(struct JitTlb) == 1 << 5, "TlbEntry shifts by it");
+  return (u32)(uintptr_t)e->bc->tlb + field;
+}
+static u32 TagOff(struct Em *e, bool write) {
+  return TlbOff(e, write ? offsetof(struct JitTlb, wtag) : offsetof(struct JitTlb, rtag));
 }
 
 // before instruction k of the block (ending at kend): open a window for the accesses through
@@ -861,11 +863,11 @@ static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
   TlbEntry(e, L_VA);
   Set(e, L_H);
   // the last byte's page against the first byte's entry: a window over two pages never hits
-  Get(e, L_H), Mem(e, 0x29, 3, TagOff(wr));
+  Get(e, L_H), Mem(e, 0x29, 3, TagOff(e, wr));
   Get(e, L_VA), I64(e, hi - lo - 1), Op(e, 0x7c), I64(e, -4096), Op(e, 0x83);
   Op(e, 0x51);  // i64.eq
   If(e, 0x7f);
-  Get(e, L_H), Mem(e, 0x28, 2, offsetof(struct JitTlb, delta));
+  Get(e, L_H), Mem(e, 0x28, 2, TlbOff(e, offsetof(struct JitTlb, delta)));
   Else(e);
   I32(e, 0);
   End(e);
@@ -898,7 +900,7 @@ static void MemCheck(struct Em *e, u32 size, bool write) {
   }
   TlbEntry(e, L_VA);
   WB(e->c, 0x22), WB(e->c, L_H);
-  Mem(e, 0x29, 3, TagOff(write));
+  Mem(e, 0x29, 3, TagOff(e, write));
   Get(e, L_VA);
   if (size > 1) I64(e, size - 1), Op(e, 0x7c);
   I64(e, -4096), Op(e, 0x83);
@@ -912,7 +914,7 @@ static void HostAddr(struct Em *e, bool write) {  // -> i32 host address of VA
     Get(e, L_DL);
   } else {
     Get(e, L_H);
-    Mem(e, 0x28, 2, offsetof(struct JitTlb, delta));
+    Mem(e, 0x28, 2, TlbOff(e, offsetof(struct JitTlb, delta)));
   }
   Op(e, 0x6a);
   AddG(e);
@@ -3712,10 +3714,10 @@ static void EmitProbe(struct BlockCache *bc, struct Wbuf *c, bool write) {
   WB(c, 1), WB(c, 1), WB(c, 0x7f);  // local: i32 entry
   TlbEntry(&e, 0);
   WB(c, 0x22), WB(c, 2);
-  Mem(&e, 0x29, 3, TagOff(write));
+  Mem(&e, 0x29, 3, TagOff(&e, write));
   Get(&e, 1), I64(&e, -4096), Op(&e, 0x83), Op(&e, 0x51);
   If(&e, 0x7f);
-  Get(&e, 2), Mem(&e, 0x28, 2, offsetof(struct JitTlb, delta));
+  Get(&e, 2), Mem(&e, 0x28, 2, TlbOff(&e, offsetof(struct JitTlb, delta)));
   Else(&e);
   I32(&e, 0);
   End(&e);
