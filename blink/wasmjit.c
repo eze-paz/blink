@@ -844,6 +844,20 @@ static u32 TagOff(struct Em *e, bool write) {
 
 // before instruction k of the block (ending at kend): open a window for the accesses through
 // its base register from here on, when there are two or more
+#ifdef BLINK_WINDOW
+extern u8 *g_winbase;
+static bool FlatWin(void) {  // BLINK_FLATWIN: keep the windows of blocks as well
+  static int on = -1;
+  if (on < 0) on = !!getenv("BLINK_FLATWIN");
+  return on;
+}
+// L_DL = the block's delta; and opens the code for when [VA, VA + size) is not all in it
+static void OutsideFlat(struct Em *e, u32 size) {
+  I32(e, (i32)(uintptr_t)g_winbase), Set(e, L_DL);
+  Get(e, L_VA), I64(e, -kWindowLow), Op(e, 0x7c), I64(e, kWindowSize - kWindowLow - (i64)size), Op(e, 0x56);  // gt_u
+  IfRare(e, 0x40);
+}
+#endif
 static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
   struct Eff f;
   int base, w, n = 0;
@@ -853,6 +867,9 @@ static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
   for (w = 0; w < 2; ++w) {
     if (e->win[w].base >= 0 && k >= e->win[w].end) e->win[w].base = -1;
   }
+#ifdef BLINK_WINDOW
+  if (!FlatWin()) return;
+#endif
   if (!Effects((struct XedDecodedInst *)e->rg->ins[k].xedd, &f) || (base = f.base) < 0) return;
   if (e->win[0].base == base || e->win[1].base == base) return;
   if (e->win[w = 0].base >= 0 && e->win[w = 1].base >= 0) return;
@@ -874,6 +891,9 @@ static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
   LoadReg(e, base);
   if (lo) I64(e, lo), Op(e, 0x7c);
   Set(e, L_VA);
+#ifdef BLINK_WINDOW
+  OutsideFlat(e, hi - lo);
+#endif
   TlbEntry(e, L_VA);
   Set(e, L_H);
   // the last byte's page against the first byte's entry: a window over two pages never hits
@@ -885,6 +905,9 @@ static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
   Else(e);
   I32(e, 0);
   End(e);
+#ifdef BLINK_WINDOW
+  Set(e, L_DL), End(e), Get(e, L_DL);
+#endif
   Set(e, L_W0 + w);
 }
 static void CloseWindows(struct Em *e) {  // at run time: the page table may have changed
@@ -912,6 +935,9 @@ static void MemCheck(struct Em *e, u32 size, bool write) {
     Get(e, L_DL), I32(e, 0), Op(e, 0x47);  // i32.ne: 0 or 1, callers and it with more
     return;
   }
+#ifdef BLINK_WINDOW
+  OutsideFlat(e, size);
+#endif
   TlbEntry(e, L_VA);
   WB(e->c, 0x22), WB(e->c, L_H);
   Mem(e, 0x29, 3, TagOff(e, write));
@@ -919,12 +945,22 @@ static void MemCheck(struct Em *e, u32 size, bool write) {
   if (size > 1) I64(e, size - 1), Op(e, 0x7c);
   I64(e, -4096), Op(e, 0x83);
   Op(e, 0x51);  // i64.eq: also false when the access crosses into the next page
+#ifdef BLINK_WINDOW
+  If(e, 0x7f), Get(e, L_H), Mem(e, 0x28, 2, TlbOff(e, offsetof(struct JitTlb, delta)));
+  Else(e), I32(e, 0), End(e), Set(e, L_DL);
+  End(e);
+  Get(e, L_DL), I32(e, 0), Op(e, 0x47);
+#endif
 }
 
 static void HostAddr(struct Em *e, bool write) {  // -> i32 host address of VA
   Get(e, L_VA);
   Op(e, 0xa7);
+#ifdef BLINK_WINDOW
+  if (1) {
+#else
   if (e->acc >= 0) {
+#endif
     Get(e, L_DL);
   } else {
     Get(e, L_H);

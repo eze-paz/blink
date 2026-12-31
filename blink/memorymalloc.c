@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -116,10 +117,8 @@ static bool IsWindowPage(u8 *page) {
 }
 
 static void WindowBreak(i64 virt) {
-  if (g_winlim) {
-    LOGF("shared map at %#" PRIx64 " inside the memory window: window off", virt);
-    g_winlim = 0;
-  }
+  fprintf(stderr, "SPIKE: shared map at %#" PRIx64 " inside the window\n", virt);
+  _exit(97);
 }
 
 // back guest page virt at its window slot: read file pages in
@@ -2000,7 +1999,11 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     s->memstat.reserved += pages;
     flags |= PAGE_SHM | PAGE_RSRV;
     live = (u64)seg << 34 | (fd == -1 ? 0 : offset);
-  } else if (fd != -1 && !shared && (seg = LiveSegment(fd, offset, size, LIVE_EXISTING))) {
+  } else if (
+#ifdef BLINK_WINDOW
+      virt >= kWindowSize &&
+#endif
+      fd != -1 && !shared && (seg = LiveSegment(fd, offset, size, LIVE_EXISTING))) {
     // (Linux shows what others store through their shared maps in a private one until it is
     // written to, and Wine depends on it)
     vss_delta += pages;
@@ -2027,8 +2030,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   }
 
   int lazy = -1;
-#ifndef BLINK_WINDOW
-  if (fd != -1 && !shared) lazy = GetLazyFile(fd, offset, pages);
+#ifdef BLINK_WINDOW
+  if (fd != -1 && !shared && virt >= kWindowSize) lazy = GetLazyFile(fd, offset, pages);
 #endif
 
   // a shared map is ONE host map of the whole range, its guest pages pointing into it: a host map per 4 KiB page
@@ -2044,6 +2047,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       if (level > 12) {
         pt = LoadPte(mi);
         if (level == 21 && !(pt & PAGE_V) && IsWhole2M(virt, end) &&
+#ifdef BLINK_WINDOW
+            virt >= kWindowSize &&
+#endif
             (flags & PAGE_RSRV) &&
             !(flags & (PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_FILE | PAGE_SHM))) {
           StorePte(mi, flags | kReserve2M);
