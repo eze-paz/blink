@@ -347,7 +347,7 @@ void FastClassify(const struct XedDecodedInst *x, struct FastInsn *e) {
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 static inline struct JitTlb *Tlb(struct BlockCache *bc, u64 va) {
-  return bc->tlb + ((va >> 12 ^ va >> (12 + BLINK_JIT_TLB_MIX)) & (BLINK_JIT_TLB - 1));
+  return bc->tlb + (va >> 12 & (BLINK_JIT_TLB - 1));
 }
 
 static dontinline u64 LoadMiss(struct Machine *m, struct FastInsn *e, u64 ip, u64 va, u32 lg) {

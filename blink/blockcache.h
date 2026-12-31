@@ -57,11 +57,11 @@
 #define BLINK_DYN_PER_JUMP 8
 #endif
 #ifndef BLINK_JIT_TLB
-#define BLINK_JIT_TLB 1024  // guest page -> host page, for generated code
+// guest page -> host page, for generated code. By the page number's low bits alone: that takes three
+// instructions less at every access than mixing in higher ones, and the size keeps a program's stack,
+// heap and libraries from evicting each other as well as that did
+#define BLINK_JIT_TLB 4096
 #endif
-// two page-number fields mixed: a program's stack, heap and libraries are often a multiple
-// of the table's reach apart, and would keep evicting each other
-#define BLINK_JIT_TLB_MIX 9
 
 struct BlockInsn {  // decoded, with its handler
   u64 xedd[kInstructionBytes / 8];

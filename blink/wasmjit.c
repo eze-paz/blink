@@ -821,13 +821,12 @@ static bool Effects(const struct XedDecodedInst *x, struct Eff *f) {
 }
 
 static u32 JitTlbIndex(i64 va) {
-  return ((u64)va >> 12 ^ (u64)va >> (12 + BLINK_JIT_TLB_MIX)) & (BLINK_JIT_TLB - 1);
+  return (u64)va >> 12 & (BLINK_JIT_TLB - 1);
 }
 // JitTlbIndex(va) * 32: where the page's entry is in bc->tlb. The table's address goes into the
 // offset of the loads from it (TlbOff), which costs them nothing.
 static void TlbEntry(struct Em *e, u8 va) {
   Get(e, va);
-  Get(e, va), I64(e, BLINK_JIT_TLB_MIX), Op(e, 0x88), Op(e, 0x85);  // shr_u, xor
   I64(e, 12 - 5), Op(e, 0x88);
   Op(e, 0xa7);  // i32.wrap_i64
   I32(e, (BLINK_JIT_TLB - 1) * sizeof(struct JitTlb));
