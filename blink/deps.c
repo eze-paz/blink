@@ -43,14 +43,46 @@ struct Calls {
   i64 ret[4];
 };
 
+// Where jumps of this crawl have led. Coming back with no other flags to ask about adds nothing: a
+// loop of dec and jnz, which leaves CF alone, would otherwise go round until the look-ahead is used up.
+struct Seen {
+  int n;
+  struct {
+    i64 pc;
+    int flags;
+    struct Calls calls;
+  } at[8];
+};
+
+static bool WasHere(struct Seen *seen, i64 pc, int myflags, struct Calls *calls) {
+  int i, j;
+  for (i = 0; i < seen->n; ++i) {
+    if (seen->at[i].pc != pc || (myflags & ~seen->at[i].flags) ||
+        seen->at[i].calls.n != calls->n) {
+      continue;
+    }
+    for (j = 0; j < calls->n && seen->at[i].calls.ret[j] == calls->ret[j]; ++j) {
+    }
+    if (j == calls->n) return true;
+  }
+  if (seen->n < ARRAYLEN(seen->at)) {
+    seen->at[seen->n].pc = pc;
+    seen->at[seen->n].flags = myflags;
+    seen->at[seen->n++].calls = *calls;
+  }
+  return false;
+}
+
 static int CrawlFlags(struct Machine *m,  //
                       i64 pc,             //
                       int myflags,        //
                       int look,           //
                       int depth,          //
-                      struct Calls calls) {
+                      struct Calls calls,  //
+                      struct Seen *seen) {
   u64 place;
   int need, deps;
+  if (WasHere(seen, pc, myflags, &calls)) return 0;
   for (need = 0;;) {
     place = pc;
     SPX_LOGF("%" PRIx64 " %*s%s", pc, depth * 2, "", DescribeOp(m, pc));
@@ -87,9 +119,10 @@ static int CrawlFlags(struct Machine *m,  //
       return -1;
     } else if (IsJump(m->xedd->op.rde)) {
       pc += m->xedd->op.disp;
+      if (WasHere(seen, pc, myflags, &calls)) return need;
     } else if (IsConditionalJump(m->xedd->op.rde)) {
       need |= CrawlFlags(m, pc + m->xedd->op.disp, myflags, look, depth + 1,
-                         calls);
+                         calls, seen);
       if (need == -1) return -1;
     } else if (ClassifyOp(m->xedd->op.rde) != kOpNormal) {
       WriteCod("/\tspeculated abnormal op at %" PRIx64 "\n", place);
@@ -101,7 +134,10 @@ static int CrawlFlags(struct Machine *m,  //
 // returns bitset of flags read by code at pc, or -1 if unknown
 int GetNeededFlags(struct Machine *m, i64 pc, int myflags) {
   struct Calls calls = {0};
-  int rc = CrawlFlags(m, pc, myflags, 32, 0, calls);
+  struct Seen seen;
+  int rc;
+  seen.n = 0;
+  rc = CrawlFlags(m, pc, myflags, 32, 0, calls, &seen);
   WriteCod("/\t%" PRIx64 " needs flags %s\n", pc, DescribeCpuFlags(rc));
   return rc;
 }
