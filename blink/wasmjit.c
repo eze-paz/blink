@@ -440,9 +440,8 @@ static void Reload(struct Em *e, u32 mask) {
   }
   if (mask >> R_FLAGS & 1) GetM(e), Mem(e, 0x28, 2, kOffFlags), Set(e, L_F);
 }
-static void Mask32(struct Em *e) {
-  I64(e, 0xffffffff);
-  Op(e, 0x83);  // i64.and
+static void Mask32(struct Em *e) {  // (V8 drops this where the value is known to be 32 bits, an `and` not)
+  Op(e, 0xa7), Op(e, 0xad);  // i32.wrap_i64, i64.extend_i32_u
 }
 
 // before a call that may fault or read machine state: the interpreter's view
@@ -838,7 +837,7 @@ static u32 JitTlbIndex(i64 va) {
 // no page: a page that has another entry, and neither does the page after it have this one, so that
 // addresses looked up here are never in 0..4095 from it
 static i64 NoTag(u32 i) {
-  return (i64)(i ^ BLINK_JIT_TLB / 2) << 12;
+  return ((i64)(i ^ BLINK_JIT_TLB / 2) << 12) - 1;
 }
 // JitTlbIndex(va) * 32: where the page's entry is in bc->tlb. The table's address goes into the
 // offset of the loads from it (TlbOff), which costs them nothing.
@@ -862,10 +861,9 @@ static u32 TagOff(struct Em *e, bool write) {
 
 // -> i32: the page of entry L_H has all of the size bytes at L_VA
 static void InPage(struct Em *e, u32 size, bool write) {
-  Get(e, L_VA);
   Get(e, L_H), Mem(e, 0x29, 3, TagOff(e, write));
-  Op(e, 0x7d);                        // i64.sub: how far into the page
-  I64(e, 4096 - size), Op(e, 0x58);  // i64.le_u
+  Get(e, L_VA), Op(e, 0x7d);               // as JitInPage
+  I64(e, (i64)size - 4097), Op(e, 0x5a);  // i64.ge_u
 }
 
 // before instruction k of the block (ending at kend): open a window for the accesses through
@@ -1501,13 +1499,14 @@ static void ExitTo(struct Em *e, u8 target) {
     WB(e->c, 0x22), WB(e->c, L_D);  // tee
     I64(e, 8), Op(e, 0x88);
     Get(e, L_NIP), Op(e, 0x51);
-    AttnCond(e), Op(e, 0x45), Op(e, 0x71);
     If(e, 0x40);
+    AttnCond(e), Op(e, 0x45);
+    IfUsual(e, 0x40);
     Stat(e, JS_XIN);
     Get(e, L_D), Op(e, 0xa7), I32(e, 255), Op(e, 0x71), Set(e, L_K);
     Put(e);
     Br(e, e->loopdepth);
-    End(e);
+    End(e), End(e);
   }
   Leave(e, NewSite(e, e->pc));
 }
@@ -1599,11 +1598,14 @@ enum { DST_EV = -1, DST_GV = -2 };
 static void Alu(struct Em *e, int alu, unsigned lg, int dst) {
   bool write = alu != 7 && alu != 8;  // 7 cmp, 8 test
   int kind;
+  bool w32 = lg == 2 && (alu == 0 || alu == 5 || alu == 7);
   Get(e, L_X);
+  if (w32) Op(e, 0xa7);
   Get(e, L_Y);
+  if (w32) Op(e, 0xa7);
   switch (alu) {
     case 0:
-      Op(e, 0x7c), kind = K_ADD;
+      Op(e, w32 ? 0x6a : 0x7c), kind = K_ADD;
       break;
     case 1:
       Op(e, 0x84), kind = K_LOGIC;
@@ -1614,7 +1616,7 @@ static void Alu(struct Em *e, int alu, unsigned lg, int dst) {
       break;
     case 5:
     case 7:
-      Op(e, 0x7d), kind = K_SUB;
+      Op(e, w32 ? 0x6b : 0x7d), kind = K_SUB;
       break;
     case 6:
       Op(e, 0x85), kind = K_LOGIC;
@@ -1622,7 +1624,11 @@ static void Alu(struct Em *e, int alu, unsigned lg, int dst) {
     default:
       __builtin_unreachable();
   }
-  MaskLg(e, lg);
+  if (w32) {
+    Op(e, 0xad);
+  } else if (kind != K_LOGIC) {  // (and, or, xor of values this wide stay this wide)
+    MaskLg(e, lg);
+  }
   Set(e, L_Z);
   SetLazy(e, kind, 8 << lg);
   if (write) {
@@ -4418,20 +4424,23 @@ static void JumpTo(struct Em *e, u8 pc, u8 j) {
   Get(e, pc), Get(e, pc), I64(e, 13), Op(e, 0x88), Op(e, 0x85);  // shr_u, xor
   Op(e, 0xa7), GetAt(e, &bc->jmask), Mem(e, 0x28, 2, 0), Op(e, 0x71);
   I32(e, sizeof(struct JitEntry)), Op(e, 0x6c), Op(e, 0x6a), Set(e, j);
+  // (one test after the other: a compare and a jump each, which are never taken)
   Get(e, j), Mem(e, 0x29, 3, offsetof(struct JitEntry, pc)), Get(e, pc), Op(e, 0x51);
+  IfUsual(e, 0x40);
   Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, gen));
-  GetAt(e, &bc->gen), Mem(e, 0x28, 2, 0), Op(e, 0x46), Op(e, 0x71);
+  GetAt(e, &bc->gen), Mem(e, 0x28, 2, 0), Op(e, 0x46);
+  IfUsual(e, 0x40);
   Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot)), I32(e, 0), Op(e, 0x4a);
-  Op(e, 0x71);  // slot > 0
-  AttnCond(e), Op(e, 0x45), Op(e, 0x71);
-  If(e, 0x40);
+  IfUsual(e, 0x40);
+  AttnCond(e), Op(e, 0x45);
+  IfUsual(e, 0x40);
   Stat(e, JS_CHAIN);
   GetAt(e, &bc->ek), Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, k));
   Mem(e, 0x36, 2, 0);
   Get(e, L_M);
   Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot));
   WB(e->c, 0x12), WUleb(e->c, F_JUMP);  // return_call e.j
-  End(e);
+  End(e), End(e), End(e), End(e);
   TakeTick(e);
 }
 
@@ -4545,7 +4554,7 @@ static void EmitProbe(struct BlockCache *bc, struct Wbuf *c, bool write) {
   TlbEntry(&e, 0);
   WB(c, 0x22), WB(c, 2);
   Mem(&e, 0x29, 3, TagOff(&e, write));
-  Get(&e, 1), I64(&e, -4096), Op(&e, 0x83), Op(&e, 0x51);
+  Get(&e, 1), Op(&e, 0x7d), I64(&e, -4096), Op(&e, 0x5a);  // (the last byte's page has the first's entry)
   If(&e, 0x7f);
   Get(&e, 2), Mem(&e, 0x28, 2, TlbOff(&e, offsetof(struct JitTlb, delta)));
   Else(&e);
@@ -5069,18 +5078,18 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
   }
   t = bc->tlb + JitTlbIndex(page);
 #ifdef BLINK_JITSTATS
-  if ((write ? t->wtag : t->rtag) == page) JITSTAT(bc, JS_XCALL, 1);
-  else if (t->rtag != NoTag(JitTlbIndex(page)) && t->rtag != page) JITSTAT(bc, JS_XLINK, 1);
+  if ((write ? t->wtag : t->rtag) == page - 1) JITSTAT(bc, JS_XCALL, 1);
+  else if (t->rtag != NoTag(JitTlbIndex(page)) && t->rtag != page - 1) JITSTAT(bc, JS_XLINK, 1);
   else JITSTAT(bc, JS_TLB, 1);
 #endif
-  if (t->rtag != page) t->wtag = NoTag(JitTlbIndex(page));
-  t->rtag = page;
+  if (t->rtag != page - 1) t->wtag = NoTag(JitTlbIndex(page));
+  t->rtag = page - 1;
   if (t->delta != (u32)(uintptr_t)h - (u32)page) t->wtag = NoTag(JitTlbIndex(page));  // the page has moved
   t->delta = (u32)(uintptr_t)h - (u32)page;
   // stores into executable pages keep taking the slow path, so JitCodeWritten sees them
   if (write && (FindPageTableEntry(m, page) & PAGE_XD) &&
-      t->rtag == page) {  // (else that lookup dropped the table: the page may have moved)
-    t->wtag = page;
+      t->rtag == page - 1) {  // (else that lookup dropped the table: the page may have moved)
+    t->wtag = page - 1;
   }
 }
 
