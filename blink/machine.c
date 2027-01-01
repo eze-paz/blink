@@ -2320,6 +2320,7 @@ static dontinline void BlockDispatch(P) {
   struct BlockCache *bc;
 #ifdef BLINK_WASMJIT
   struct JitEntry *j;
+  bool missed;  // translated code left here for the page table to be filled: not to be entered here
 #endif
   if (!(bc = m->bcache)) {
     if (!(bc = m->bcache = (struct BlockCache *)calloc(1, sizeof(*bc)))) {
@@ -2375,7 +2376,8 @@ again:
   j = JitEntryFor(bc, pc);
   static int norun = -1;  // BLINK_WASMJIT_NORUN: translate, but never run the generated code
   if (norun < 0) norun = !!getenv("BLINK_WASMJIT_NORUN");
-  if (!norun && j->pc == pc && j->slot > 0 && j->gen == bc->gen) {
+  missed = bc->miss, bc->miss = 0;
+  if (!missed && !norun && j->pc == pc && j->slot > 0 && j->gen == bc->gen) {
     // run translated blocks back to back while the next one is translated too,
     // rather than a trip through Actor/ExecuteInstruction per block
     for (i = 0;;) {
@@ -2397,7 +2399,8 @@ again:
       }
       pc = GetPc(m);
       j = JitEntryFor(bc, pc);
-      if (!(j->pc == pc && j->slot > 0 && j->gen == bc->gen)) {
+      missed = bc->miss, bc->miss = 0;
+      if (missed || !(j->pc == pc && j->slot > 0 && j->gen == bc->gen)) {
         if (bc->epoch != atomic_load_explicit(&g_jitepoch, memory_order_acquire)) return;
         break;  // on to the interpreter
       }
@@ -2419,7 +2422,7 @@ again:
 #ifdef BLINK_WASMJIT
   // hotness is counted by pc, not in the block (block slots get rebuilt too often
   // for a block to reach the threshold)
-  if (b->jit >= 0 && ++*JitHeatFor(bc, pc) >= JitHot()) {
+  if (!missed && b->jit >= 0 && ++*JitHeatFor(bc, pc) >= JitHot()) {
     *JitHeatFor(bc, pc) = 0;
     if (g_jitoff) {
       b->jit = -1;

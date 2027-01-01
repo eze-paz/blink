@@ -242,6 +242,9 @@ struct Em {
   // registers kept in locals within a block only (`perblock`): loaded where the block starts, stored where
   // it is left. bneed: used in it before it surely sets them; buse: all it uses or sets; bset: sets
   bool perblock, pass2;
+  bool commit;   // the current instruction has set a register or flags: it can't be started again
+  bool commit0;  // the same where the open Guard began
+  bool guardmx;  // that Guard looks at MXCSR too
   u32 need;
   u32 *bneed, *buse, *bset;
   int lz;              // pending flags: K_NONE or how L_FX, L_FY, L_FZ were made
@@ -406,6 +409,7 @@ static void LoadReg(struct Em *e, unsigned r) {
 }
 static void MarkWritten(struct Em *e, unsigned r) {
   if (e->depth != e->basedepth) e->need |= 1u << r & ~e->written;  // (set on one path only)
+  e->commit = true;
   e->written |= 1u << r;
   e->dirty |= 1u << r;
 }
@@ -982,10 +986,33 @@ static void AtomicMem(struct Em *e, u8 op, unsigned lg) {
 }
 
 static void FlagsForFault(struct Em *);
+static int Knob(int);
+
+// The page isn't in the table (or the access crosses pages): leave the region at this instruction, for the
+// interpreter to run from here; it puts the page in the table, and faults if need be. Nothing comes back
+// into the block, so this takes a fraction of the code of a call. Not for an instruction half done.
+static void EmitMiss(struct Em *e) {
+  bool commit = e->commit;
+  FlagsForFault(e);
+  GetAt(e, &e->bc->miss), I32(e, 1), Mem(e, 0x36, 2, 0);
+  I64(e, e->pc), Set(e, L_NIP);
+  if (e->perblock) WriteBack(e, e->dirty);
+  I32(e, 0), Set(e, L_SITE);
+  Br(e, e->outdepth);
+  e->commit = commit;
+}
 
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
+  bool leave = Knob(7) && !e->commit;
   MemCheck(e, 1u << lg, false);
-  IfUsual(e, 0x7e);
+  if (leave) {
+    Op(e, 0x45);
+    IfRare(e, 0x40);
+    EmitMiss(e);
+    End(e);
+  } else {
+    IfUsual(e, 0x7e);
+  }
   HostAddr(e, false);
   if (!HostReorders()) {
     Mem(e, kLoadOp[lg], 0, 0);
@@ -1000,6 +1027,7 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
     Get(e, L_H), AtomicMem(e, kAtomicLoadOp[lg], lg);
     End(e);
   }
+  if (leave) return;
   Else(e);
   FlagsForFault(e);
   SyncForCall(e);
@@ -1012,8 +1040,16 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
 }
 
 static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
+  bool leave = Knob(7) && !e->commit;
   MemCheck(e, 1u << lg, true);
-  IfUsual(e, 0x40);
+  if (leave) {
+    Op(e, 0x45);
+    IfRare(e, 0x40);
+    EmitMiss(e);
+    End(e);
+  } else {
+    IfUsual(e, 0x40);
+  }
   HostAddr(e, true);
   if (!HostReorders()) {
     Get(e, val), Mem(e, kStoreOp[lg], 0, 0);
@@ -1028,6 +1064,7 @@ static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
     Get(e, L_H), Get(e, val), AtomicMem(e, kAtomicStoreOp[lg], lg);
     End(e);
   }
+  if (leave) return;
   Else(e);
   FlagsForFault(e);
   SyncForCall(e);
@@ -1384,10 +1421,10 @@ static int Knob(int i) {
   static const char *const kName[] = {"BLINK_WASMJIT_BLOCKS", "BLINK_WASMJIT_INSNS",
                                       "BLINK_WASMJIT_DYN", "BLINK_WASMJIT_GROW",
                                       "BLINK_WASMJIT_MORE", "BLINK_WASMJIT_FIRST",
-                                      "BLINK_WASMJIT_REGS"};
+                                      "BLINK_WASMJIT_REGS", "BLINK_WASMJIT_MISS"};
   static const int kDef[] = {BLINK_REGION, BLINK_REGION_INSNS, BLINK_DYN_PER_JUMP,
-                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST, 1};
-  static int v[7] = {-1, -1, -1, -1, -1, -1, -1};
+                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST, 1, 1};
+  static int v[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
   if (v[i] < 0) {
     const char *s = getenv(kName[i]);
     v[i] = s ? atoi(s) : kDef[i];
@@ -1669,6 +1706,7 @@ static bool IsSse(u64 rde) {
 // aligned if asked), MXCSR rounding to nearest if asked; sets L_VA/L_H for memory
 static void Guard(struct Em *e, unsigned size, bool write, bool align, bool mx) {
   bool any = false;
+  e->guardmx = mx, e->commit0 = e->commit;
   if (!IsModrmRegister(e->rde)) {
     EmitEa(e, true);
     MemCheck(e, size, write);
@@ -1688,6 +1726,11 @@ static void Guard(struct Em *e, unsigned size, bool write, bool align, bool mx) 
 // else: refill the page table for next time, run the handler; close the if
 static void GuardElse(struct Em *e, bool write) {
   Else(e);
+  if (!IsModrmRegister(e->rde) && !e->guardmx && Knob(7) && !e->commit0) {
+    EmitMiss(e);
+    End(e);
+    return;
+  }
   if (!IsModrmRegister(e->rde)) {
     Get(e, L_M), Get(e, L_VA), I32(e, write), Call(e, F_TOUCH), Op(e, 0x1a);
   }
@@ -4396,6 +4439,7 @@ static void RegionBody(struct Em *e) {
       e->pc = e->next;
       e->next += e->len;
       e->acc = -1;
+      e->commit = false;
       if (!KeepsLazy(e->rde)) SettleFlags(e);
       PlanWindow(e, k, rg->start[i + 1]);
       if (!Native(e, &ends)) {

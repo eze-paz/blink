@@ -167,6 +167,7 @@ struct BlockCache {
   u32 evicted;      // blocks that made room for another since the table last grew
 #ifdef BLINK_WASMJIT
   u32 rgen;      // generation the regions were made in
+  u32 miss;      // set by generated code: it left at an instruction whose page is not in tlb: interpret that
   u32 ek;        // which block of the region about to be called to start at
   struct JitSite *grow;  // set by generated code: this exit has been taken often (JitGrow)
   struct JitRegion *regions;
