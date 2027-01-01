@@ -3426,6 +3426,54 @@ static bool OpAllowed(unsigned op) {
   return ok[op & 1023];
 }
 
+// Experiment BLINK_TLSCALL=1: a call to glibc's __tls_get_addr, known by its code, done here: what its
+// fast path does, or else the call. got: the plt's slot, which must still hold fn
+static const u8 *CodeAt(struct Em *e, u64 va, unsigned n) {
+  return (va & 4095) + n <= 4096 ? SpyAddress(e->m, va) : 0;
+}
+static void TlsCall(struct Em *e, u64 target) {
+  static const u8 kCode[] = {0x64, 0x48, 0x8b, 0x14, 0x25, 8,    0,    0,    0,    0x48, 0x8b, 0x05, 0,    0, 0,
+                             0,    0x48, 0x39, 0x02, 0x75, 0x16, 0x48, 0x8b, 0x07, 0x48, 0xc1, 0xe0, 0x04, 0x48, 0x8b,
+                             0x04, 0x02, 0x48, 0x83, 0xf8, 0xff, 0x74, 0x05, 0x48, 0x03, 0x47, 0x08, 0xc3};
+  static int on = -1;
+  const u8 *p;
+  u64 got, fn, gen;
+  unsigned i;
+  if (on < 0) on = !!getenv("BLINK_TLSCALL");
+  if (!on || !(p = CodeAt(e, target, 10))) return;
+  if (Read32(p) == 0xfa1e0ff3) p += 4, target += 4;  // endbr64
+  if (p[0] != 0xff || p[1] != 0x25) return;
+  got = target + 6 + (i64)(i32)Read32(p + 2);
+  if (!(p = CodeAt(e, got, 8))) return;
+  fn = gen = Read64(p);
+  if (!(p = CodeAt(e, fn, 4))) return;
+  if (Read32(p) == 0xfa1e0ff3) gen += 4;
+  if (!(p = CodeAt(e, gen, sizeof(kCode)))) return;
+  for (i = 0; i < sizeof(kCode); ++i) {
+    if ((i < 12 || i > 15) && p[i] != kCode[i]) return;
+  }
+  gen += 16 + (i64)(i32)Read32(p + 12);
+#define AT(x) (x), Set(e, L_VA), UseWindow(e, -1), EmitLoad(e, 3)
+  LoadReg(e, 0), Op(e, 0x1a), LoadReg(e, 2), Op(e, 0x1a), LoadReg(e, 4), Op(e, 0x1a);
+  AT(I64(e, got)), I64(e, fn), Op(e, 0x51);
+  IfUsual(e, 0x40);
+  AT((GetM(e), Mem(e, 0x29, 3, kOffSegBase(SREG_FS)), I64(e, 8), Op(e, 0x7c)));
+  Set(e, L_Y);
+  AT(Get(e, L_Y)), AT(I64(e, gen)), Op(e, 0x51);
+  IfUsual(e, 0x40);
+  AT(LoadReg(e, 7));
+  I64(e, 4), Op(e, 0x86), Get(e, L_Y), Op(e, 0x7c), Set(e, L_Z);
+  AT(Get(e, L_Z)), Set(e, L_Z);
+  Get(e, L_Z), I64(e, -1), Op(e, 0x52);
+  IfUsual(e, 0x40);
+  AT((LoadReg(e, 7), I64(e, 8), Op(e, 0x7c)));
+  Get(e, L_Z), Op(e, 0x7c), SetReg(e, 0);
+  StoreRegFrom(e, 2, L_Y);
+  Exit(e, e->next);
+  End(e), End(e), End(e);
+#undef AT
+}
+
 static bool Native(struct Em *e, bool *ends) {
   u64 rde = e->rde;
   unsigned lg = Lg(rde), op = Mopcode(rde), alu;
@@ -3787,6 +3835,7 @@ static bool Native(struct Em *e, bool *ends) {
       return true;
     case 0x0E8:  // call rel32
       if (Mode(rde) != XED_MODE_LONG || (Osz(rde) && !Wide66(rde))) return false;
+      TlsCall(e, e->next + e->disp);
       I64(e, e->next);
       Set(e, L_Z);
       EmPush(e, L_Z);
