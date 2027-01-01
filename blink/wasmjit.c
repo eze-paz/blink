@@ -1374,10 +1374,11 @@ static void AttnCond(struct Em *e) {
 // BLINK_WASMJIT_<name>=N: tuning, for measurements
 static int Knob(int i) {
   static const char *const kName[] = {"BLINK_WASMJIT_BLOCKS", "BLINK_WASMJIT_INSNS",
-                                      "BLINK_WASMJIT_DYN", "BLINK_WASMJIT_GROW"};
+                                      "BLINK_WASMJIT_DYN", "BLINK_WASMJIT_GROW",
+                                      "BLINK_WASMJIT_MORE"};
   static const int kDef[] = {BLINK_REGION, BLINK_REGION_INSNS, BLINK_DYN_PER_JUMP,
-                             BLINK_GROW_PER_BYTE};
-  static int v[4] = {-1, -1, -1, -1};
+                             BLINK_GROW_PER_BYTE, 0};
+  static int v[5] = {-1, -1, -1, -1, -1};
   if (v[i] < 0) {
     const char *s = getenv(kName[i]);
     v[i] = s ? atoi(s) : kDef[i];
@@ -4951,7 +4952,7 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
   return nb;
 }
 
-static _Thread_local struct SrcBlock g_tmp[BLINK_REGION_FIRST];  // blocks decoded for a region
+static _Thread_local struct SrcBlock g_tmp[BLINK_REGION];  // blocks decoded for a region
 
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct SrcBlock *tmp = g_tmp;
@@ -5032,7 +5033,7 @@ void JitGrow(struct Machine *m, struct BlockCache *bc) {
     if (!TakeBlock(m, bc, pc, s[0].pc, tmp)) return;
     s[nb].pc = pc, s[nb].ins = tmp[0].i, s[nb].n = tmp[0].n;
     ++nb;
-    nb = AddWarm(m, bc, s, nb, nb - 1, BLINK_GROW_MORE, true, tmp, 1);
+    nb = AddWarm(m, bc, s, nb, nb - 1, MAX(BLINK_GROW_MORE, old->nb * Knob(4) / 100), true, tmp, 1);
   } else if (!from) {
     return;
   }
@@ -5183,7 +5184,7 @@ void FreeWasmJit(struct Machine *m) {  // the thread ends
   free(m->bcache->freeslots);
   m->bcache->freeslots = 0;
   if (m != g_machine) return;  // (the decoding buffers are this thread's own)
-  for (i = 0; i < BLINK_REGION_FIRST; ++i) free(g_tmp[i].i);
+  for (i = 0; i < BLINK_REGION; ++i) free(g_tmp[i].i);
   memset(g_tmp, 0, sizeof(g_tmp));
 }
 
