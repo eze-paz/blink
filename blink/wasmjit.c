@@ -1449,7 +1449,8 @@ static void Exit(struct Em *e, u64 pc) {
   if (t > e->cur) {  // a later block: its wasm block is still open, br lands on its code
     Stat(e, JS_XIN);  // (forward only, so no loop can form without the checks below)
     Put(e);
-    Br(e, e->loopdepth + (int)e->rg->nb - t);
+    if (e->pass2 && e->perblock) Reload(e, e->bneed[t] & ~(e->bneed[e->cur] | e->written));  // (it has the rest)
+    Br(e, e->loopdepth + 2 * ((int)e->rg->nb - t) - 1);
     return;
   }
   I64(e, pc), Set(e, L_NIP);
@@ -4347,7 +4348,7 @@ static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg) {
   free(rg);
 }
 
-// the blocks of e->rg: loop { block*nb { br_table k } code0 ... codeN-1 }, inside a block
+// the blocks of e->rg: loop { block*2nb { br_table k } load0 } code0 ... codeN-1 }, inside a block
 // that ends where the registers are stored
 static void RegionBody(struct Em *e) {
   struct JitRegion *rg = e->rg;
@@ -4359,17 +4360,17 @@ static void RegionBody(struct Em *e) {
   rg->nsites = 0;
   e->outdepth = Block(e);
   e->loopdepth = Loop(e);
-  for (i = 0; i < nb; ++i) Block(e);
+  for (i = 0; i < 2 * nb; ++i) Block(e);
   Get(e, L_K);
-  WB(e->c, 0x0e), WUleb(e->c, nb - 1);  // br_table 0..nb-2, default nb-1
-  for (i = 0; i + 1 < nb; ++i) WUleb(e->c, i);
-  WUleb(e->c, nb - 1);
+  WB(e->c, 0x0e), WUleb(e->c, nb - 1);  // br_table to each block's first label, the default the last's
+  for (i = 0; i < nb; ++i) WUleb(e->c, 2 * i);
   for (i = 0; i < nb; ++i) {
-    End(e);  // code of block i follows
+    End(e);  // from br_table: its registers are loaded here
     e->cur = i;
     e->next = rg->pc[i];
+    if (e->perblock && e->pass2) Reload(e, e->bneed[i]);
+    End(e);  // from an earlier block of the region: that has loaded them. Code of block i follows
     if (e->perblock) {
-      if (e->pass2) Reload(e, e->bneed[i]);
       e->used = e->written = e->need = 0;
       e->loaded = e->pass2 ? e->buse[i] : 0x1ffff;
     }
