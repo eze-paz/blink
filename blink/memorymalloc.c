@@ -108,6 +108,7 @@ static void WindowInit(void) {
     return;
   }
   g_winidx = (uintptr_t)p >> 12;
+  fprintf(stderr, "SPIKE: pid %d block at %p, memory %lu pages\n", (int)getpid(), (void *)p, (unsigned long)__builtin_wasm_memory_size(0));
   g_winbase = p;
   g_winlim = kWindowSize - 16 - kWindowLow;
 }
