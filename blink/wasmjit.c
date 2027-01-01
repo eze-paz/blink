@@ -1348,9 +1348,16 @@ static void EmitCond(struct Em *e, unsigned cc) {
 
 // ---- instructions ----
 
+// a 66 prefix beside rex.w means nothing: compilers pad thread-local variable accesses in shared
+// libraries with them (data16 lea; data16 data16 rex.W call __tls_get_addr). Experiment: BLINK_D16=1
+bool Wide66(u64 rde) {
+  static int on = -1;
+  if (on < 0) on = !!getenv("BLINK_D16");
+  return on && Osz(rde) && Rexw(rde);
+}
 static bool IsPlain(u64 rde) {  // 64-bit mode, 32/64-bit operands, no prefixes we skip
   return Mode(rde) == XED_MODE_LONG && Eamode(rde) == XED_MODE_LONG &&
-         !Osz(rde) && !Lock(rde);
+         (!Osz(rde) || Wide66(rde)) && !Lock(rde);
 }
 
 #ifdef BLINK_OLDOPS  // A/B: without the SIMD, bsf/bsr, 8/16-bit forms of 12-05
@@ -3779,7 +3786,7 @@ static bool Native(struct Em *e, bool *ends) {
       *ends = true;
       return true;
     case 0x0E8:  // call rel32
-      if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
+      if (Mode(rde) != XED_MODE_LONG || (Osz(rde) && !Wide66(rde))) return false;
       I64(e, e->next);
       Set(e, L_Z);
       EmPush(e, L_Z);

@@ -234,6 +234,7 @@ static inline struct Block *BlockSlot(struct BlockCache *bc, u64 pc) {
 void FreeBlockCache(struct Machine *);
 
 #ifdef BLINK_WASMJIT
+bool Wide66(u64);
 extern bool g_jitoff;
 struct JitEntry *JitEntryFor(struct BlockCache *, u64);
 u16 *JitHeatFor(struct BlockCache *, u64);

@@ -144,7 +144,7 @@ static void Classify(const struct XedDecodedInst *x, struct FastInsn *e) {
     default:
       break;
   }
-  if (Osz(rde)) {
+  if (Osz(rde) && !Wide66(rde)) {
     if (op == 0x089 && !reg && !Rexw(rde) && !Rep(rde)) e->k = K_ST1;
     return;
   }
