@@ -108,7 +108,6 @@ static void WindowInit(void) {
     return;
   }
   g_winidx = (uintptr_t)p >> 12;
-  fprintf(stderr, "SPIKE: pid %d block at %p, memory %lu pages\n", (int)getpid(), (void *)p, (unsigned long)__builtin_wasm_memory_size(0));
   g_winbase = p;
   g_winlim = kWindowSize - 16 - kWindowLow;
 }
@@ -117,24 +116,26 @@ static bool IsWindowPage(u8 *page) {
   return g_winbase && page >= g_winbase && page < g_winbase + kWindowSize;
 }
 
-// EXPERIMENT: what may not be read holds poison, so that a load finds out from the value (wasmjit.c
-// Poison) and asks the page table. Its contents, if any, are kept aside.
+// EXPERIMENT: what may not be read holds poison (0xF7, or zeros with BLINK_MEM bit 16384), so that a load
+// finds out from the value (wasmjit.c Poison) and asks the page table. Its contents, if any, are kept aside.
 static u8 *g_hidden[kWindowSize >> 12];
 static u8 g_zeros[4096];
+static int WindowPoison(void) {
+  static int v = -1;
+  if (v < 0) v = atoi(getenv("BLINK_MEM") ? getenv("BLINK_MEM") : "0") & 16384 ? 0 : 0xF7;
+  return v;
+}
 static void WindowHide(i64 virt) {  // before: not readable any more, by the page table
   u8 *p = g_winbase + virt, *q = g_zeros;
   if (g_hidden[virt >> 12]) return;
-  if ((u64)(uintptr_t)p + 4096 > (u64)__builtin_wasm_memory_size(0) << 16) {
-    fprintf(stderr, "SPIKE: hide %#" PRIx64 " at %p past the memory: %lu pages, block at %p, pid %d\n", virt, (void *)p,
-            (unsigned long)__builtin_wasm_memory_size(0), (void *)g_winbase, (int)getpid());
-    _exit(98);
-  }
   if (memcmp(p, g_zeros, 4096)) {
     unassert((q = (u8 *)malloc(4096)));
     memcpy(q, p, 4096);
+  } else if (!WindowPoison()) {
+    return;
   }
   g_hidden[virt >> 12] = q;
-  memset(p, 0xF7, 4096);
+  memset(p, WindowPoison(), 4096);
 }
 static void WindowShow(i64 virt) {
   u8 *q = g_hidden[virt >> 12];
@@ -143,13 +144,21 @@ static void WindowShow(i64 virt) {
   if (q != g_zeros) free(q);
   g_hidden[virt >> 12] = 0;
 }
+static void WindowFree(i64 virt) {  // unmapped
+  u8 *p = g_winbase + virt, **q = g_hidden + (virt >> 12);
+  if (*q && *q != g_zeros) free(*q);
+  if (*q || memcmp(p, g_zeros, 4096)) {  // (a page never touched stays out of the RAM)
+    memset(p, WindowPoison(), 4096);
+    *q = WindowPoison() ? g_zeros : 0;
+  }
+}
 // (a big reservation: its ends only, where guard pages are)
 static void WindowMapped(i64 virt, i64 end, bool readable) {
   i64 a;
-  end = ROUNDUP(end, 4096);
+  end = MIN(ROUNDUP(end, 4096), kWindowSize);
   for (a = virt; a < end; a += 4096) {
     if (readable) WindowShow(a);
-    else if (a < virt + 65536 || a >= end - 65536) WindowHide(a);
+    else if (!WindowPoison() || a < virt + 65536 || a >= end - 65536) WindowHide(a);
   }
 }
 
@@ -161,7 +170,7 @@ static void WindowBreak(i64 virt) {
 // back guest page virt at its window slot: read file pages in
 static void WindowFill(i64 virt, i64 end, int fd, i64 offset) {
   u8 *slot = g_winbase + virt;
-  long want = end - virt, got = 0, rc;
+  long want = MIN(end, kWindowSize) - virt, got = 0, rc;
   if (fd == -1) return;  // slots are zero while unmapped (FreePage clears them)
   static int paged = -1;  // EXPERIMENT: a read for every page, as the first flat block did
   if (paged < 0) paged = !!getenv("BLINK_MEMPAGED");
@@ -1709,15 +1718,13 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
   if ((entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST) {
     unassert(~entry & PAGE_RSRV);
     s->memstat.committed -= 1;
-    ClearPage((page = FindHostPage(entry)));
+    page = FindHostPage(entry);
 #ifdef BLINK_WINDOW
     if (IsWindowPage(page)) {
-      u8 **q = &g_hidden[(page - g_winbase) >> 12];
-      if (*q && *q != g_zeros) free(*q);
-      *q = g_zeros;
-      memset(page, 0xF7, 4096);
-    }
+      WindowFree(page - g_winbase);
+    } else
 #endif
+      ClearPage(page);
     FreeAnonymousPage(s, page);
     --*rss_delta;
     return false;
@@ -2244,8 +2251,11 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       Mapped:
         if (virt >= end) {
 #ifdef BLINK_WINDOW
-          if (!shared && g_winbase && result < kWindowSize) WindowMapped(result, end, flags & PAGE_U);
-          if (!shared && g_winbase && fd != -1 && result < kWindowSize) WindowFill(result, end, fd, offset0);
+          if (!shared && g_winbase && result < kWindowSize) {
+            WindowMapped(result, end, true);
+            if (fd != -1) WindowFill(result, end, fd, offset0);
+            if (!(flags & PAGE_U)) WindowMapped(result, end, false);
+          }
 #endif
           s->rss += rss_delta;
           s->vss += vss_delta;
@@ -2615,7 +2625,7 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
             if (CasPte(mi, pt, pt2)) {
 #ifdef BLINK_WINDOW
               if (virt < kWindowSize && g_winbase && !(pt2 & PAGE_U) &&
-                  (virt < orig_virt + 65536 || virt >= end - 65536)) {
+                  (!WindowPoison() || virt < orig_virt + 65536 || virt >= end - 65536)) {
                 WindowHide(virt);
               }
 #endif

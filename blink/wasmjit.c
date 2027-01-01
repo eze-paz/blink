@@ -842,7 +842,7 @@ static bool Effects(const struct XedDecodedInst *x, struct Eff *f) {
 // EXPERIMENT (BLINK_MEM, bits): how generated code reaches the flat block
 enum { F_ON = 1, F_NOCHK = 2, F_PERM = 4, F_POISON = 8, F_TLBST = 16, F_INLINE = 32,
        F_BASE = 64, F_STK = 128, F_WSPAN = 256, F_RSPAN = 512, F_NULL = 1024,
-       F_LFREE = 2048, F_SFREE = 4096 };  // no check, but the first 64 KB are out of bounds: a trap
+       F_LFREE = 2048, F_SFREE = 4096, F_LIM = 8192, F_ZERO = 16384, F_SSE = 32768 };  // no check, but the first 64 KB are out of bounds: a trap
 extern u8 *g_winbase;
 static u8 g_perm[kWindowSize >> 12];  // 1: this page and the next may be written, and hold no code
 static u32 g_permlo = kWindowSize >> 12, g_permhi;
@@ -879,10 +879,14 @@ static void InFlat(struct Em *e, u32 size, bool write) {  // -> i32
   } else if (BaseAcc(e)) {
     LoadReg(e, e->ebase);
     if (f & F_NULL) I64(e, -65536), Op(e, 0x7c);
-    I64(e, kWindowSize - (f & F_NULL ? 131072 : 65536)), Op(e, 0x54);
+    if (f & F_LIM) GetAt(e, &e->bc->winlim), Mem(e, 0x29, 3, 0);
+    else I64(e, kWindowSize - (f & F_NULL ? 131072 : 65536));
+    Op(e, 0x54);
   } else if (f & F_NULL) {
     Get(e, L_VA), I64(e, -65536), Op(e, 0x7c);
-    I64(e, kWindowSize - 65536 - size), Op(e, 0x54);
+    if (f & F_LIM) GetAt(e, &e->bc->winlim), Mem(e, 0x29, 3, 0);
+    else I64(e, kWindowSize - 65536 - size);
+    Op(e, 0x54);
   } else {
     Get(e, L_VA), I64(e, kWindowSize - size), Op(e, 0x54);  // lt_u
   }
@@ -996,7 +1000,30 @@ static void MemCheck(struct Em *e, u32 size, bool write) {
       I32(e, 1);
       return;
     }
-    if (write && (f & F_PERM)) {
+    if (!write && (f & F_SSE)) {  // (what the slot holds says whether it may be read)
+      u32 g = (u32)(uintptr_t)g_winbase;
+      I32(e, 0), Set(e, L_DL);
+      InFlat(e, size, write), IfUsual(e, 0x7f);
+      Get(e, L_VA), Op(e, 0xa7);
+      if (!(f & F_ZERO)) {
+        Mem(e, 0x2d, 0, g + size - 1), I32(e, 0xF7), Op(e, 0x47);
+      } else if (size >= 8) {
+        Mem(e, 0x29, 0, g);
+        if (size > 8) Get(e, L_VA), Op(e, 0xa7), Mem(e, 0x29, 0, g + size - 8), Op(e, 0x84);
+        I64(e, 0), Op(e, 0x52);
+      } else {
+        Mem(e, size == 4 ? 0x28 : size == 2 ? 0x2f : 0x2d, 0, g), I32(e, 0), Op(e, 0x47);
+      }
+      Else(e), I32(e, 0), End(e);
+      IfUsual(e, 0x40);
+      I32(e, (i32)g), Set(e, L_DL);
+      Else(e);
+      TlbEntry(e, L_VA), Set(e, L_H);
+      InPage(e, size, write), IfUsual(e, 0x40);
+      Get(e, L_H), Mem(e, 0x28, 2, TlbOff(e, offsetof(struct JitTlb, delta))), Set(e, L_DL);
+      End(e);
+      End(e);
+    } else if (write && (f & F_PERM)) {
       I32(e, 0), Set(e, L_DL);
       InFlat(e, size, write), IfUsual(e, 0x40);
       FlatPerm(e), IfUsual(e, 0x40);
@@ -1133,11 +1160,19 @@ static void EmitLoad(struct Em *e, unsigned lg) {
   } else if (StkAcc(e)) {
     g = FlatAt(e), Mem(e, kLoadOp[lg], 0, g);
   } else if (f & F_POISON) {
-    I64(e, (i64)Poison(lg)), Set(e, L_PV);
+    I64(e, f & F_ZERO ? 0 : (i64)Poison(lg)), Set(e, L_PV);
     InFlat(e, 1u << lg, false), IfUsual(e, 0x40);
     FlatHost(e), Mem(e, kLoadOp[lg], 0, g), Set(e, L_PV);
     End(e);
-    Get(e, L_PV), I64(e, (i64)Poison(lg)), Op(e, 0x51), IfRare(e, 0x40);
+    Get(e, L_PV);
+    if (f & F_ZERO) {
+      Op(e, 0x50);
+    } else if (f & F_SSE) {  // (the last byte: the access may begin in a page that can be read)
+      I64(e, (8 << lg) - 8), Op(e, 0x88), I64(e, 0xF7), Op(e, 0x51);
+    } else {
+      I64(e, (i64)Poison(lg)), Op(e, 0x51);
+    }
+    IfRare(e, 0x40);
     if (f & F_INLINE) {
       g_flatoff = true, EmitLoad0(e, lg), g_flatoff = false;
     } else {
@@ -5463,6 +5498,7 @@ void JitResetTlb(struct BlockCache *bc) {
   if (g_permhi > g_permlo) memset(g_perm + g_permlo, 0, g_permhi - g_permlo);
   g_permlo = kWindowSize >> 12, g_permhi = 0;
   memset(bc->span, 0, sizeof(bc->span)), memset(bc->runs, 0, sizeof(bc->runs));
+  bc->winlim = g_winbase ? kWindowSize - 131072 : 0;
 #endif
   for (i = 0; i < BLINK_JIT_TLB; ++i) {
     bc->tlb[i].rtag = bc->tlb[i].wtag = NoTag(i);

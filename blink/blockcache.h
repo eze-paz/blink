@@ -186,6 +186,7 @@ struct BlockCache {
     i64 rlo, rhi;
   } span[3], runs[2][8];
   u32 nruns[2], spank;
+  i64 winlim;
 #endif
   struct JitEntry *jit;  // [jmask + 1], zeroed: an entry with slot 0 is not callable
   u32 jmask;
