@@ -701,6 +701,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
                  bc->epoch != atomic_load_explicit(&g_jitepoch, memory_order_relaxed))) {
       return -1;
     }
+    CURPC(bc, ip | 1ull << 63);
     b = BlockSlot(bc, ip);
     if (b->pc != ip || b->gen != bc->gen) return -2;
     if (b->jit) {  // queued once: translated by now?

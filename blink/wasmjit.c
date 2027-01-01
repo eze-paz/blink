@@ -4381,6 +4381,9 @@ static void RegionBody(struct Em *e) {
     e->loaded = e->pass2 ? e->buse[i] : 0x1ffff;
     e->dirty = 0;
     e->lz = K_NONE;
+#ifdef BLINK_GPROF
+    GetAt(e, &e->bc->curpc), I64(e, rg->pc[i]), Mem(e, 0x37, 3, 0);
+#endif
     e->win[0].base = e->win[1].base = -1;
     b.pc = rg->pc[i], b.ins = rg->ins + rg->start[i], b.n = rg->start[i + 1] - rg->start[i];
     n = Successors(&b, out, &last);
