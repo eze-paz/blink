@@ -232,6 +232,7 @@ struct Em {
   u32 len;
   int depth;      // open wasm blocks/loops/ifs
   int outdepth;   // the block whose end leaves the function
+  int missdepth;  // the same for EmitMiss
   int loopdepth;  // the region loop
   int selfdepth;  // the current block's own loop, 0 = none
   int basedepth;  // depth of straight-line code in the current block
@@ -994,11 +995,9 @@ static int Knob(int);
 static void EmitMiss(struct Em *e) {
   bool commit = e->commit;
   FlagsForFault(e);
-  GetAt(e, &e->bc->miss), I32(e, 1), Mem(e, 0x36, 2, 0);
   I64(e, e->pc), Set(e, L_NIP);
   if (e->perblock) WriteBack(e, e->dirty);
-  I32(e, 0), Set(e, L_SITE);
-  Br(e, e->outdepth);
+  Br(e, e->missdepth);
   e->commit = commit;
 }
 
@@ -1482,6 +1481,7 @@ static void Leave(struct Em *e, i32 site) {
 // needs the dispatcher: signal, code or page-table change), else out
 static void Exit(struct Em *e, u64 pc) {
   int t = RegionIndex(e->rg, pc), need;
+  u32 dirty;
   if (e->lz && (need = FlagsAt(e, pc))) EmitFlags(e, need);
   if (t > e->cur) {  // a later block: its wasm block is still open, br lands on its code
     Stat(e, JS_XIN);  // (forward only, so no loop can form without the checks below)
@@ -1491,6 +1491,8 @@ static void Exit(struct Em *e, u64 pc) {
     return;
   }
   I64(e, pc), Set(e, L_NIP);
+  dirty = e->dirty;
+  if (t != e->cur || !e->selfdepth) Put(e), e->dirty = 0;  // (once, for both ways on)
   if (t >= 0) {
     AttnCond(e);
     IfRare(e, 0x40);
@@ -1501,22 +1503,25 @@ static void Exit(struct Em *e, u64 pc) {
     Stat(e, JS_XIN);
     if (t == e->cur && e->selfdepth) {
       Br(e, e->selfdepth);
+      e->dirty = dirty;
       return;
     }
     I32(e, t);
     Set(e, L_K);
-    Put(e);
     Br(e, e->loopdepth);
+    e->dirty = dirty;
     return;
   }
   Stat(e, (pc ^ e->pc) & -4096 ? JS_XPAGE : JS_XSAME);
   Leave(e, NewSite(e, 0));
+  e->dirty = dirty;
 }
 
 // ret and indirect jumps, target in a local: compare with the blocks of the region it was
 // seen to go to (rg->dyn, found by the site's counter), else out
 static void ExitTo(struct Em *e, u8 target) {
   unsigned i;
+  Put(e), e->dirty = 0;
   for (i = 0; i < e->rg->ndyn; ++i) {
     if (e->rg->dyn[i].from != e->pc) continue;
     Get(e, target);
@@ -1542,7 +1547,6 @@ static void ExitTo(struct Em *e, u8 target) {
     IfUsual(e, 0x40);
     Stat(e, JS_XIN);
     Get(e, L_D), Op(e, 0xa7), I32(e, 255), Op(e, 0x71), Set(e, L_K);
-    Put(e);
     Br(e, e->loopdepth);
     End(e), End(e);
   }
@@ -4402,6 +4406,7 @@ static void RegionBody(struct Em *e) {
   e->depth = 0, e->lz = K_NONE;
   rg->nsites = 0;
   e->outdepth = Block(e);
+  e->missdepth = Block(e);
   e->loopdepth = Loop(e);
   for (i = 0; i < 2 * nb; ++i) Block(e);
   Get(e, L_K);
@@ -4458,6 +4463,9 @@ static void RegionBody(struct Em *e) {
     }
   }
   End(e);  // loop
+  End(e);  // miss
+  GetAt(e, &e->bc->miss), I32(e, 1), Mem(e, 0x36, 2, 0);
+  I32(e, 0), Set(e, L_SITE);
   End(e);  // out
 }
 
