@@ -1931,16 +1931,20 @@ static bool VexFma(struct Em *e, unsigned op) {
   Guard(e, scalar ? wide ? 8 : 4 : n * 16, false, false, true);
   for (h = 0; h < n; ++h) {
     GetM(e);
-    for (i = 0; i < 3; ++i) {
-      if (o[i] != 2) {
-        VexReg(e, o[i] ? v : r, h);
+    for (i = 0; i < (lo & 2 ? 5 : 3); ++i) {
+      if (o[MIN(i, 2)] != 2) {
+        VexReg(e, o[MIN(i, 2)] ? v : r, h);
       } else if (scalar && !IsModrmRegister(rde)) {
         HostAddr(e, false), VMem(e, wide ? 0x5d : 0x5c, 0);
       } else {
         VexRm(e, h);
       }
     }
-    if (lo & 2) VOp(e, wide ? 0xed : 0xe1);                   // c is subtracted
+    if (lo & 2) {  // c is subtracted: its sign flipped, unless it is NaN (x86 hands that on as it is)
+      VOp(e, wide ? 0x47 : 0x41);  // c == c
+      I64(e, wide ? INT64_MIN : (i64)0x8000000080000000), VOp(e, 0x12), VOp(e, 0x4e);
+      VOp(e, 0x51);
+    }
     VOp(e, (wide ? 0x107 : 0x105) + (lo >= 12));              // relaxed_madd, relaxed_nmadd
     if (scalar) {
       VMem(e, wide ? 0x5b : 0x5a, kOffXmm(r)), WB(e->c, 0);   // v128.storeN_lane 0
