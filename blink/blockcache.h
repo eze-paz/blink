@@ -15,7 +15,7 @@
 #define BLINK_BLOCKS0 1024  // ... and what the table starts with (it grows by 4): most threads run little code
 #endif
 #ifndef BLINK_JIT_HOT
-#define BLINK_JIT_HOT 2000  // a block run this often is queued for translation (1000: a page 0.7 s of 14 sooner, for 290 MB more; 32: 14,700 modules for one page, slower than not translating)
+#define BLINK_JIT_HOT 4000  // a block run this often is queued for translation (1000: a page 0.7 s of 14 sooner, for 290 MB more; 32: 14,700 modules for one page, slower than not translating)
 #endif
 #ifndef BLINK_JIT_ENTRIES
 #define BLINK_JIT_ENTRIES 65536  // most translated blocks kept per thread (power of 2)
