@@ -188,6 +188,7 @@ enum {
   L_R = 21,  // i64 x 16: the guest's registers
   L_G = 37,   // i32: where blink.wasm's memory starts (BLINK_JITBLOCK)
   L_MB = 38,  // i32: m + base
+  L_PV = 39,  // i64: value loaded (flat block)
 };
 
 enum {
@@ -833,6 +834,39 @@ static bool Effects(const struct XedDecodedInst *x, struct Eff *f) {
 #undef WREG
 }
 
+#ifdef BLINK_WINDOW
+// EXPERIMENT (BLINK_MEM, bits): how generated code reaches the flat block
+enum { F_ON = 1, F_NOCHK = 2, F_PERM = 4, F_POISON = 8, F_TLBST = 16, F_INLINE = 32 };
+extern u8 *g_winbase;
+static u8 g_perm[kWindowSize >> 12];  // 1: this page and the next may be written, and hold no code
+static u32 g_permlo = kWindowSize >> 12, g_permhi;
+static bool g_flatoff;  // translating with today's lookup for now (one thread at a time, near enough)
+static int Flat(void) {
+  static int v = -1;
+  if (v < 0) v = getenv("BLINK_MEM") ? atoi(getenv("BLINK_MEM")) : 0;
+  return g_winbase && !g_flatoff ? v : 0;
+}
+static u64 Poison(unsigned lg) {
+  return 0xF7F7F7F7F7F7F7F7ull >> (64 - (8 << lg));
+}
+static void InFlat(struct Em *e, u32 size) {  // -> i32
+  if (Flat() & F_NOCHK) {
+    I32(e, 1);
+  } else {
+    Get(e, L_VA), I64(e, kWindowSize - size), Op(e, 0x54);  // lt_u
+  }
+}
+static void FlatPerm(struct Em *e) {
+  Get(e, L_VA), Op(e, 0xa7), I32(e, 12), Op(e, 0x76);
+  Mem(e, 0x2d, 0, (u32)(uintptr_t)g_perm);
+}
+static void Probe(struct Em *e, u32 size, bool write) {
+  Get(e, L_VA);
+  Get(e, L_VA), I64(e, size - 1), Op(e, 0x7c);
+  Call(e, F_IMPORTS + g_nfun + (write ? 2 : 1));
+  Set(e, L_DL);
+}
+#endif
 static u32 JitTlbIndex(i64 va) {
   return (u64)va >> 12 & (BLINK_JIT_TLB - 1);
 }
@@ -876,6 +910,9 @@ static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
   unsigned i, last = k;
   i64 at = 0, lo = 0, hi = 0, a, b;
   bool wr = false;
+#ifdef BLINK_WINDOW
+  if (Flat() & F_ON) return;
+#endif
   for (w = 0; w < 2; ++w) {
     if (e->win[w].base >= 0 && k >= e->win[w].end) e->win[w].base = -1;
   }
@@ -921,6 +958,30 @@ static void UseWindow(struct Em *e, int base) {  // for the access at L_VA
 
 // -> i32 condition: VA can be reached directly (then HostAddr gives its address)
 static void MemCheck(struct Em *e, u32 size, bool write) {
+#ifdef BLINK_WINDOW
+  int f = Flat();
+  if ((f & F_ON) && !(write && (f & F_TLBST))) {
+    if ((f & F_NOCHK) && !(write && (f & F_PERM))) {
+      I32(e, 1);
+      return;
+    }
+    if (write && (f & F_PERM)) {
+      I32(e, 0), Set(e, L_DL);
+      InFlat(e, size), IfUsual(e, 0x40);
+      FlatPerm(e), IfUsual(e, 0x40);
+      I32(e, (i32)(uintptr_t)g_winbase), Set(e, L_DL);
+      End(e), End(e);
+      Get(e, L_DL), Op(e, 0x45), IfRare(e, 0x40);
+      Probe(e, size, write), End(e);
+    } else {
+      I32(e, (i32)(uintptr_t)g_winbase), Set(e, L_DL);
+      InFlat(e, size), Op(e, 0x45), IfRare(e, 0x40);
+      Probe(e, size, write), End(e);
+    }
+    Get(e, L_DL), I32(e, 0), Op(e, 0x47);
+    return;
+  }
+#endif
   if (e->acc >= 0) {
     Get(e, L_W0 + e->acc);
     WB(e->c, 0x22), WB(e->c, L_DL);  // local.tee
@@ -942,6 +1003,18 @@ static void MemCheck(struct Em *e, u32 size, bool write) {
 static void HostAddr(struct Em *e, bool write) {  // -> i32 host address of VA
   Get(e, L_VA);
   Op(e, 0xa7);
+#ifdef BLINK_WINDOW
+  int f = Flat();
+  if ((f & F_ON) && !(write && (f & F_TLBST))) {
+    if ((f & F_NOCHK) && !(write && (f & F_PERM))) {
+      I32(e, (i32)(uintptr_t)g_winbase);
+    } else {
+      Get(e, L_DL);
+    }
+    Op(e, 0x6a);
+    return;
+  }
+#endif
   if (e->acc >= 0) {
     Get(e, L_DL);
   } else {
@@ -985,7 +1058,90 @@ static void AtomicMem(struct Em *e, u8 op, unsigned lg) {
 
 static void FlagsForFault(struct Em *);
 
-static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
+static void EmitLoad0(struct Em *, unsigned);
+static void EmitStore0(struct Em *, unsigned, u8);
+#ifdef BLINK_WINDOW
+static void FlatHost(struct Em *e) {
+  Get(e, L_VA), Op(e, 0xa7);
+}
+static void FlatSlowLoad(struct Em *e, unsigned lg) {  // -> i64
+  FlagsForFault(e);
+  SyncForCall(e);
+  Probe(e, 1u << lg, false);
+  Get(e, L_DL), If(e, 0x7e);
+  FlatHost(e), Get(e, L_DL), Op(e, 0x6a), Mem(e, kLoadOp[lg], 0, 0);
+  Else(e);
+  Get(e, L_M), Get(e, L_VA), I32(e, lg), Call(e, F_LOAD);
+  End(e);
+}
+static void EmitLoad(struct Em *e, unsigned lg) {
+  int f = Flat();
+  u32 g = (u32)(uintptr_t)g_winbase;
+  if (!(f & F_ON)) {
+    EmitLoad0(e, lg);
+  } else if (f & F_POISON) {
+    I64(e, (i64)Poison(lg)), Set(e, L_PV);
+    InFlat(e, 1u << lg), IfUsual(e, 0x40);
+    FlatHost(e), Mem(e, kLoadOp[lg], 0, g), Set(e, L_PV);
+    End(e);
+    Get(e, L_PV), I64(e, (i64)Poison(lg)), Op(e, 0x51), IfRare(e, 0x40);
+    FlatSlowLoad(e, lg), Set(e, L_PV);
+    End(e);
+    Get(e, L_PV);
+  } else if (f & F_NOCHK) {
+    FlatHost(e), Mem(e, kLoadOp[lg], 0, g);
+  } else {
+    InFlat(e, 1u << lg), IfUsual(e, 0x7e);
+    FlatHost(e), Mem(e, kLoadOp[lg], 0, g);
+    Else(e);
+    if (f & F_INLINE) {
+      g_flatoff = true, EmitLoad0(e, lg), g_flatoff = false;
+    } else {
+      FlatSlowLoad(e, lg);
+    }
+    End(e);
+  }
+}
+static void EmitStore(struct Em *e, unsigned lg, u8 val) {
+  int f = Flat();
+  u32 g = (u32)(uintptr_t)g_winbase;
+  if (!(f & F_ON) || (f & F_TLBST)) {
+    EmitStore0(e, lg, val);
+    return;
+  }
+  if ((f & F_NOCHK) && !(f & F_PERM)) {
+    FlatHost(e), Get(e, val), Mem(e, kStoreOp[lg], 0, g);
+    return;
+  }
+  if (!(f & F_PERM)) {
+    InFlat(e, 1u << lg);
+  } else if (f & F_NOCHK) {
+    FlatPerm(e);
+  } else {
+    InFlat(e, 1u << lg), IfUsual(e, 0x7f), FlatPerm(e), Else(e), I32(e, 0), End(e);
+  }
+  IfUsual(e, 0x40);
+  FlatHost(e), Get(e, val), Mem(e, kStoreOp[lg], 0, g);
+  Else(e);
+  if (f & F_INLINE) {
+    g_flatoff = true, EmitStore0(e, lg, val), g_flatoff = false;
+  } else {
+    FlagsForFault(e);
+    SyncForCall(e);
+    Probe(e, 1u << lg, true);
+    Get(e, L_DL), If(e, 0x40);
+    FlatHost(e), Get(e, L_DL), Op(e, 0x6a), Get(e, val), Mem(e, kStoreOp[lg], 0, 0);
+    Else(e);
+    Get(e, L_M), Get(e, L_VA), I32(e, lg), Get(e, val), Call(e, F_STORE);
+    End(e);
+  }
+  End(e);
+}
+#else
+#define EmitLoad0 EmitLoad
+#define EmitStore0 EmitStore
+#endif
+static void EmitLoad0(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
   MemCheck(e, 1u << lg, false);
   IfUsual(e, 0x7e);
   HostAddr(e, false);
@@ -1013,7 +1169,7 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
   End(e);
 }
 
-static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
+static void EmitStore0(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
   MemCheck(e, 1u << lg, true);
   IfUsual(e, 0x40);
   HostAddr(e, true);
@@ -4470,7 +4626,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   e.pass2 = true;
   RegionBody(&e);
   e.c = c;
-  WB(c, 8);                 // locals
+  WB(c, 9);                 // locals
   WB(c, 6), WB(c, 0x7e);    // next ip, x y z va t
   WB(c, 2), WB(c, 0x7f);    // h k
   WB(c, 4), WB(c, 0x7e);    // a b c d
@@ -4479,6 +4635,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   WB(c, 1), WB(c, 0x7f);    // flags
   WB(c, 16), WB(c, 0x7e);   // registers
   WB(c, 2), WB(c, 0x7f);    // base, m + base
+  WB(c, 1), WB(c, 0x7e);    // value
   Rebase(&e);
   GetAt(&e, &bc->ek), Mem(&e, 0x28, 2, 0), Set(&e, L_K);
   WUleb(hs, hints.n / 5);
@@ -5090,6 +5247,16 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
   if (write && (FindPageTableEntry(m, page) & PAGE_XD) &&
       t->rtag == page - 1) {  // (else that lookup dropped the table: the page may have moved)
     t->wtag = page - 1;
+#ifdef BLINK_WINDOW
+    if (page < kWindowSize - 4096 && (Flat() & F_PERM) &&
+        (FindPageTableEntry(m, page + 4096) & (PAGE_V | PAGE_U | PAGE_RW | PAGE_XD)) ==
+            (PAGE_V | PAGE_U | PAGE_RW | PAGE_XD)) {
+      u32 p = page >> 12;
+      g_perm[p] = 1;
+      if (p < g_permlo) g_permlo = p;
+      if (p >= g_permhi) g_permhi = p + 1;
+    }
+#endif
   }
 }
 
@@ -5164,6 +5331,10 @@ __attribute__((export_name("walijit_touch"))) u64 WalijitTouch(struct Machine *m
 
 void JitResetTlb(struct BlockCache *bc) {
   unsigned i;
+#ifdef BLINK_WINDOW
+  if (g_permhi > g_permlo) memset(g_perm + g_permlo, 0, g_permhi - g_permlo);
+  g_permlo = kWindowSize >> 12, g_permhi = 0;
+#endif
   for (i = 0; i < BLINK_JIT_TLB; ++i) {
     bc->tlb[i].rtag = bc->tlb[i].wtag = NoTag(i);
   }

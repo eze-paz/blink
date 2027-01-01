@@ -30,11 +30,12 @@
 #define kWindowSize    0x40000000
 #define kWindowLow     0x10000  // below this, generated code takes the checked path (null)
 #define kAslrMask      0x00ff0000
-#define kImageStart    0x08000000
-#define kAutomapStart  0x20000000
-#define kAutomapEnd    0x40000000
-#define kDynInterpAddr 0x04000000
-#define kStackTop      0x20000000
+#define kImageStart    0x04000000
+#define kAutomapStart  0x10000000
+#define kAutomapEnd    0x3e000000
+#define kDynInterpAddr 0x3f000000
+#define kStackTop      0x10000000
+#define kHighStart     0x200000000000  // maps that are not plain memory
 #else
 #define kAslrMask      0x03ffff000000  // 16mb before pointers get nasty
 #define kImageStart    0x110001000000

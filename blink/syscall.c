@@ -1523,10 +1523,12 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
     goto CreateTheMap;
   }
 #ifdef BLINK_WINDOW
-  if ((flags & MAP_SHARED_LINUX) &&
+  // generated code reaches the window without a look at the page table: only plain memory goes there
+  if (((flags & MAP_SHARED_LINUX) || (!(prot & 7) && size > 0x8000000) || (prot & 6) == 6 || size > 0x28000000) &&
       (!virt || virt < kWindowSize || !IsFullyUnmapped(m->system, virt, size))) {
-    // generated code would bypass a shared page inside the window
-    if ((virt = FindVirtual(m->system, kWindowSize, size)) == -1) goto Finished;
+    static i64 high = kHighStart;
+    if ((virt = FindVirtual(m->system, high, size)) == -1) goto Finished;
+    high = ROUNDUP(virt + size, FLAG_pagesize);
     goto CreateTheMap;
   }
 #endif
@@ -1594,13 +1596,17 @@ static i64 MremapLocked(struct Machine *m, i64 old, u64 oldsize, u64 newsize,
   }
   if (!maymove) return enomem();
 #ifdef BLINK_WINDOW
-  return enomem();  // (memory in the window is where its address says)
+  if (old < kWindowSize || (fixed && want < kWindowSize)) return enomem();  // (window memory is where its address says)
 #endif
   virt = want;
   if (!fixed) {
+#ifdef BLINK_WINDOW
+    if ((virt = FindVirtual(s, kHighStart, newsize)) == -1) return -1;
+#else
     if ((virt = FindVirtual(s, s->automap, newsize)) == -1) return -1;
     s->automap = ROUNDUP(virt + (i64)newsize, FLAG_pagesize);
     if (s->automap >= FLAG_automapend) s->automap = FLAG_automapstart;
+#endif
   }
   if (ReserveVirtual(s, virt, newsize, key, -1, 0, 0, fixed) == -1) return -1;
   if (!MoveVirtual(s, old, virt, MIN(oldsize, newsize))) {  // no memory for tables

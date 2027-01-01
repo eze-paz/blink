@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -116,16 +117,14 @@ static bool IsWindowPage(u8 *page) {
 }
 
 static void WindowBreak(i64 virt) {
-  if (g_winlim) {
-    LOGF("shared map at %#" PRIx64 " inside the memory window: window off", virt);
-    g_winlim = 0;
-  }
+  fprintf(stderr, "SPIKE: shared map at %#" PRIx64 " inside the window\n", virt);
+  _exit(97);
 }
 
 // back guest page virt at its window slot: read file pages in
 static void WindowFill(i64 virt, i64 end, int fd, i64 offset) {
   u8 *slot = g_winbase + virt;
-  long want = MIN(4096, end - virt), got = 0, rc;
+  long want = end - virt, got = 0, rc;
   if (fd == -1) return;  // slots are zero while unmapped (FreePage clears them)
   while (got < want) {
     rc = VfsPread(fd, slot + got, want - got, offset + got);
@@ -137,7 +136,6 @@ static void WindowFill(i64 virt, i64 end, int fd, i64 offset) {
       break;
     }
   }
-  if (got < 4096) memset(slot + got, 0, 4096 - got);
 }
 #endif
 
@@ -2000,7 +1998,11 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     s->memstat.reserved += pages;
     flags |= PAGE_SHM | PAGE_RSRV;
     live = (u64)seg << 34 | (fd == -1 ? 0 : offset);
-  } else if (fd != -1 && !shared && (seg = LiveSegment(fd, offset, size, LIVE_EXISTING))) {
+  } else if (
+#ifdef BLINK_WINDOW
+      virt >= kWindowSize &&
+#endif
+      fd != -1 && !shared && (seg = LiveSegment(fd, offset, size, LIVE_EXISTING))) {
     // (Linux shows what others store through their shared maps in a private one until it is
     // written to, and Wine depends on it)
     vss_delta += pages;
@@ -2027,8 +2029,10 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   }
 
   int lazy = -1;
-#ifndef BLINK_WINDOW
-  if (fd != -1 && !shared) lazy = GetLazyFile(fd, offset, pages);
+  i64 offset0 = offset;
+  (void)offset0;
+#ifdef BLINK_WINDOW
+  if (fd != -1 && !shared && virt >= kWindowSize) lazy = GetLazyFile(fd, offset, pages);
 #endif
 
   // a shared map is ONE host map of the whole range, its guest pages pointing into it: a host map per 4 KiB page
@@ -2044,6 +2048,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       if (level > 12) {
         pt = LoadPte(mi);
         if (level == 21 && !(pt & PAGE_V) && IsWhole2M(virt, end) &&
+#ifdef BLINK_WINDOW
+            virt >= kWindowSize &&
+#endif
             (flags & PAGE_RSRV) &&
             !(flags & (PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_FILE | PAGE_SHM))) {
           StorePte(mi, flags | kReserve2M);
@@ -2063,7 +2070,6 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
         u64 real;
 #ifdef BLINK_WINDOW
         if (!shared && g_winbase && virt >= 0 && virt < kWindowSize) {
-          WindowFill(virt, end, fd, offset);
           if (fd != -1) offset += 4096;
           entry = ((g_winidx + (virt >> 12)) << 12) |
                   (flags & ~(PAGE_MAP | PAGE_MUG | PAGE_RSRV)) | PAGE_HOST |
@@ -2190,6 +2196,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
         virt += 4096;
       Mapped:
         if (virt >= end) {
+#ifdef BLINK_WINDOW
+          if (!shared && g_winbase && fd != -1 && result < kWindowSize) WindowFill(result, end, fd, offset0);
+#endif
           s->rss += rss_delta;
           s->vss += vss_delta;
 #ifndef DISABLE_JIT
