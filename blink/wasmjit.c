@@ -1486,11 +1486,68 @@ static void Exit(struct Em *e, u64 pc) {
   e->dirty = dirty;
 }
 
+// A guest call to outside the region as a wasm call (BLINK_X 4): L_NIP = the callee, the return address is pushed.
+// The callee's ret returns when it goes to bc->expect; anything else that ends the callee's run leaves m->ip
+// somewhere else, and then this function returns too. All state is in the Machine at both moments, so
+// going on at m->ip == e->next is right however it got there.
+#define kNest 64
+static void NestedCall(struct Em *e) {
+  struct BlockCache *bc = e->bc;
+  int t = RegionIndex(e->rg, e->next);
+  if (t < 0 || t == e->cur) return;
+  Put(e), e->dirty = 0;
+  GetAt(e, &bc->jit), Mem(e, 0x28, 2, 0), AddG(e);
+  Get(e, L_NIP), Get(e, L_NIP), I64(e, 13), Op(e, 0x88), Op(e, 0x85);
+  Op(e, 0xa7), GetAt(e, &bc->jmask), Mem(e, 0x28, 2, 0), Op(e, 0x71);
+  I32(e, sizeof(struct JitEntry)), Op(e, 0x6c), Op(e, 0x6a), Set(e, L_H);
+  Get(e, L_H), Mem(e, 0x29, 3, offsetof(struct JitEntry, pc)), Get(e, L_NIP), Op(e, 0x51);
+  IfUsual(e, 0x40);
+  Get(e, L_H), Mem(e, 0x28, 2, offsetof(struct JitEntry, gen));
+  GetAt(e, &bc->gen), Mem(e, 0x28, 2, 0), Op(e, 0x46);
+  IfUsual(e, 0x40);
+  Get(e, L_H), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot)), I32(e, 0), Op(e, 0x4a);
+  IfUsual(e, 0x40);
+  AttnCond(e), Op(e, 0x45);
+  IfUsual(e, 0x40);
+  GetAt(e, &bc->cdepth), Mem(e, 0x28, 2, 0), WB(e->c, 0x22), WB(e->c, L_DL);
+  I32(e, kNest), Op(e, 0x49);
+  IfUsual(e, 0x40);
+  GetAt(e, &bc->cdepth), Get(e, L_DL), I32(e, 1), Op(e, 0x6a), Mem(e, 0x36, 2, 0);
+  GetAt(e, &bc->ek), Get(e, L_H), Mem(e, 0x28, 2, offsetof(struct JitEntry, k)), Mem(e, 0x36, 2, 0);
+  GetAt(e, &bc->expect), Mem(e, 0x29, 3, 0), Set(e, L_C);
+  GetAt(e, &bc->expect), I64(e, e->next), Mem(e, 0x37, 3, 0);
+  Get(e, L_M), Get(e, L_H), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot));
+  Call(e, F_JUMP);
+  GetAt(e, &bc->cdepth), Get(e, L_DL), Mem(e, 0x36, 2, 0);
+  GetAt(e, &bc->expect), Get(e, L_C), Mem(e, 0x37, 3, 0);
+  GetM(e), Mem(e, 0x29, 3, kOffIp), I64(e, e->next), Op(e, 0x51);
+  IfUsual(e, 0x40);
+  AttnCond(e), GetAt(e, &bc->grow), Mem(e, 0x28, 2, 0), Op(e, 0x72), Op(e, 0x45);
+  IfUsual(e, 0x40);
+  if (t > e->cur) {
+    if (e->pass2) Reload(e, e->bneed[t]);
+    Br(e, e->loopdepth + 2 * ((int)e->rg->nb - t) - 1);
+  } else {
+    I32(e, t), Set(e, L_K);
+    Br(e, e->loopdepth);
+  }
+  End(e), End(e);
+  Op(e, 0x0f);  // return
+  End(e), End(e), End(e), End(e), End(e);
+}
+
 // ret and indirect jumps, target in a local: compare with the blocks of the region it was
 // seen to go to (rg->dyn, found by the site's counter), else out
 static void ExitTo(struct Em *e, u8 target) {
   unsigned i;
   Put(e), e->dirty = 0;
+  if (X(4) && Mopcode(e->rde) == 0x0C3) {
+    Get(e, target), GetAt(e, &e->bc->expect), Mem(e, 0x29, 3, 0), Op(e, 0x51);
+    If(e, 0x40);
+    GetM(e), Get(e, target), Mem(e, 0x37, 3, kOffIp);
+    Op(e, 0x0f);
+    End(e);
+  }
   for (i = 0; i < e->rg->ndyn; ++i) {
     if (e->rg->dyn[i].from != e->pc) continue;
     Get(e, target);
@@ -1519,6 +1576,7 @@ static void ExitTo(struct Em *e, u8 target) {
     Br(e, e->loopdepth);
     End(e), End(e);
   }
+  if (X(4) && Mopcode(e->rde) == 0x0FF && ModrmReg(e->rde) == 2) NestedCall(e);
   Leave(e, NewSite(e, e->pc));
 }
 
@@ -3795,6 +3853,10 @@ static bool Native(struct Em *e, bool *ends) {
       I64(e, e->next);
       Set(e, L_Z);
       EmPush(e, L_Z);
+      if (X(4) && RegionIndex(e->rg, e->next + e->disp) < 0) {
+        I64(e, e->next + e->disp), Set(e, L_NIP);
+        NestedCall(e);
+      }
       Exit(e, e->next + e->disp);
       *ends = true;
       return true;
@@ -5016,6 +5078,7 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
     n = Successors(s + q, out, &last);
     for (k = 0; k < n && more && nb < (unsigned)Knob(0); ++k) {
       if (SrcIndex(s, nb, out[k]) >= 0) continue;
+      if (X(8) && k + 2 == n && s[q].n && Mopcode(InsnRde(s[q].ins + s[q].n - 1)) == 0x0E8) continue;  // a callee
       j = JitEntryFor(bc, out[k]);
       if (IsLive(bc, j, out[k])) {
         if (!copies) continue;

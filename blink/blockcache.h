@@ -169,6 +169,8 @@ struct BlockCache {
 #ifdef BLINK_WASMJIT
   u32 rgen;      // generation the regions were made in
   u32 ek;        // which block of the region about to be called to start at
+  u64 expect;    // where the last nested guest call wants its ret to go
+  u32 cdepth;    // nested guest calls running
   struct JitSite *grow;  // set by generated code: this exit has been taken often (JitGrow)
   struct JitRegion *regions;
   i32 slots[BLINK_JIT_SLOTS / BLINK_JIT_CHUNK];  // first slot of each chunk taken, 0 = not yet
