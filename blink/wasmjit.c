@@ -4649,6 +4649,8 @@ static void DropRegions(struct Machine *m, struct BlockCache *bc) {
   bc->ngrown = 0;
   bc->njit = 0;
   while (bc->regions) FreeRegion(bc, bc->regions);
+  free(bc->hotdone);
+  bc->hotdone = 0;
   bc->slotused = 0;
   bc->nfree = 0;
   bc->grow = 0;
@@ -4903,11 +4905,12 @@ bool NewJitTable(struct BlockCache *bc) {
 
 // a thread's table grows with what it has translated: most threads translate little. Only the
 // dispatcher comes here and nothing is queued, so no one holds an entry.
-static void GrowJitTable(struct BlockCache *bc) {
+static void GrowJitTable(struct BlockCache *bc, u32 more) {
   unsigned i;
   u32 mask = bc->jmask * 4 + 3;
   struct JitEntry *j, *old = bc->jit, *neu;
-  if (bc->njit * 2 <= bc->jmask || mask >= BLINK_JIT_ENTRIES) return;
+  if ((bc->njit + more) * 2 <= bc->jmask || mask >= BLINK_JIT_ENTRIES) return;
+  while ((bc->njit + more) * 2 > mask && mask * 4 + 3 < BLINK_JIT_ENTRIES) mask = mask * 4 + 3;
   if (!(neu = (struct JitEntry *)calloc(mask + 1, sizeof(*neu)))) return;
   bc->jit = neu;
   bc->njit = 0;
@@ -4980,7 +4983,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   if (bc->rgen != bc->gen) DropRegions(m, bc);
   if (bc->njit * 2 > bc->jmask && bc->jmask + 1 < BLINK_JIT_ENTRIES) {
     JitFlushQueue(m, bc);
-    GrowJitTable(bc);
+    GrowJitTable(bc, 0);
   }
   j = JitEntryFor(bc, b->pc);
   if (j->queued) JitFlushQueue(m, bc);  // the entry is wanted for another block
@@ -5204,6 +5207,8 @@ void FreeWasmJit(struct Machine *m) {  // the thread ends
   m->bcache->jit = 0;
   free(m->bcache->freeslots);
   m->bcache->freeslots = 0;
+  free(m->bcache->hotdone);
+  m->bcache->hotdone = 0;
   if (m != g_machine) return;  // (the decoding buffers are this thread's own)
   for (i = 0; i < BLINK_REGION_FIRST; ++i) free(g_tmp[i].i);
   memset(g_tmp, 0, sizeof(g_tmp));
@@ -5355,8 +5360,10 @@ static u64 HotAt(u64 ref) {  // 0 = its file hasn't been seen
 void HotSeen(struct Machine *m, struct BlockCache *bc, u64 pc) {
   u64 ref;
   u16 *heat;
+  u32 i;
   if (!g_hot.state) HotInit();
-  if (!g_hot.have.n || !(ref = HotRef(m, bc, pc)) || !*HotSlot(&g_hot.have, ref)) return;
+  if (!g_hot.have.n || !(ref = HotRef(m, bc, pc)) || !(i = *HotSlot(&g_hot.have, ref))) return;
+  if (bc->hotdone && bc->hotdone[i - 1]) return;
   heat = JitHeatFor(bc, pc);
   if (*heat < JitHot() - g_hot.runs) *heat = JitHot() - g_hot.runs;
 }
@@ -5389,22 +5396,27 @@ done:
 
 // pc is the head of a listed region: translate it and the ones after it in the list
 static bool HotBuild(struct Machine *m, struct BlockCache *bc, u64 pc) {
-  u32 i, k, first;
+  u32 i, k, blocks = 0;
   u64 x, ref;
   struct JitEntry *j;
   struct JitRegion *rg;
   if (!g_hot.have.n || !(ref = HotRef(m, bc, pc)) || !(i = *HotSlot(&g_hot.have, ref))) return false;
+  --i;
+  if (bc->hotdone && bc->hotdone[i]) return false;
   JitFlushQueue(m, bc);
-  GrowJitTable(bc);
-  first = --i;
-  for (k = MIN(g_hot.have.n, i + 1 + g_hot.ahead); i < k; ++i) {
-    if (!(x = HotAt(g_hot.have.r[i]->a[0]))) continue;
+  if (!bc->hotdone && !(bc->hotdone = (u8 *)calloc(g_hot.have.n, 1))) return false;
+  k = MIN((u64)g_hot.have.n, (u64)i + 1 + g_hot.ahead);
+  if (k == g_hot.have.n && g_hot.ahead > 65535) i = 0;  // all of it
+  for (x = i; x < k; ++x) {
+    if (!bc->hotdone[x] && HotAt(g_hot.have.r[x]->a[0])) blocks += g_hot.have.r[x]->nb;
+  }
+  GrowJitTable(bc, blocks);
+  for (; i < k; ++i) {
+    if (bc->hotdone[i] || !(x = HotAt(g_hot.have.r[i]->a[0]))) continue;
     j = JitEntryFor(bc, x);
-    if (j->queued || (i != first && IsLive(bc, j, x))) continue;
-    if (!(rg = HotRegion(m, bc, g_hot.have.r[i]))) {
-      if (i == first) return false;
-      continue;
-    }
+    if (j->queued) JitFlushQueue(m, bc);
+    bc->hotdone[i] = 1;
+    if (!(rg = HotRegion(m, bc, g_hot.have.r[i]))) continue;
     j->rg = rg, j->pc = x, j->gen = bc->gen, j->slot = 0, j->queued = true;
     bc->queue[bc->nqueue++] = j;
     ++g_hot.built;
@@ -5412,7 +5424,7 @@ static bool HotBuild(struct Machine *m, struct BlockCache *bc, u64 pc) {
   }
   JitFlushQueue(m, bc);
   ++g_hot.builds;
-  return true;
+  return IsLive(bc, JitEntryFor(bc, pc), pc);
 }
 
 static void HotNote(struct Machine *m, struct BlockCache *bc, struct JitRegion *rg) {

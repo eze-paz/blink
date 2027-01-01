@@ -188,6 +188,7 @@ struct BlockCache {
   u16 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitHeatFor)
   u64 hlo, hhi, hdelta;  // addresses of the file looked up last (HotRef), address - offset in it
   u32 hfile;             // ... its number, 0 = not a file's
+  u8 *hotdone;           // [listed regions] this thread has translated it
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
