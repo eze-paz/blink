@@ -1410,6 +1410,8 @@ static int Knob(int i) {
 //   4 growth at a block of another region takes that whole region in, which goes (8: too big for that = copy as ever)
 //  16 no growth across calls and rets
 //  64 every region twice, and jumps go to one or the other (128: the same jump code, no second copy)
+// 2048 a block waiting to be compiled in one region isn't put in others
+// 4096 the table of entries is at most a quarter full
 // 256 a region whose blocks are all in a newer one goes
 static int C(int bit) {
   static int v = -1;
@@ -5030,7 +5032,7 @@ static void GrowJitTable(struct BlockCache *bc) {
   unsigned i;
   u32 mask = bc->jmask * 4 + 3;
   struct JitEntry *j, *old = bc->jit, *neu;
-  if (bc->njit * 2 <= bc->jmask || mask >= BLINK_JIT_ENTRIES) return;
+  if (bc->njit * (C(4096) ? 4 : 2) <= bc->jmask || mask >= BLINK_JIT_ENTRIES) return;
   if (!(neu = (struct JitEntry *)calloc(mask + 1, sizeof(*neu)))) return;
   bc->jit = neu;
   bc->njit = 0;
@@ -5063,6 +5065,7 @@ static bool TakeBlock(struct Machine *m, struct BlockCache *bc, u64 pc, u64 page
 
 // add to s[0..nb) up to `more` blocks reached from s[from..), breadth first, that have been
 // run often enough to be worth it (or are translated elsewhere, if `copies`)
+static bool IsWaiting(struct BlockCache *, u64);
 static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s, unsigned nb,
                         unsigned from, unsigned more, bool copies, struct SrcBlock *tmp,
                         unsigned ntmp) {
@@ -5082,6 +5085,7 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
       } else if (*JitHeatFor(bc, out[k]) < (JitHot() + 3) / 4) {
         continue;
       }
+      if (C(2048) && !copies && IsWaiting(bc, out[k])) continue;
       b = tmp + ntmp;
       if (!TakeBlock(m, bc, out[k], s[q].pc, b)) continue;
       if (total + b->n > (unsigned)Knob(1)) return nb;
@@ -5095,6 +5099,18 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
 
 static _Thread_local struct SrcBlock g_tmp[BLINK_REGION_FIRST];  // blocks decoded for a region
 
+// is pc in a region that waits to be compiled
+static bool IsWaiting(struct BlockCache *bc, u64 pc) {
+  unsigned i;
+  for (i = 0; i < bc->nqueue; ++i) {
+    if (RegionIndex(bc->queue[i]->rg, pc) >= 0) return true;
+  }
+  for (i = 0; i < bc->ngrown; ++i) {
+    if (RegionIndex(bc->grown[i], pc) >= 0) return true;
+  }
+  return false;
+}
+
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct SrcBlock *tmp = g_tmp;
   struct Src s[BLINK_REGION_FIRST];
@@ -5102,7 +5118,11 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct JitRegion *rg;
   struct JitEntry *j;
   if (bc->rgen != bc->gen) DropRegions(m, bc);
-  if (bc->njit * 2 > bc->jmask && bc->jmask + 1 < BLINK_JIT_ENTRIES) {
+  if (C(2048) && IsWaiting(bc, b->pc)) {
+    JitFlushQueue(m, bc);  // it was taken along, and is still hot
+    return;
+  }
+  if (bc->njit * (C(4096) ? 4 : 2) > bc->jmask && bc->jmask + 1 < BLINK_JIT_ENTRIES) {
     JitFlushQueue(m, bc);
     GrowJitTable(bc);
   }
