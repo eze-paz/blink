@@ -258,7 +258,7 @@ struct Em {
 
 static int X(int bit) {  // BLINK_X: experiments
   static int v = -1;
-  if (v < 0) v = getenv("BLINK_X") ? atoi(getenv("BLINK_X")) : 0;
+  if (v < 0) v = getenv("BLINK_X") ? atoi(getenv("BLINK_X")) : 52;
   return v & bit;
 }
 
