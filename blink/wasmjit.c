@@ -841,7 +841,8 @@ static bool Effects(const struct XedDecodedInst *x, struct Eff *f) {
 #ifdef BLINK_WINDOW
 // EXPERIMENT (BLINK_MEM, bits): how generated code reaches the flat block
 enum { F_ON = 1, F_NOCHK = 2, F_PERM = 4, F_POISON = 8, F_TLBST = 16, F_INLINE = 32,
-       F_BASE = 64, F_STK = 128, F_WSPAN = 256, F_RSPAN = 512, F_NULL = 1024 };
+       F_BASE = 64, F_STK = 128, F_WSPAN = 256, F_RSPAN = 512, F_NULL = 1024,
+       F_LFREE = 2048, F_SFREE = 4096 };  // no check, but the first 64 KB are out of bounds: a trap
 extern u8 *g_winbase;
 static u8 g_perm[kWindowSize >> 12];  // 1: this page and the next may be written, and hold no code
 static u32 g_permlo = kWindowSize >> 12, g_permhi;
@@ -1099,6 +1100,16 @@ static u32 FlatAt(struct Em *e) {  // the access's address in the block: an i32,
   FlatHost(e);
   return (u32)(uintptr_t)g_winbase;
 }
+static u32 FlatTrapAt(struct Em *e) {
+  i64 d = 0;
+  if (e->ebase >= 0) {
+    LoadReg(e, e->ebase), d = e->edisp;
+  } else {
+    Get(e, L_VA);
+  }
+  Op(e, 0xa7), I32(e, (i32)(d - 65536)), Op(e, 0x6a);
+  return (u32)(uintptr_t)g_winbase + 65536;
+}
 static void FlatSlowLoad(struct Em *e, unsigned lg) {  // -> i64
   FlagsForFault(e);
   SyncForCall(e);
@@ -1114,6 +1125,8 @@ static void EmitLoad(struct Em *e, unsigned lg) {
   u32 g = (u32)(uintptr_t)g_winbase;
   if (!(f & F_ON)) {
     EmitLoad0(e, lg);
+  } else if (f & F_LFREE) {
+    g = FlatTrapAt(e), Mem(e, kLoadOp[lg], 0, g);
   } else if (StkAcc(e)) {
     g = FlatAt(e), Mem(e, kLoadOp[lg], 0, g);
   } else if (f & F_POISON) {
@@ -1142,6 +1155,10 @@ static void EmitLoad(struct Em *e, unsigned lg) {
 static void EmitStore(struct Em *e, unsigned lg, u8 val) {
   int f = Flat();
   u32 g = (u32)(uintptr_t)g_winbase;
+  if ((f & F_ON) && (f & F_SFREE)) {
+    g = FlatTrapAt(e), Get(e, val), Mem(e, kStoreOp[lg], 0, g);
+    return;
+  }
   if ((f & F_ON) && StkAcc(e)) {
     g = FlatAt(e), Get(e, val), Mem(e, kStoreOp[lg], 0, g);
     return;
@@ -4606,7 +4623,7 @@ static void RegionBody(struct Em *e) {
 #ifdef BLINK_WINDOW
       struct Eff fx;
       bool known = (Flat() & F_STK) && Effects(x, &fx);
-      if (known && fx.base == 4 && !e->stk) {
+      if (known && fx.base == 4 && !e->stk && (fx.write || !(Flat() & F_LFREE))) {
         LoadReg(e, 4), InSpan(e, 2), Op(e, 0x45);
         IfRare(e, 0x40);
         Get(e, L_M), LoadReg(e, 4), I32(e, 2), Call(e, F_TOUCH), Op(e, 0x1a);
@@ -5307,7 +5324,7 @@ static void FillSpan(struct Machine *m, i64 page, int k) {
   if (k == 2 || hi - lo > s->rhi - s->rlo) {
     s->rlo = lo, s->rhi = hi;
     s->lo = k == 2 ? lo + kStkMargin : lo;
-    s->len = hi - lo - (k == 2 ? 2 * kStkMargin : 32);
+    s->len = hi - lo - (k == 2 ? kStkMargin : 0) - 32;
   }
 }
 #endif
