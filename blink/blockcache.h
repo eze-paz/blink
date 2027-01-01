@@ -120,6 +120,8 @@ struct JitRegion {
   u64 head;   // the block it was made for
   struct JitRegion *next, *prev;  // in BlockCache::regions
   struct JitRegion *old;  // the region it replaces once compiled, or 0
+  struct JitRegion *old2;  // another one it replaces, or 0
+  bool robbed;
   struct JitRegion *neu;  // the region waiting to replace this one, or 0
   struct JitSite *sites;
   u64 *pc;                // [nb]
@@ -231,6 +233,7 @@ struct JitEntry *JitEntryFor(struct BlockCache *, u64);
 u16 *JitHeatFor(struct BlockCache *, u64);
 bool NewJitTable(struct BlockCache *);
 int JitHot(void);
+void JitCopyStat(struct Machine *);
 void JitQueue(struct Machine *, struct BlockCache *, struct Block *);
 void JitGrow(struct Machine *, struct BlockCache *);
 void FreeWasmJit(struct Machine *);
