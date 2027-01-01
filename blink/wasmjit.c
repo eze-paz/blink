@@ -1411,7 +1411,7 @@ static int Knob(int i) {
 //  16 no growth across calls and rets
 //  64 every region twice, and jumps go to one or the other (128: the same jump code, no second copy)
 // 2048 a block waiting to be compiled in one region isn't put in others
-// 4096 the table of entries is at most a quarter full
+// 4096 the table of entries is at most a quarter full (16384: an eighth), 8192 and can be 4 times as large
 // 256 a region whose blocks are all in a newer one goes
 static int C(int bit) {
   static int v = -1;
@@ -5032,7 +5032,7 @@ static void GrowJitTable(struct BlockCache *bc) {
   unsigned i;
   u32 mask = bc->jmask * 4 + 3;
   struct JitEntry *j, *old = bc->jit, *neu;
-  if (bc->njit * (C(4096) ? 4 : 2) <= bc->jmask || mask >= BLINK_JIT_ENTRIES) return;
+  if (bc->njit * (C(16384) ? 8 : C(4096) ? 4 : 2) <= bc->jmask || mask >= (C(8192) ? 4 : 1) * BLINK_JIT_ENTRIES) return;
   if (!(neu = (struct JitEntry *)calloc(mask + 1, sizeof(*neu)))) return;
   bc->jit = neu;
   bc->njit = 0;
@@ -5122,7 +5122,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
     JitFlushQueue(m, bc);  // it was taken along, and is still hot
     return;
   }
-  if (bc->njit * (C(4096) ? 4 : 2) > bc->jmask && bc->jmask + 1 < BLINK_JIT_ENTRIES) {
+  if (bc->njit * (C(16384) ? 8 : C(4096) ? 4 : 2) > bc->jmask && bc->jmask + 1 < (C(8192) ? 4 : 1) * BLINK_JIT_ENTRIES) {
     JitFlushQueue(m, bc);
     GrowJitTable(bc);
   }
