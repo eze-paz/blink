@@ -1386,7 +1386,7 @@ static int Knob(int i) {
                                       "BLINK_WASMJIT_MORE", "BLINK_WASMJIT_FIRST",
                                       "BLINK_WASMJIT_REGS"};
   static const int kDef[] = {BLINK_REGION, BLINK_REGION_INSNS, BLINK_DYN_PER_JUMP,
-                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST, 0};
+                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST, 1};
   static int v[7] = {-1, -1, -1, -1, -1, -1, -1};
   if (v[i] < 0) {
     const char *s = getenv(kName[i]);
