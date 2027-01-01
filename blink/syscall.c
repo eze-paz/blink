@@ -1528,7 +1528,7 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
       (!virt || virt < kWindowSize || !IsFullyUnmapped(m->system, virt, size))) {
     static i64 high = kHighStart;
     static int nout;
-    if (nout++ < 12) fprintf(stderr, "T outside: prot %d flags %#x size %lld\n", prot, flags, (long long)size);
+    if (nout++ < 12 && getenv("BLINK_MEMLOG")) fprintf(stderr, "T outside: prot %d flags %#x size %lld\n", prot, flags, (long long)size);
     if ((virt = FindVirtual(m->system, high, size)) == -1) goto Finished;
     high = ROUNDUP(virt + size, FLAG_pagesize);
     goto CreateTheMap;
@@ -4376,7 +4376,7 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
     flags = Read64(hand.flags);
     handler = Read64(hand.handler);
 #ifdef BLINK_WINDOW
-    if (handler > 1 && (sig == 11 || sig == 7)) fprintf(stderr, "T handler for signal %d\n", sig);
+    if (handler > 1 && (sig == 11 || sig == 7) && getenv("BLINK_MEMLOG")) fprintf(stderr, "T handler for signal %d\n", sig);
 #endif
     if (handler == SIG_IGN_LINUX) {
       flags &= ~SA_NOCLDWAIT_LINUX;

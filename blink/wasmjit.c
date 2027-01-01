@@ -846,10 +846,13 @@ enum { F_ON = 1, F_NOCHK = 2, F_PERM = 4, F_POISON = 8, F_TLBST = 16, F_INLINE =
 extern u8 *g_winbase;
 static u8 g_perm[kWindowSize >> 12];  // 1: this page and the next may be written, and hold no code
 static u32 g_permlo = kWindowSize >> 12, g_permhi;
-static bool g_flatoff;  // translating with today's lookup for now (one thread at a time, near enough)
+#ifndef BLINK_MEMDEF
+#define BLINK_MEMDEF 0
+#endif
+static _Thread_local bool g_flatoff;  // translating with today's lookup for now
 static int Flat(void) {
   static int v = -1;
-  if (v < 0) v = getenv("BLINK_MEM") ? atoi(getenv("BLINK_MEM")) : 0;
+  if (v < 0) v = getenv("BLINK_MEM") ? atoi(getenv("BLINK_MEM")) : BLINK_MEMDEF;
   return g_winbase && !g_flatoff ? v : 0;
 }
 static u64 Poison(unsigned lg) {
@@ -4626,8 +4629,10 @@ static void RegionBody(struct Em *e) {
       if (known && fx.base == 4 && !e->stk && (fx.write || !(Flat() & F_LFREE))) {
         LoadReg(e, 4), InSpan(e, 2), Op(e, 0x45);
         IfRare(e, 0x40);
-        Get(e, L_M), LoadReg(e, 4), I32(e, 2), Call(e, F_TOUCH), Op(e, 0x1a);
-        End(e);
+        Get(e, L_M), LoadReg(e, 4), I32(e, 2), Call(e, F_TOUCH);
+        Op(e, 0x50), IfRare(e, 0x40);
+        Fallback(e, true);  // not a stack we know: this instruction by its handler, what follows interpreted
+        End(e), End(e);
         e->stk = true, e->stkd = 0;
       }
 #endif
@@ -5440,7 +5445,7 @@ __attribute__((export_name("walijit_touch"))) u64 WalijitTouch(struct Machine *m
 #ifdef BLINK_WINDOW
   if (write == 2) {
     FillSpan(m, va & -4096, 2);
-    return 0;
+    return (u64)(va - m->bcache->span[2].lo) < (u64)m->bcache->span[2].len;
   }
 #endif
   JitTlbFill(m, va, write);

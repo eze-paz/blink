@@ -126,8 +126,10 @@ static void WindowFill(i64 virt, i64 end, int fd, i64 offset) {
   u8 *slot = g_winbase + virt;
   long want = end - virt, got = 0, rc;
   if (fd == -1) return;  // slots are zero while unmapped (FreePage clears them)
+  static int paged = -1;  // EXPERIMENT: a read for every page, as the first flat block did
+  if (paged < 0) paged = !!getenv("BLINK_MEMPAGED");
   while (got < want) {
-    rc = VfsPread(fd, slot + got, want - got, offset + got);
+    rc = VfsPread(fd, slot + got, paged ? MIN(4096, want - got) : want - got, offset + got);
     if (rc > 0) {
       got += rc;
     } else if (rc == -1 && errno == EINTR) {
