@@ -1002,7 +1002,7 @@ static void EmitMiss(struct Em *e) {
 }
 
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
-  bool leave = Knob(7) && !e->commit;
+  bool leave = Knob(7) & 1 && !e->commit;
   MemCheck(e, 1u << lg, false);
   if (leave) {
     Op(e, 0x45);
@@ -1039,7 +1039,7 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
 }
 
 static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
-  bool leave = Knob(7) && !e->commit;
+  bool leave = Knob(7) & 2 && !e->commit;
   MemCheck(e, 1u << lg, true);
   if (leave) {
     Op(e, 0x45);
@@ -1422,7 +1422,7 @@ static int Knob(int i) {
                                       "BLINK_WASMJIT_MORE", "BLINK_WASMJIT_FIRST",
                                       "BLINK_WASMJIT_REGS", "BLINK_WASMJIT_MISS"};
   static const int kDef[] = {BLINK_REGION, BLINK_REGION_INSNS, BLINK_DYN_PER_JUMP,
-                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST, 1, 1};
+                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST, 1, 7};
   static int v[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
   if (v[i] < 0) {
     const char *s = getenv(kName[i]);
@@ -1730,7 +1730,7 @@ static void Guard(struct Em *e, unsigned size, bool write, bool align, bool mx) 
 // else: refill the page table for next time, run the handler; close the if
 static void GuardElse(struct Em *e, bool write) {
   Else(e);
-  if (!IsModrmRegister(e->rde) && !e->guardmx && Knob(7) && !e->commit0) {
+  if (!IsModrmRegister(e->rde) && !e->guardmx && Knob(7) & 4 && !e->commit0) {
     EmitMiss(e);
     End(e);
     return;
