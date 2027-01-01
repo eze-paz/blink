@@ -523,6 +523,7 @@ void RemoveOtherThreads(struct System *);
 void KillOtherThreads(struct System *);
 void ResetCpu(struct Machine *);
 void ResetTlb(struct Machine *);
+void ForgetTlb(struct Machine *);
 void CollectGarbage(struct Machine *, size_t);
 void ResetInstructionCache(struct Machine *);
 void ResetOpcodes(struct Machine *);

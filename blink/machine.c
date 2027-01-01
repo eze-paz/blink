@@ -2265,6 +2265,7 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   for (ns = i = 0; i < n; ++i) {
 #ifdef BLINK_WASMJIT
     FastClassify((const struct XedDecodedInst *)t[i].xedd, f + i);
+    if (!f[i].k) f[i].r = ClassifyOp(((struct XedDecodedInst *)t[i].xedd)->op.rde) != kOpPrecious;
 #else
     memset(f + i, 0, sizeof(*f));
 #endif
@@ -2349,6 +2350,7 @@ static dontinline void BlockDispatch(P) {
   if (m->opcache->nwritten) JitAnnounce(m);
   if (atomic_load_explicit(&m->codestale, memory_order_acquire)) {
     atomic_exchange(&m->codestale, false);  // before the reset (see memory.c)
+    m->opcache->codevirt = 0;
   }
   if (atomic_load_explicit(&m->opcache->resetall, memory_order_acquire)) {  // mappings changed
     atomic_exchange(&m->opcache->resetall, false);
@@ -2411,6 +2413,7 @@ again:
       b = BlockSlot(bc, pc);
     }
     JITSTAT(bc, JS_BUILD, 1);
+    JITSTAT(bc, JS_EVICT, b->n && b->pc != (u64)-1 && b->gen == bc->gen);
     JITSTAT(bc, JS_REB, !!*JitHeatFor(bc, pc));
     if (!BuildBlock(m, bc, b, pc)) {
       JitlessDispatch(A);  // fault or page-crossing instruction: the slow path

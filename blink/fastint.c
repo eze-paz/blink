@@ -445,6 +445,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
   u16 *heat;
   bool order;
   const unsigned hot = JitHot();
+  const bool handlers = Cold(4);
   if (sorder < 0) sorder = JitHostReorders();
   order = sorder;
   if (UNLIKELY(atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
@@ -532,6 +533,28 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
     if (UNLIKELY(e == end)) goto next_block;
     if (e->k == K_SLOW) {
       m->ip = ip;
+      if (handlers && e->r) {  // as BlockDispatch does
+        const struct BlockInsn *s = b->s + e->cc;
+        u64 rde, disp, uimm0, next;
+        u32 gen = b->gen;
+        m->xedd = (struct XedDecodedInst *)s->xedd;
+        rde = m->xedd->op.rde;
+        disp = m->xedd->op.disp;
+        uimm0 = m->xedd->op.uimm0;
+        m->oplen = Oplength(rde);
+        next = m->ip += Oplength(rde);
+        s->op(A);
+        if (m->stashaddr) CommitStash(m);
+        m->oplen = 0;
+        ip = m->ip;
+        if (UNLIKELY(atomic_load_explicit(&m->attention, memory_order_acquire) ||
+                     atomic_load_explicit(&m->codestale, memory_order_acquire) ||
+                     atomic_load_explicit(&m->invalidated, memory_order_acquire) || gen != bc->gen)) {
+          return -1;
+        }
+        if (ip != next) goto next_block;
+        NEXT;
+      }
       *pb = b;
       return e - b->f;
     }

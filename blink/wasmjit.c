@@ -540,6 +540,32 @@ void JitAnnounce(struct Machine *m) {
   atomic_store_explicit(&g_wlock, 0, memory_order_release);
 }
 
+// BLINK_COLD: 1 a system call leaves the translator's page table, 2 mappings that change drop only
+// their own code, 4 FastRun calls the handlers
+int Cold(int bit) {
+  static int v = -1;
+  if (v < 0) v = getenv("BLINK_COLD") ? atoi(getenv("BLINK_COLD")) : 0;
+  return v & bit;
+}
+// code in this range was unmapped or its protection changed: as if written
+void JitRangeChanged(u64 va, u64 n) {
+  u32 h, e, k = 0;
+  u64 p, end = va + n;
+  while (atomic_exchange_explicit(&g_wlock, 1, memory_order_acquire)) {
+  }
+  e = atomic_load_explicit(&g_jitepoch, memory_order_relaxed);
+  for (p = va & -4096; p < end; p += 4096) {
+    h = JitPageBucket(p);
+    if (!atomic_load_explicit(g_xline + h, memory_order_relaxed)) continue;
+    atomic_store(g_xline + h, 0);
+    if (++k >= kWritten) continue;
+    atomic_store_explicit(g_written + e++ % kWritten, h, memory_order_relaxed);
+  }
+  if (k >= kWritten) e += kWritten;
+  atomic_store_explicit(&g_jitepoch, e, memory_order_release);
+  atomic_store_explicit(&g_wlock, 0, memory_order_release);
+}
+
 struct Written {
   bool all;  // any page may have been written to, or unmapped
   u32 n, h[kWritten];
@@ -4703,11 +4729,13 @@ dontinline void JitCodeChanged(struct Machine *m, struct BlockCache *bc, bool al
   }
   if (atomic_load(&g_jitepoch) - bc->epoch >= kWritten) w.all = true;  // too far behind
   if (w.all) w.n = 0, w.mask = -1, atomic_fetch_add(&alls, 1);
+  JITSTAT(bc, JS_ALLS, w.all);
   bc->epoch = e;
   if (!w.all && !w.n) return;
   for (i = 0, b = bc->b; i <= bc->bmask; ++i, ++b) {
     if (b->gen == bc->gen && b->pc != (u64)-1 &&
         (InWritten(&w, b->pc) || ((b->pc & 4095) + 15 > 4096 && InWritten(&w, b->pc + 14)))) {
+      JITSTAT(bc, JS_DROPB, 1);
       b->pc = -1;
     }
   }

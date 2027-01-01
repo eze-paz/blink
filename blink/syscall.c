@@ -287,7 +287,7 @@ bool DeliverSignalRecursively(struct Machine *m, int sig) {
   SignalActor(m);
   m->insyscall = true;
   // (the handler's translations are of pages it didn't lock)
-  atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+  ForgetTlb(m);
   SwapSafe(m);
   m->restored = false;
   if (issigsuspend) {
@@ -2745,7 +2745,7 @@ static i64 MoveBytes(struct Machine *m, i32 fildes, i64 addr, u64 size, i64 offs
       --m->sysdepth;
       CollectPageLocks(m);
       ++m->sysdepth;
-      atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+      ForgetTlb(m);
     }
   } while (more);
 #undef MOVE_BYTES
@@ -6768,7 +6768,7 @@ void OpSyscall(P) {
   // ensure any memory references the system call performs will tlb miss
   m->insyscall = true;
   ++m->sysdepth;
-  atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+  ForgetTlb(m);
   SwapSafe(m);
   // to make system calls simpler and safer, any temporary memory that's
   // allocated will be added to a free list to be collected later. since

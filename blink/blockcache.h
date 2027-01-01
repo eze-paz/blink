@@ -218,6 +218,9 @@ enum JitStat {
   JS_FRUN,    // times it was called
   JS_REB,     // blocks decoded that ran before
   JS_TLBR,    // page tables emptied
+  JS_ALLS,    // JitCodeChanged looked at everything
+  JS_DROPB,   // decoded blocks it dropped
+  JS_EVICT,   // decoded blocks that made room
   JS_N
 };
 void JitStatFlush(struct BlockCache *);
@@ -250,6 +253,8 @@ void JitCodeChanged(struct Machine *, struct BlockCache *, bool);
 void JitArmCode(struct BlockCache *, u64, unsigned);
 void JitAnnounce(struct Machine *);
 bool JitHostReorders(void);
+int Cold(int);
+void JitRangeChanged(u64, u64);
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 u64 WalijitTouch(struct Machine *, i64, u32);

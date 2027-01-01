@@ -81,6 +81,7 @@ int LoadInstruction2(struct Machine *m, u64 pc) {
     // (written code alone: the bytes are compared below, the dispatcher sees to the blocks)
     // (resetall stays set for the dispatcher)
     if (atomic_load(&m->opcache->resetall)) ResetOpcodes(m);
+    m->opcache->codevirt = 0;
   }
   key = pc & (ARRAYLEN(m->opcache->icache) - 1);
   m->xedd = (struct XedDecodedInst *)m->opcache->icache[key];

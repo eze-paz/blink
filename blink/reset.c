@@ -119,6 +119,18 @@ void ResetTlb(struct Machine *m) {
 #endif
 }
 
+// this thread's next lookups must miss (a system call locks the pages it uses); the translator's page
+// table is not used for those, and what it has stays true
+void ForgetTlb(struct Machine *m) {
+#if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
+  if (Cold(1) && !atomic_load_explicit(&g_swapon, memory_order_relaxed)) {
+    memset(m->tlb, 0, sizeof(m->tlb));
+    return;
+  }
+#endif
+  atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+}
+
 void ResetOpcodes(struct Machine *m) {  // the decoded instructions, not the blocks made of them
   memset(m->opcache->icache, 0, sizeof(m->opcache->icache));
   m->opcache->codevirt = 0;

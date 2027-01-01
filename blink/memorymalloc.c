@@ -1372,6 +1372,24 @@ bool IsValidAddrSize(i64 virt, i64 size) {
          virt + size <= 0x800000000000;
 }
 
+// icache: code in [virt, virt + size) is gone, or there is some now
+static void InvalidateCode(struct System *s, bool tlb, bool icache, i64 virt, i64 size) {
+#if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
+  struct Dll *e;
+  if (icache && Cold(2)) {
+    InvalidateSystem(s, tlb, false);
+    JitRangeChanged(virt, size);
+    LOCK(&s->machines_lock);
+    for (e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {
+      atomic_store_explicit(&MACHINE_CONTAINER(e)->codestale, true, memory_order_release);
+    }
+    UNLOCK(&s->machines_lock);
+    return;
+  }
+#endif
+  InvalidateSystem(s, tlb, icache);
+}
+
 void InvalidateSystem(struct System *s, bool tlb, bool icache) {
   struct Dll *e;
   struct Machine *m;
@@ -2198,8 +2216,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           }
 #endif
           // (rss_delta is 0 when as many pages came as went: threads still have to forget the old ones)
-          InvalidateSystem(s, replaced || mutated || rss_delta,
-                           executable_code_was_made_non_executable);
+          InvalidateCode(s, replaced || mutated || rss_delta,
+                         executable_code_was_made_non_executable, result, size);
           LiveDrop();
           return result;
         }
@@ -2261,7 +2279,7 @@ u64 LivePrivate(struct Machine *m, i64 page) {
   }
   m->system->memstat.committed += 1;
   m->system->memstat.reserved -= 1;
-  InvalidateSystem(m->system, true, !(pt & PAGE_XD));
+  InvalidateCode(m->system, true, !(pt & PAGE_XD), page, 4096);
   LiveDropOne(pt, page);
   return FindPageTableEntry(m, page);
 }
@@ -2391,7 +2409,7 @@ int FreeVirtual(struct System *s, i64 virt, i64 size) {
   s->vss += vss_delta;
   s->rss += rss_delta;
   s->memchurn -= vss_delta;
-  InvalidateSystem(s, rss_delta || LiveUnmapped(), executable_code_was_made_non_executable);
+  InvalidateCode(s, rss_delta || LiveUnmapped(), executable_code_was_made_non_executable, virt, size);
   LiveDrop();
   return rc;
 }
@@ -2604,7 +2622,7 @@ FinishedCrawling:
       ProtectRwxMemory(s, rc, orig_virt, size, pagesize, prot);
     }
 #endif
-    InvalidateSystem(s, true, executable_code_was_made_non_executable);
+    InvalidateCode(s, true, executable_code_was_made_non_executable, orig_virt, size);
   }
   return rc;
 MemoryDisappeared:
