@@ -4563,6 +4563,8 @@ static void EmitProbe(struct BlockCache *bc, struct Wbuf *c, bool write) {
   End(&e);  // function
 }
 
+static void AotCompiled(u32, int);
+
 // compile q[0..n) as one module into the table slots slot[0..n); 0 on success
 static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegion **q,
                        unsigned n, const i32 *slot) {
@@ -4635,7 +4637,9 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
 #ifdef BLINK_JITSTATS
   JitStatFlush(bc);
 #endif
+  AotCompiled(mod.n, 0);
   rc = WalijitCompile(mod.p, mod.n, n | kSlotList, (int)(uintptr_t)slot);
+  AotCompiled(0, 1);
   WFree(&mod), WFree(&sec), WFree(&code), WFree(&body);
   return rc;
 }
@@ -4892,8 +4896,8 @@ u16 *JitHeatFor(struct BlockCache *bc, u64 pc) {
 }
 
 bool NewJitTable(struct BlockCache *bc) {
-  bc->jmask = BLINK_JIT_ENTRIES0 - 1;
-  return !!(bc->jit = (struct JitEntry *)calloc(BLINK_JIT_ENTRIES0, sizeof(struct JitEntry)));
+  bc->jmask = (getenv("BLINK_AOT") ? BLINK_JIT_ENTRIES : BLINK_JIT_ENTRIES0) - 1;
+  return !!(bc->jit = (struct JitEntry *)calloc(bc->jmask + 1, sizeof(struct JitEntry)));
 }
 
 // a thread's table grows with what it has translated: most threads translate little. Only the
@@ -5197,6 +5201,272 @@ void FreeWasmJit(struct Machine *m) {  // the thread ends
   if (m != g_machine) return;  // (the decoding buffers are this thread's own)
   for (i = 0; i < BLINK_REGION_FIRST; ++i) free(g_tmp[i].i);
   memset(g_tmp, 0, sizeof(g_tmp));
+}
+
+
+// ---- experiment (sw-aot), not for release: BLINK_AOTREC=file: at exit, write the regions this process
+// ended up with and every other block it ran, grouped. BLINK_AOT=file: the first time one of them is
+// reached, translate all of them that are mapped by then. BLINK_AOTCLK=1: the guest's clocks don't see
+// that time; 2: nor the translator's, but they do see the host's compile. BLINK_AOTWHAT: 1 hot, 2 cold.
+
+#include <time.h>
+struct AotRec {
+  u32 kind, nb, ndyn;
+  const u8 *at;
+  bool done;
+};
+static struct {
+  int mode;  // 0 not looked yet, 1 off, 2 record, 4 replay
+  struct Machine *m;
+  u64 *set;  // pc | 1ull << 63: dealt with
+  u32 mask, n, nrec, nblocks, nregs, nmods, later;
+  struct AotRec *rec;
+  i64 ns, cns;
+  int clk, what, batch, coldnb;
+  u64 bytes, x86;
+} g_aot;
+#define AOT_HI (1ull << 63)
+
+static i64 AotNow(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+static void AotCompiled(u32 n, int after) {
+  static i64 t;
+  if (g_aot.mode != 4) return;
+  if (after) g_aot.cns += AotNow() - t;
+  else t = AotNow(), g_aot.bytes += n;
+}
+static u64 *AotFind(u64 pc) {  // its place, or an empty one
+  u32 i = (u32)((pc * 0x9E3779B97F4A7C15ull) >> 40);
+  while (g_aot.set[i & g_aot.mask] && (g_aot.set[i & g_aot.mask] & ~AOT_HI) != pc) ++i;
+  return g_aot.set + (i & g_aot.mask);
+}
+static int AotKnob(const char *s, int d) {
+  return getenv(s) ? atoi(getenv(s)) : d;
+}
+static void AotInit(struct Machine *m) {
+  FILE *f;
+  u8 *p, *e;
+  long z;
+  u32 h[3], i, cap = 0;
+  const char *s;
+  g_aot.mode = 1;
+  g_aot.m = m;
+  g_aot.clk = AotKnob("BLINK_AOTCLK", 0), g_aot.what = AotKnob("BLINK_AOTWHAT", 3);
+  g_aot.batch = MIN(1024, AotKnob("BLINK_AOTBATCH", 256)), g_aot.coldnb = AotKnob("BLINK_AOTCOLDNB", 64);
+  if (!getenv("BLINK_AOT") && !getenv("BLINK_AOTREC")) return;
+  g_aot.mask = (1 << 21) - 1;
+  g_aot.set = (u64 *)calloc(g_aot.mask + 1, 8);
+  if (!g_aot.set) return;
+  if (!(s = getenv("BLINK_AOT"))) {
+    g_aot.mode = 2;
+    return;
+  }
+  i64 t0 = AotNow();
+  if (!(f = fopen(s, "rb"))) return;
+  fseek(f, 0, SEEK_END), z = ftell(f), fseek(f, 0, SEEK_SET);
+  p = (u8 *)malloc(z);
+  z = fread(p, 1, z, f);
+  fclose(f);
+  for (e = p + z; p + 12 <= e;) {
+    memcpy(h, p, 12), p += 12;
+    if (g_aot.nrec == cap) {
+      cap = cap ? cap * 2 : 4096;
+      g_aot.rec = (struct AotRec *)realloc(g_aot.rec, cap * sizeof(*g_aot.rec));
+    }
+    if (g_aot.what >> !h[0] & 1) {
+      struct AotRec *r = g_aot.rec + g_aot.nrec++;
+      r->kind = h[0], r->nb = h[1], r->ndyn = h[2], r->at = p, r->done = false;
+      for (i = 0; i < h[1]; ++i) {
+        u64 pc = Read64(p + i * 8) & ~AOT_HI;
+        *AotFind(pc) = pc;
+      }
+    }
+    p += h[1] * 8 + h[2] * 16;
+  }
+  g_aot.mode = 4;
+  g_aot.ns += AotNow() - t0;
+}
+
+void AotSeen(struct Machine *m, u64 pc) {
+  u64 *p;
+  if (!g_aot.mode) AotInit(m);
+  if (g_aot.mode != 2 || m != g_aot.m) return;
+  p = AotFind(pc);
+  if (!*p && g_aot.n < g_aot.mask / 2) *p = pc, ++g_aot.n;
+}
+
+i64 AotSkew(void) {
+  return g_aot.clk == 1 ? g_aot.ns : g_aot.clk == 2 ? g_aot.ns - g_aot.cns : 0;
+}
+
+static struct SrcBlock g_atmp[BLINK_REGION];
+
+static void AotFlush(struct Machine *m, struct BlockCache *bc, struct JitRegion **q, struct AotRec **r,
+                     unsigned n) {
+  static i32 slot[1024];
+  unsigned i, k;
+  struct JitEntry *j;
+  i64 t;
+  if (!n) return;
+  if (bc->slotused + n > BLINK_JIT_SLOTS || !EnsureSlots(bc, n)) {
+    for (i = 0; i < n; ++i) FreeRegion(bc, q[i]);
+    return;
+  }
+  for (i = 0; i < n; ++i) {
+    k = bc->slotused + i;
+    slot[i] = bc->slots[k / BLINK_JIT_CHUNK] + (i32)(k % BLINK_JIT_CHUNK);
+  }
+  if (BuildModule(m, bc, q, n, slot)) {
+    LOGF("aot module failed");
+    for (i = 0; i < n; ++i) FreeRegion(bc, q[i]);
+    return;
+  }
+  ++g_aot.nmods;
+  bc->slotused += n;
+  for (i = 0; i < n; ++i) {
+    struct JitRegion *rg = q[i];
+    rg->slot = slot[i];
+    for (k = 0; k < rg->nb; ++k) {
+      j = JitEntryFor(bc, rg->pc[k]);
+      if (j->queued) continue;
+      if (IsLive(bc, j, rg->pc[k])) {  // in another region too: which one it led to was written down
+        unsigned a;
+        for (a = 0; a < r[i]->nb; ++a) {
+          if (Read64(r[i]->at + a * 8) == (rg->pc[k] | AOT_HI)) break;
+        }
+        if (a == r[i]->nb) continue;
+      } else if (IsLive(bc, j, j->pc)) {
+        ++g_aot.later;  // (two blocks want this entry)
+        if (!r[i]->kind) continue;
+      } else {
+        ++bc->njit;
+      }
+      j->pc = rg->pc[k], j->gen = bc->gen, j->slot = slot[i], j->k = k, j->rg = rg;
+    }
+  }
+}
+
+static bool AotMapped(struct Machine *m, u64 pc) {
+  return (FindPageTableEntry(m, pc & -4096) & (PAGE_V | PAGE_U | PAGE_XD)) == (PAGE_V | PAGE_U);
+}
+
+dontinline static bool AotBuild(struct Machine *m, struct BlockCache *bc, u64 pc) {
+  static struct Src s[BLINK_REGION];
+  static struct JitRegion *q[1024];
+  static struct AotRec *qr[1024];
+  struct JitEntry *j;
+  struct AotRec *r;
+  unsigned i, k, nb, n = 0;
+  u64 x;
+  i64 t0 = AotNow();
+  JitFlushQueue(m, bc);
+  if (bc->rgen != bc->gen) DropRegions(m, bc);
+  for (i = 0; i < g_aot.nrec; ++i) {
+    r = g_aot.rec + i;
+    if (r->done || !AotMapped(m, Read64(r->at) & ~AOT_HI)) continue;
+    r->done = true;
+    for (nb = k = 0; k < r->nb; ++k) {
+      x = Read64(r->at + k * 8) & ~AOT_HI;
+      *AotFind(x) |= AOT_HI;
+      if (!AotMapped(m, x) || !JitDecodeBlock(m, g_atmp + nb, x, true)) continue;
+      s[nb].pc = x, s[nb].ins = g_atmp[nb].i, s[nb].n = g_atmp[nb].n;
+      ++nb;
+    }
+    if (!nb) continue;
+    struct JitDyn dyn[BLINK_REGION_DYN];
+    memcpy(dyn, r->at + r->nb * 8, r->ndyn * sizeof(*dyn));
+    if (!(q[n] = MakeRegion(bc, s, nb, dyn, r->ndyn))) continue;
+    for (k = 0; k < nb; ++k) g_aot.x86 += s[k].n;
+    g_aot.nblocks += nb, ++g_aot.nregs;
+    qr[n++] = r;
+    if (n == (unsigned)g_aot.batch) AotFlush(m, bc, q, qr, n), n = 0;
+  }
+  AotFlush(m, bc, q, qr, n);
+  m->xedd = (struct XedDecodedInst *)m->opcache->icache;
+  *AotFind(pc) |= AOT_HI;
+  g_aot.ns += AotNow() - t0;
+  j = JitEntryFor(bc, pc);
+  return IsLive(bc, j, pc);
+}
+
+bool AotMiss(struct Machine *m, struct BlockCache *bc, u64 pc) {
+  if (!g_aot.mode) AotInit(m);
+  if (g_aot.mode != 4 || m != g_aot.m) return false;
+  if (*AotFind(pc) != pc) return false;
+  return AotBuild(m, bc, pc);
+}
+
+static int AotCmp(const void *a, const void *b) {
+  u64 x = *(const u64 *)a, y = *(const u64 *)b;
+  return x < y ? -1 : x > y;
+}
+
+void AotExit(struct Machine *m) {
+  FILE *f;
+  u32 h[3], i, k, n, nr = 0, nc = 0, cb = 0;
+  u64 *v, x, out[BLINK_BLOCK_INSNS + 2], last;
+  struct BlockCache *bc = m->bcache;
+  struct JitRegion *rg;
+  static struct Src s[BLINK_REGION];
+  if (m != g_aot.m || !bc || m->system->isfork) return;
+  if (g_aot.mode == 4) {
+    fprintf(stderr, "aot: %u regions %u blocks %u instructions in %u modules, %.1f MB wasm, %u entries wanted twice; "
+            "ms: all %d, host's compile %d\n", g_aot.nregs, g_aot.nblocks, (u32)g_aot.x86, g_aot.nmods,
+            g_aot.bytes / 1e6, g_aot.later, (int)(g_aot.ns / 1000000), (int)(g_aot.cns / 1000000));
+    return;
+  }
+  if (g_aot.mode != 2 || !(f = fopen(getenv("BLINK_AOTREC"), "wb"))) return;
+  n = g_aot.n;
+  v = (u64 *)malloc((n + 1) * 8);
+  for (i = k = 0; i <= g_aot.mask; ++i) {
+    if (g_aot.set[i]) v[k++] = g_aot.set[i];
+  }
+  qsort(v, n, 8, AotCmp);
+  for (rg = bc->regions; rg; rg = rg->next) {
+    if (rg->slot <= 0) continue;
+    h[0] = 1, h[1] = rg->nb, h[2] = rg->ndyn;
+    fwrite(h, 1, 12, f);
+    // its head first
+    for (k = 0; k < rg->nb; ++k) {
+      if (rg->pc[k] == rg->head) break;
+    }
+    for (i = 0; i < rg->nb; ++i) {
+      x = rg->pc[!i ? k : i == k ? 0 : i];
+      *AotFind(x) = x | AOT_HI;
+      if (JitEntryFor(bc, x)->rg == rg) x |= AOT_HI;
+      fwrite(&x, 1, 8, f);
+    }
+    fwrite(rg->dyn, 1, rg->ndyn * 16, f);
+    ++nr;
+  }
+  for (i = 0; i < n; ++i) {  // the rest: from the lowest address on, whatever is reached from there
+    unsigned nb = 0, q, c, ins = 0, j;
+    if (*AotFind(v[i]) & AOT_HI) continue;
+    *AotFind(v[i]) |= AOT_HI;
+    if (!AotMapped(m, v[i]) || !JitDecodeBlock(m, g_atmp, v[i], true)) continue;
+    s[0].pc = v[i], s[0].ins = g_atmp[0].i, s[0].n = g_atmp[0].n, nb = 1, ins = s[0].n;
+    for (q = 0; q < nb; ++q) {
+      c = Successors(s + q, out, &last);
+      for (j = 0; j < c && nb < (unsigned)g_aot.coldnb; ++j) {
+        if (*AotFind(out[j]) != out[j]) continue;  // never run, or has its region
+        if (!AotMapped(m, out[j])) continue;
+        if (!JitDecodeBlock(m, g_atmp + nb, out[j], true)) continue;
+        if (ins + g_atmp[nb].n > BLINK_REGION_INSNS) break;
+        *AotFind(out[j]) |= AOT_HI;
+        s[nb].pc = out[j], s[nb].ins = g_atmp[nb].i, s[nb].n = g_atmp[nb].n;
+        ins += s[nb].n, ++nb;
+      }
+    }
+    h[0] = 0, h[1] = nb, h[2] = 0;
+    fwrite(h, 1, 12, f);
+    for (j = 0; j < nb; ++j) x = s[j].pc | AOT_HI, fwrite(&x, 1, 8, f);
+    ++nc, cb += nb;
+  }
+  fclose(f);
+  fprintf(stderr, "aot: recorded %u blocks seen, %u hot regions, %u cold regions of %u blocks\n", n, nr, nc, cb);
 }
 
 #endif /* BLINK_BLOCKCACHE && BLINK_WASMJIT */

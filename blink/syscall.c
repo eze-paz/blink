@@ -57,6 +57,7 @@
 #include "blink/assert.h"
 #include "blink/atomic.h"
 #include "blink/bitscan.h"
+#include "blink/blockcache.h"
 #include "blink/bus.h"
 #include "blink/case.h"
 #include "blink/checked.h"
@@ -389,6 +390,7 @@ static void ClearChildTid(struct Machine *m) {
 }
 
 _Noreturn void SysExitGroup(struct Machine *m, int rc) {
+  AotExit(m);
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
   LOGF("tid %d exit_group(%d)", m->tid, rc);
   ClearChildTid(m);
@@ -4785,6 +4787,8 @@ static int SysClockGettime(struct Machine *m, int clock, i64 ts) {
   if (XlatGuestClock(m, clock, &sysclock) == -1) return -1;
   if ((rc = clock_gettime(sysclock, &htimespec)) != -1) {
     if (ts) {
+      i64 t_ = htimespec.tv_sec * 1000000000ll + htimespec.tv_nsec - AotSkew();
+      htimespec.tv_sec = t_ / 1000000000, htimespec.tv_nsec = t_ % 1000000000;
       Write64(gtimespec.sec, htimespec.tv_sec);
       Write64(gtimespec.nsec, htimespec.tv_nsec);
       CopyToUserWrite(m, ts, &gtimespec, sizeof(gtimespec));

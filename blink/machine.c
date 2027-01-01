@@ -2288,6 +2288,7 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   b->n = n;
   b->gen = bc->gen;
   b->pc = pc;
+  AotSeen(m, pc);
   return true;
 }
 
@@ -2403,6 +2404,7 @@ again:
       }
     }
   }
+  if (AotMiss(m, bc, pc)) goto again;
 #endif
   b = BlockSlot(bc, pc);
   if (b->pc != pc || b->gen != bc->gen) {
