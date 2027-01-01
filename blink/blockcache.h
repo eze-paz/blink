@@ -128,6 +128,7 @@ struct JitRegion {
   u32 *start;             // [nb + 1]
   u64 pages;              // which pages its code is on: bit (JitPageBucket & 63) of each
   u32 nmap;               // power of two
+  u8 entry[256];          // can be entered by br_table
   u64 *map;               // [nmap] pc << 8 | block, by JitMapSlot: for rets and indirect jumps
 };
 

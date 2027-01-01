@@ -1395,6 +1395,12 @@ static int Knob(int i) {
   return v[i];
 }
 
+static int X(int bit) {  // BLINK_X: experiments
+  static int v = -1;
+  if (v < 0) v = getenv("BLINK_X") ? atoi(getenv("BLINK_X")) : 0;
+  return v & bit;
+}
+
 static u32 JitMapSlot(struct JitRegion *rg, u64 pc) {
   return (pc ^ (pc >> 7)) & (rg->nmap - 1);
 }
@@ -3768,7 +3774,13 @@ static bool Native(struct Em *e, bool *ends) {
     case 0x180 ... 0x18F:  // jcc rel32
       if (Mode(rde) != XED_MODE_LONG || Osz(rde)) return false;
       EmitCond(e, Opcode(rde) & 15);
-      If(e, 0x40);
+      if (X(1) && RegionIndex(e->rg, e->next + e->disp) < 0 && RegionIndex(e->rg, e->next) >= 0) {
+        IfRare(e, 0x40);
+      } else if (X(1) && RegionIndex(e->rg, e->next + e->disp) >= 0 && RegionIndex(e->rg, e->next) < 0) {
+        IfUsual(e, 0x40);
+      } else {
+        If(e, 0x40);
+      }
       Exit(e, e->next + e->disp);
       End(e);
       return true;
@@ -4334,6 +4346,30 @@ static struct JitRegion *MakeRegion(struct BlockCache *bc, struct Src *s, unsign
     if ((b->pc & 4095) + 15 > 4096) rg->pages |= 1ull << (JitPageBucket(b->pc + 14) & 63);
   }
   rg->start[nb] = total;
+  memset(rg->entry, 1, sizeof(rg->entry));
+  if (X(2)) {  // entered from outside or by a jump back: the head, blocks no earlier one leads to, loops, dyn
+    u8 fwd[BLINK_REGION] = {0}, back[BLINK_REGION] = {0};
+    u64 out[BLINK_BLOCK_INSNS + 2], last;
+    unsigned j, no, trim;
+    struct Src b;
+    int t;
+    for (i = 0; i < nb; ++i) {
+      b.pc = rg->pc[i], b.ins = rg->ins + rg->start[i], b.n = rg->start[i + 1] - rg->start[i];
+      no = Successors(&b, out, &last);
+      // after a call to outside the next instruction is only reached by the ret
+      trim = (b.n && (Mopcode(InsnRde(b.ins + b.n - 1)) == 0x0E8 || Mopcode(InsnRde(b.ins + b.n - 1)) == 0x0FF));
+      for (j = 0; j < no; ++j) {
+        for (t = -1, k = 0; k < nb; ++k) if (rg->pc[k] == out[j]) t = k;
+        if (t > (int)i) fwd[t] |= j < no - trim;
+        else if (t >= 0 && t != (int)i) back[t] = 1;
+      }
+    }
+    for (i = 0; i < nb; ++i) {
+      rg->entry[i] = !fwd[i] || back[i] || rg->pc[i] == s[0].pc;
+      for (k = 0; k < ndyn; ++k) if (dyn[k].to == rg->pc[i]) rg->entry[i] = 1;
+      if (!rg->entry[i] && rg->map[JitMapSlot(rg, rg->pc[i])] == (rg->pc[i] << 8 | i)) rg->map[JitMapSlot(rg, rg->pc[i])] = 0;
+    }
+  }
   rg->head = s[0].pc;
   rg->next = bc->regions, rg->prev = 0;
   if (bc->regions) bc->regions->prev = rg;
@@ -4370,12 +4406,14 @@ static void RegionBody(struct Em *e) {
   for (i = 0; i < 2 * nb; ++i) Block(e);
   Get(e, L_K);
   WB(e->c, 0x0e), WUleb(e->c, nb - 1);  // br_table to each block's first label, the default the last's
-  for (i = 0; i < nb; ++i) WUleb(e->c, 2 * i);
+  for (i = 0; i < nb; ++i) WUleb(e->c, X(2) && !rg->entry[i] ? 2 * (nb - 1) : 2 * i);
   for (i = 0; i < nb; ++i) {
     End(e);  // from br_table: its registers are loaded here
     e->cur = i;
     e->next = rg->pc[i];
-    if (e->pass2) Reload(e, e->bneed[i]);
+    if (X(2) && !rg->entry[i] && i != nb - 1) {
+      Op(e, 0x00);  // unreachable: nothing enters here
+    } else if (e->pass2) Reload(e, e->bneed[i]);
     End(e);  // from an earlier block of the region: that has loaded them. Code of block i follows
     e->used = e->written = e->need = 0;
     e->loaded = e->pass2 ? e->buse[i] : 0x1ffff;
@@ -4648,6 +4686,20 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
         seen[h >> 3] |= 1 << (h & 7);
       }
     }
+    {  // where the ways out go, by how often they were taken
+      u64 kind[6] = {0}, c, top = 0, all = 0;
+      unsigned q;
+      for (r = bc->regions; r; r = r->next) {
+        if (!r->sites) continue;
+        for (q = 0; q < r->nsites; ++q) {
+          if (r->sites[q].rg != r) continue;
+          c = r->sites[q].count, all += c;
+          kind[(r->sites[q].from ? 3 : 0) + (r->nb >= 250 ? 2 : r->nb >= 16)] += c;
+          if (c > 200000) top += c;
+        }
+      }
+      fprintf(stderr, "exitstat all %llu: fixed target, region <16 blocks %llu, <250 %llu, full %llu; ret/indirect %llu %llu %llu; by sites taken over 200000 times %llu\n", (unsigned long long)all, (unsigned long long)kind[0], (unsigned long long)kind[1], (unsigned long long)kind[2], (unsigned long long)kind[3], (unsigned long long)kind[4], (unsigned long long)kind[5], (unsigned long long)top);
+    }
     fprintf(stderr, "dupstat regions %u (under 8 blocks %u) blocks %u insns %u; distinct blocks %u insns %u\n", nr, small, nblk, nins, ublk, uins);
   }
 #endif
@@ -4796,6 +4848,7 @@ static void Enter(struct BlockCache *bc, struct JitRegion *rg, int slot, struct 
   struct JitEntry *j;
   rg->slot = slot;
   for (i = 0; i < rg->nb; ++i) {
+    if (!rg->entry[i]) continue;
     j = JitEntryFor(bc, rg->pc[i]);
     if (j->queued) continue;
     if (j->gen == bc->gen && j->slot > 0 && j->rg != old && rg->pc[i] != rg->head) continue;
