@@ -988,21 +988,26 @@ static void AtomicMem(struct Em *e, u8 op, unsigned lg) {
 
 static void FlagsForFault(struct Em *);
 static int Knob(int);
+static void EmitFlags(struct Em *, int);
+#define kAllFlags (CF | ZF | SF | OF | AF | PF)
 
 // The page isn't in the table (or the access crosses pages): leave the region at this instruction, for the
 // interpreter to run from here; it puts the page in the table, and faults if need be. Nothing comes back
 // into the block, so this takes a fraction of the code of a call. Not for an instruction half done.
 static void EmitMiss(struct Em *e) {
   bool commit = e->commit;
-  FlagsForFault(e);
+  if (Knob(7) & 16 && e->lz && e->lzpc != e->pc) EmitFlags(e, kAllFlags);
+  else FlagsForFault(e);
   I64(e, e->pc), Set(e, L_NIP);
-  if (e->perblock) WriteBack(e, e->dirty);
+  if (e->perblock) WriteBack(e, Knob(7) & 8 && e->pass2 ? e->bneed[e->cur] | e->written : e->dirty);
   Br(e, e->missdepth);
   e->commit = commit;
 }
 
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
-  bool leave = Knob(7) & 1 && !e->commit;
+  bool leave = Knob(7) & 1 && !e->commit && !(Knob(7) & 32 && e->lz) && !(Knob(7) & 64 && e->selfdepth) &&
+               !(Knob(7) & 128 && e->acc >= 0) && !(Knob(7) & 256 && IsModrmRegister(e->rde)) &&
+               !(Knob(7) & 512 && e->pc == e->rg->pc[e->cur]);
   MemCheck(e, 1u << lg, false);
   if (leave) {
     Op(e, 0x45);
