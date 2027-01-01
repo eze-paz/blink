@@ -1349,10 +1349,10 @@ static void EmitCond(struct Em *e, unsigned cc) {
 // ---- instructions ----
 
 // a 66 prefix beside rex.w means nothing: compilers pad thread-local variable accesses in shared
-// libraries with them (data16 lea; data16 data16 rex.W call __tls_get_addr). Experiment: BLINK_D16=1
+// libraries with them (data16 lea; data16 data16 rex.W call __tls_get_addr). Experiment: BLINK_D16=0 is off
 bool Wide66(u64 rde) {
   static int on = -1;
-  if (on < 0) on = !!getenv("BLINK_D16");
+  if (on < 0) on = !getenv("BLINK_D16") || atoi(getenv("BLINK_D16"));
   return on && Osz(rde) && Rexw(rde);
 }
 static bool IsPlain(u64 rde) {  // 64-bit mode, 32/64-bit operands, no prefixes we skip
@@ -3426,7 +3426,7 @@ static bool OpAllowed(unsigned op) {
   return ok[op & 1023];
 }
 
-// Experiment BLINK_TLSCALL=1: a call to glibc's __tls_get_addr, known by its code, done here: what its
+// Experiment (BLINK_TLSCALL=0: off): a call to glibc's __tls_get_addr, known by its code, done here: what its
 // fast path does, or else the call. got: the plt's slot, which must still hold fn
 static const u8 *CodeAt(struct Em *e, u64 va, unsigned n) {
   return (va & 4095) + n <= 4096 ? SpyAddress(e->m, va) : 0;
@@ -3439,7 +3439,7 @@ static void TlsCall(struct Em *e, u64 target) {
   const u8 *p;
   u64 got, fn, gen;
   unsigned i;
-  if (on < 0) on = !!getenv("BLINK_TLSCALL");
+  if (on < 0) on = !getenv("BLINK_TLSCALL") || atoi(getenv("BLINK_TLSCALL"));
   if (!on || !(p = CodeAt(e, target, 10))) return;
   if (Read32(p) == 0xfa1e0ff3) p += 4, target += 4;  // endbr64
   if (p[0] != 0xff || p[1] != 0x25) return;
