@@ -192,6 +192,7 @@ struct BlockCache {
   u64 st[40];       // see enum JitStat
   u32 sop[1024];    // interpreted instructions by Mopcode
   u32 sfop[1024];   // handler calls from generated code by Mopcode
+  u64 hi[32];        // instructions interpreted, by log2 of the runs of their block so far; [16..]: blocks that got there
   u32 spair[65536];  // FastRun: kinds one after the other
 #endif
 };
@@ -225,8 +226,10 @@ enum JitStat {
 };
 void JitStatFlush(struct BlockCache *);
 #define JITSTAT(bc, k, v) ((bc)->st[k] += (v))
+#define HEATSTAT(bc, h, k) ((bc)->hi[31 - __builtin_clz((h) | 1)] += (k), (h) & ((h) - 1) ? 0 : ++(bc)->hi[16 + 31 - __builtin_clz((h) | 1)])
 #else
 #define JITSTAT(bc, k, v) ((void)0)
+#define HEATSTAT(bc, h, k) ((void)0)
 #endif
 
 static inline struct Block *BlockSlot(struct BlockCache *bc, u64 pc) {

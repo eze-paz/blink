@@ -739,6 +739,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       heat = bc->heat + ((ip ^ (ip >> 13)) & (BLINK_JIT_ENTRIES - 1));
       if (*heat + 1u >= hot) return -1;  // the dispatcher counts this run, and queues it
       ++*heat;
+      HEATSTAT(bc, (u32)*heat, b->n);
     }
     JITSTAT(bc, JS_FBLK, 1);
     e = b->f, end = e + b->n;

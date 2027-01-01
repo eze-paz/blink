@@ -2421,6 +2421,7 @@ again:
     }
   }
 #ifdef BLINK_WASMJIT
+  HEATSTAT(bc, *JitHeatFor(bc, pc) + 1u, b->n);
   // hotness is counted by pc, not in the block (block slots get rebuilt too often
   // for a block to reach the threshold)
   if (b->jit >= 0 && ++*JitHeatFor(bc, pc) >= JitHot()) {

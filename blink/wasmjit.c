@@ -77,6 +77,9 @@ void JitStatFlush(struct BlockCache *bc) {  // kinds: JitStat, 0x1000+op, 0x2000
     if (bc->sop[i]) WalijitStat(0x1000 + i, bc->sop[i]), bc->sop[i] = 0;
     if (bc->sfop[i]) WalijitStat(0x2000 + i, bc->sfop[i]), bc->sfop[i] = 0;
   }
+  for (i = 0; i < 32; ++i) {
+    if (bc->hi[i]) WalijitStat(0x30000 + i, bc->hi[i]), bc->hi[i] = 0;
+  }
   for (i = 0; i < 65536; ++i) {
     if (bc->spair[i]) WalijitStat(0x10000 + i, bc->spair[i]), bc->spair[i] = 0;
   }
