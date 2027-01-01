@@ -2389,7 +2389,6 @@ again:
       }
       JITSTAT(bc, JS_JITRUN, 1);
       bc->ek = j->k;
-      bc->expect = -1, bc->cdepth = 0;
       ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
       if (bc->grow) JitGrow(m, bc);
       if (atomic_load_explicit(&m->attention, memory_order_acquire) ||
