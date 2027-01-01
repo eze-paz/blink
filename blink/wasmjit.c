@@ -558,6 +558,9 @@ static bool RegionChanged(struct Machine *m, struct JitRegion *rg, const struct 
   u8 *h, *h2;
   u64 p;
   if (!(rg->pages & w->mask)) return false;
+  static int nochk = -1;  // experiment
+  if (nochk < 0) nochk = !!getenv("BLINK_AOTNOCHK");
+  if (nochk) return false;
   for (b = 0; b < rg->nb; ++b) {
     p = rg->pc[b];
     if (!InWritten(w, p) && ((p & 4095) + 15 <= 4096 || !InWritten(w, p + 14))) continue;
