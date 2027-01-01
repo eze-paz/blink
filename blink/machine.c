@@ -2369,7 +2369,7 @@ again:
 #endif
   pc = GetPc(m);
 #ifdef BLINK_JITSTATS
-  if (!(++bc->st[JS_DISPATCH] & ((1 << 20) - 1))) JitStatFlush(bc);
+  if (!(++bc->st[JS_DISPATCH] & ((1 << 12) - 1))) JitStatFlush(bc);
 #endif
 #ifdef BLINK_WASMJIT
   j = JitEntryFor(bc, pc);

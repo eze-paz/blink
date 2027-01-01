@@ -337,14 +337,18 @@ static void CallOp(struct Em *e, void *fn) {  // args (m rde disp uimm0) already
 // -DBLINK_JITSTATS: ++bc->st[k] from generated code
 #ifndef BLINK_JITSTATS
 #define Stat(e, k) ((void)0)
+#define StatN(e, k, n) ((void)0)
 #else
-static void Stat(struct Em *e, int k) {
+static void StatN(struct Em *e, int k, int n) {
   GetAt(e, &e->bc->st[k]);
   GetAt(e, &e->bc->st[k]);
   Mem(e, 0x29, 3, 0);
-  I64(e, 1);
+  I64(e, n);
   Op(e, 0x7c);
   Mem(e, 0x37, 3, 0);
+}
+static void Stat(struct Em *e, int k) {
+  StatN(e, k, 1);
 }
 #endif
 static void If(struct Em *e, u8 blocktype) {
@@ -959,6 +963,15 @@ static const u8 kStoreOp[4] = {0x3c, 0x3d, 0x3e, 0x37};  // i64.store8..i64.stor
 // An x86 host does that for plain accesses; others (ARM) don't, and there the program's aligned
 // accesses are atomic ones, as in the interpreter's Load64/Store64 (which needs no such test).
 // The host is x86 for sure when 0/0 has its sign bit set: only x86 makes that NaN.
+// BLINK_REGS=bits, experiment: 1 registers loaded where a region is entered take a second trip through
+// memory; 2 registers stored before leaving are stored twice; 4 region to region by way of a function
+// that only looks up again and jumps on; 8 modules import the table (no e.j)
+static int Regs(void) {
+  static int v = -1;
+  const char *s;
+  if (v < 0) v = (s = getenv("BLINK_REGS")) ? atoi(s) : 0;
+  return v;
+}
 static bool HostReorders(void) {
   static int on = -1;
   if (on < 0) {
@@ -1432,6 +1445,8 @@ static i32 NewSite(struct Em *e, u64 from) {
 // translated block there, counted by the site
 static void Put(struct Em *e) {  // before a jump to another block or out
   WriteBack(e, e->dirty);
+  if (Regs() & 2) WriteBack(e, e->dirty);
+  StatN(e, JX_OUTST, __builtin_popcount(e->dirty));
 }
 static void Leave(struct Em *e, i32 site) {
   I32(e, site);
@@ -1448,7 +1463,9 @@ static void Exit(struct Em *e, u64 pc) {
   if (e->lz && (need = FlagsAt(e, pc))) EmitFlags(e, need);
   if (t > e->cur) {  // a later block: its wasm block is still open, br lands on its code
     Stat(e, JS_XIN);  // (forward only, so no loop can form without the checks below)
-    Put(e);
+    WriteBack(e, e->dirty);
+    StatN(e, JX_FWDST, __builtin_popcount(e->dirty));
+    if (e->pass2) StatN(e, JX_FWDLD, __builtin_popcount(e->bneed[t] & ~(e->bneed[e->cur] | e->written)));
     if (e->pass2) Reload(e, e->bneed[t] & ~(e->bneed[e->cur] | e->written));  // (it has the rest)
     Br(e, e->loopdepth + 2 * ((int)e->rg->nb - t) - 1);
     return;
@@ -1465,16 +1482,21 @@ static void Exit(struct Em *e, u64 pc) {
     End(e);
     Stat(e, JS_XIN);
     if (t == e->cur && e->selfdepth) {
+      Stat(e, JX_SELF);
       Br(e, e->selfdepth);
       e->dirty = dirty;
       return;
     }
+    Stat(e, JX_BACK);
+    StatN(e, JX_BACKST, __builtin_popcount(dirty));
+    if (e->pass2) StatN(e, JX_BACKLD, __builtin_popcount(e->bneed[t]));
     I32(e, t);
     Set(e, L_K);
     Br(e, e->loopdepth);
     e->dirty = dirty;
     return;
   }
+  Stat(e, JX_STATIC);
   Stat(e, (pc ^ e->pc) & -4096 ? JS_XPAGE : JS_XSAME);
   Leave(e, NewSite(e, 0));
   e->dirty = dirty;
@@ -1509,6 +1531,7 @@ static void ExitTo(struct Em *e, u8 target) {
     AttnCond(e), Op(e, 0x45);
     IfUsual(e, 0x40);
     Stat(e, JS_XIN);
+    Stat(e, JX_DYNIN);
     Get(e, L_D), Op(e, 0xa7), I32(e, 255), Op(e, 0x71), Set(e, L_K);
     Br(e, e->loopdepth);
     End(e), End(e);
@@ -4375,13 +4398,19 @@ static void RegionBody(struct Em *e) {
     End(e);  // from br_table: its registers are loaded here
     e->cur = i;
     e->next = rg->pc[i];
-    if (e->pass2) Reload(e, e->bneed[i]);
+    if (e->pass2) {
+      Stat(e, JX_LAND);
+      StatN(e, JX_LANDLD, __builtin_popcount(e->bneed[i]));
+      Reload(e, e->bneed[i]);
+      if (Regs() & 1) WriteBack(e, e->bneed[i]), Reload(e, e->bneed[i]);
+    }
     End(e);  // from an earlier block of the region: that has loaded them. Code of block i follows
     e->used = e->written = e->need = 0;
     e->loaded = e->pass2 ? e->buse[i] : 0x1ffff;
     e->dirty = 0;
     e->lz = K_NONE;
     e->win[0].base = e->win[1].base = -1;
+    if (e->pass2) StatN(e, JX_INS, rg->start[i + 1] - rg->start[i]);
     b.pc = rg->pc[i], b.ins = rg->ins + rg->start[i], b.n = rg->start[i + 1] - rg->start[i];
     n = Successors(&b, out, &last);
     e->selfdepth = 0;
@@ -4441,11 +4470,23 @@ static void JumpTo(struct Em *e, u8 pc, u8 j) {
   AttnCond(e), Op(e, 0x45);
   IfUsual(e, 0x40);
   Stat(e, JS_CHAIN);
+#ifdef BLINK_JITSTATS
+  Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, mod)), I32(e, bc->nmods), Op(e, 0x46);
+  If(e, 0x40), Stat(e, JX_SAMEMOD), End(e);
+#endif
   GetAt(e, &bc->ek), Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, k));
   Mem(e, 0x36, 2, 0);
   Get(e, L_M);
-  Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot));
-  WB(e->c, 0x12), WUleb(e->c, F_JUMP);  // return_call e.j
+  if ((Regs() & 4) && e->rg) {
+    GetAt(e, &bc->stub), Mem(e, 0x28, 2, 0);
+  } else {
+    Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot));
+  }
+  if (Regs() & 8) {
+    WB(e->c, 0x13), WB(e->c, T_BLOCK), WB(e->c, 0);  // return_call_indirect
+  } else {
+    WB(e->c, 0x12), WUleb(e->c, F_JUMP);  // return_call e.j
+  }
   End(e), End(e), End(e), End(e);
   TakeTick(e);
 }
@@ -4568,8 +4609,9 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
                        unsigned n, const i32 *slot) {
   struct Wbuf mod = {0}, sec = {0}, code = {0}, body = {0};
   static const char kHints[] = "\x19metadata.code.branch_hint";
-  unsigned i, k;
+  unsigned i, k, x = 0;
   int rc;
+  i32 sl[2 * BLINK_JIT_BATCH + 1];
   char name[12];
   // for finding a module that is translated wrong: BLINK_WASMJIT_MAX=N builds the first N modules of the
   // process only (later ones stay interpreted), BLINK_WASMJIT_SKIP=K leaves module K out; -L logs them
@@ -4586,8 +4628,16 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
   if (jmax >= 0 || jskip >= 0) LOGF("jit module %d: %u regions, first %#" PRIx64 " (%u blocks), last %#" PRIx64, k0, n,
        q[0]->head, q[0]->nb, q[n - 1]->head);
   g_nfun = n;
+  ++bc->nmods;
+  for (i = 0; i < n; ++i) q[i]->mod = bc->nmods;
   mod.n = sec.n = code.n = 0;
   WBytes(&mod, kModHead, sizeof(kModHead));
+  if (Regs() & 8) {  // one import more: e.t, the table
+    static const u8 kTab[] = {1, 0x65, 1, 0x74, 1, 0x70, 0, 0};
+    mod.p[mod.n - 0x2f - 1] = 0x2f + sizeof(kTab);
+    mod.p[mod.n - 0x2f] = 8;
+    WBytes(&mod, kTab, sizeof(kTab));
+  }
   WUleb(&sec, n + 3);  // functions, next, the probes
   for (i = 0; i <= n; ++i) WB(&sec, T_BLOCK);
   WB(&sec, T_PROBE), WB(&sec, T_PROBE);
@@ -4603,9 +4653,10 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
     WB(&sec, 7), WBytes(&sec, "__blk_", 6), WB(&sec, "GLT"[i]), WB(&sec, 3), WB(&sec, i);
   }
 #else
-  WUleb(&sec, n);  // exports "0".."n-1"
+  x = (Regs() & 4) && !bc->stub;
+  WUleb(&sec, n + x);  // exports "0".."n-1"
 #endif
-  for (i = 0; i < n; ++i) {
+  for (i = 0; i < n + x; ++i) {
     k = snprintf(name, sizeof(name), "%u", i);
     WUleb(&sec, k);
     WBytes(&sec, name, k);
@@ -4635,7 +4686,9 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
 #ifdef BLINK_JITSTATS
   JitStatFlush(bc);
 #endif
-  rc = WalijitCompile(mod.p, mod.n, n | kSlotList, (int)(uintptr_t)slot);
+  memcpy(sl, slot, n * sizeof(*sl));
+  if (x) sl[n] = bc->stub = WalijitReserve(1);
+  rc = WalijitCompile(mod.p, mod.n, (n + x) | kSlotList, (int)(uintptr_t)sl);
   WFree(&mod), WFree(&sec), WFree(&code), WFree(&body);
   return rc;
 }
@@ -4790,6 +4843,7 @@ static void Enter(struct BlockCache *bc, struct JitRegion *rg, int slot, struct 
     j->slot = slot;
     j->k = i;
     j->rg = rg;
+    j->mod = rg->mod;
   }
 }
 
@@ -5177,6 +5231,7 @@ void ForgetWasmJit(struct Machine *m) {
   unassert(!pthread_mutex_init(&g_wbufs_lock, 0));
   if (!(bc = m->bcache)) return;
   ++bc->gen;
+  bc->stub = 0;
   DropRegions(m, bc);
   memset(bc->slots, 0, sizeof(bc->slots));
   memset(bc->jit, 0, (bc->jmask + 1) * sizeof(*bc->jit));

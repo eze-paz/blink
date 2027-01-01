@@ -117,6 +117,7 @@ struct JitRegion {
   u32 magic;  // kJitRegionLive while allocated
   u32 nb, ndyn, nsites;
   i32 slot;   // function-table slot
+  u32 mod;
   u64 head;   // the block it was made for
   struct JitRegion *next, *prev;  // in BlockCache::regions
   struct JitRegion *old;  // the region it replaces once compiled, or 0
@@ -140,6 +141,7 @@ struct JitEntry {
   u32 k;     // block of the region
   bool queued;
   struct JitRegion *rg;
+  u32 mod;  // (experiment) the module it is in
 };
 
 struct JitTlb {  // read by generated code: keep the layout in step with wasmjit.c
@@ -166,6 +168,8 @@ struct BlockCache {
   void *freed[(BLINK_BLOCK_INSNS * (sizeof(struct FastInsn) + sizeof(struct BlockInsn)) + 63) / 64 + 1];
   u32 evicted;      // blocks that made room for another since the table last grew
 #ifdef BLINK_WASMJIT
+  i32 stub;      // (experiment) slot of a function that only goes on
+  u32 nmods;
   u32 rgen;      // generation the regions were made in
   u32 ek;        // which block of the region about to be called to start at
   struct JitSite *grow;  // set by generated code: this exit has been taken often (JitGrow)
@@ -189,7 +193,7 @@ struct BlockCache {
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
-  u64 st[24];       // see enum JitStat
+  u64 st[48];       // see enum JitStat
   u32 sop[1024];    // interpreted instructions by Mopcode
   u32 sfop[1024];   // handler calls from generated code by Mopcode
 #endif
@@ -212,6 +216,19 @@ enum JitStat {
   JS_MODULES, // modules built
   JS_GROWN,   // ... for a region that grew
   JS_BYTES,   // their size
+  JX_INS,     // guest instructions translated code ran
+  JX_LAND,    // times a region's br_table was gone through (function entries + jumps back)
+  JX_LANDLD,  // registers loaded there
+  JX_BACK,    // jumps back in a region, static
+  JX_BACKLD,  // registers loaded for them
+  JX_BACKST,  // ... and stored before
+  JX_SELF,    // a block's jump to itself
+  JX_DYNIN,   // ret / indirect to a block of the region through the map
+  JX_FWDLD,   // registers loaded before jumps forward
+  JX_FWDST,
+  JX_OUTST,   // registers stored before leaving (incl. jumps back and dynamic ones)
+  JX_SAMEMOD, // region to region, in the same module
+  JX_STATIC,  // region exits with a fixed target
   JS_N
 };
 void JitStatFlush(struct BlockCache *);
