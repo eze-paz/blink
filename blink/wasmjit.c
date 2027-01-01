@@ -61,6 +61,9 @@ __attribute__((import_module("walijit"), import_name("reserve"))) int
 WalijitReserve(int);
 __attribute__((import_module("walijit"), import_name("compile"))) int
 WalijitCompile(const u8 *, u32, int, int);
+// 1: relaxed_madd is there and is the CPU's fused multiply-add; anything else: it isn't (or the host is old)
+__attribute__((import_module("walijit"), import_name("fused"))) int
+WalijitFused(void);
 
 #ifdef BLINK_JITSTATS
 __attribute__((import_module("walijit"), import_name("stat"))) void WalijitStat(int,
@@ -1902,6 +1905,51 @@ static void VConst(struct Em *e, u8 byte) {
   WBytes(e->c, b, 16);
 }
 
+static bool HasFused(void) {
+  static _Atomic(int) has;  // 0: not asked yet
+  int v = atomic_load_explicit(&has, memory_order_relaxed);
+  if (!v) {
+    v = WalijitFused() == 1 ? 1 : -1;
+    atomic_store_explicit(&has, v, memory_order_relaxed);
+  }
+  return v > 0;
+}
+
+// vfmadd, vfmsub, vfnmadd, vfnmsub (132, 213, 231), where the host has the CPU's own. Without, and
+// for a rounding mode of the program's, it is the handler, which computes them in integers.
+static bool VexFma(struct Em *e, unsigned op) {
+  u64 rde = e->rde;
+  unsigned i, h, f, o[3], r = RexrReg(rde), v = Vreg(rde), lo = op & 15, n = Ymm(rde) ? 2 : 1;
+  bool scalar = lo & 1, wide = Rexw(rde);
+  if (lo < 8 || (Rep(rde) | Osz(rde)) != 1 || !HasFused()) return false;
+  f = (op >> 4 & 15) - 9;  // a * b + c; 0: the destination, 1: vvvv, 2: r/m
+  o[0] = f == 0 ? 0 : 1, o[1] = f == 1 ? 0 : 2, o[2] = f == 0 ? 1 : f == 1 ? 2 : 0;
+  if (scalar) n = 1;
+  Guard(e, scalar ? wide ? 8 : 4 : n * 16, false, false, true);
+  for (h = 0; h < n; ++h) {
+    GetM(e);
+    for (i = 0; i < 3; ++i) {
+      if (o[i] != 2) {
+        VexReg(e, o[i] ? v : r, h);
+      } else if (scalar && !IsModrmRegister(rde)) {
+        HostAddr(e, false), VMem(e, wide ? 0x5d : 0x5c, 0);
+      } else {
+        VexRm(e, h);
+      }
+    }
+    if (lo & 2) VOp(e, wide ? 0xed : 0xe1);                   // c is subtracted
+    VOp(e, (wide ? 0x107 : 0x105) + (lo >= 12));              // relaxed_madd, relaxed_nmadd
+    if (scalar) {
+      VMem(e, wide ? 0x5b : 0x5a, kOffXmm(r)), WB(e->c, 0);   // v128.storeN_lane 0
+    } else {
+      VMem(e, 0x0b, kOffHalf(r, h));
+    }
+  }
+  if (n == 1) VexZeroHigh(e, r);
+  GuardElse(e, false);
+  return true;
+}
+
 static bool Vex(struct Em *e, unsigned op) {
   u64 rde = e->rde;
   unsigned r = RexrReg(rde), v = Vreg(rde), x = RexbRm(rde), sel = Rep(rde) | Osz(rde);
@@ -2040,6 +2088,8 @@ static bool Vex(struct Em *e, unsigned op) {
       if (n == 1) VexZeroHigh(e, r);
       GuardElse(e, false);
       return true;
+    case 0x698 ... 0x69F: case 0x6A8 ... 0x6AF: case 0x6B8 ... 0x6BF:
+      return VexFma(e, op);
     case 0x719: case 0x739:  // vextractf128, vextracti128
       if (sel != 1 || n == 1) return false;
       Guard(e, 16, true, false, false);
