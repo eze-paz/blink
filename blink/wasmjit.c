@@ -1138,7 +1138,12 @@ static void EmitLoad(struct Em *e, unsigned lg) {
     FlatHost(e), Mem(e, kLoadOp[lg], 0, g), Set(e, L_PV);
     End(e);
     Get(e, L_PV), I64(e, (i64)Poison(lg)), Op(e, 0x51), IfRare(e, 0x40);
-    FlatSlowLoad(e, lg), Set(e, L_PV);
+    if (f & F_INLINE) {
+      g_flatoff = true, EmitLoad0(e, lg), g_flatoff = false;
+    } else {
+      FlatSlowLoad(e, lg);
+    }
+    Set(e, L_PV);
     End(e);
     Get(e, L_PV);
   } else if (f & F_NOCHK) {
