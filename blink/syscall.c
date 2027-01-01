@@ -1503,7 +1503,9 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
 #ifdef BLINK_WINDOW
   // EXPERIMENT (BLINK_MEMLOW): an address that is only a wish (Go's heap) doesn't keep a map out of the block
   static int low = -1;
-  if (low < 0) low = !!getenv("BLINK_MEMLOW");
+  if (low < 0) low = !getenv("BLINK_MEMLOW") || atoi(getenv("BLINK_MEMLOW"));
+  static int files = -1;  // (BLINK_MEMFILE: libraries stay out of the block, read as they are used)
+  if (files < 0) files = !!getenv("BLINK_MEMFILE");
   if (low && virt >= kWindowSize && !(flags & (MAP_FIXED_LINUX | MAP_FIXED_NOREPLACE_LINUX | MAP_SHARED_LINUX)) &&
       size <= 0x8000000) {
     virt = 0;
@@ -1533,7 +1535,7 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
   }
 #ifdef BLINK_WINDOW
   // generated code reaches the window without a look at the page table: only plain memory goes there
-  if (((flags & MAP_SHARED_LINUX) || (!(prot & 7) && size > 0x8000000) || (prot & 6) == 6 || size > 0x28000000) &&
+  if (((flags & MAP_SHARED_LINUX) || (files && fildes != -1) || (!(prot & 7) && size > 0x8000000) || (prot & 6) == 6 || size > 0x28000000) &&
       (!virt || virt < kWindowSize || !IsFullyUnmapped(m->system, virt, size))) {
     static i64 high = kHighStart;
     static int nout;

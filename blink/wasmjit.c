@@ -850,10 +850,11 @@ static u32 g_permlo = kWindowSize >> 12, g_permhi;
 #define BLINK_MEMDEF 0
 #endif
 static _Thread_local bool g_flatoff;  // translating with today's lookup for now
+static _Thread_local bool g_flatout;  // the access at hand is at a known address, out of the block
 static int Flat(void) {
   static int v = -1;
   if (v < 0) v = getenv("BLINK_MEM") ? atoi(getenv("BLINK_MEM")) : BLINK_MEMDEF;
-  return g_winbase && !g_flatoff ? v : 0;
+  return g_winbase && !g_flatoff && !g_flatout ? v : 0;
 }
 static u64 Poison(unsigned lg) {
   return 0xF7F7F7F7F7F7F7F7ull >> (64 - (8 << lg));
@@ -1340,6 +1341,9 @@ static void EmitEa(struct Em *e, bool seg) {
   Set(e, L_VA);
   UseWindow(e, base);
   e->ebase = base, e->edisp = e->disp;
+#ifdef BLINK_WINDOW
+  g_flatout = IsRipRelative(rde) && !(seg && Sego(rde)) && (u64)(e->next + e->disp) >= kWindowSize;
+#endif
 }
 
 // value of the r/m operand (register or memory), lg 2 or 3, zero-extended
@@ -1781,6 +1785,9 @@ static void EmPush(struct Em *e, u8 val) {
   Set(e, L_VA);
   UseWindow(e, 4);
   e->ebase = 4, e->edisp = -8;
+#ifdef BLINK_WINDOW
+  g_flatout = false;
+#endif
   EmitStore(e, 3, val);
   StoreRegFrom(e, 4, L_VA);
 }
@@ -1790,6 +1797,9 @@ static void EmPop(struct Em *e) {  // -> L_T
   Set(e, L_VA);
   UseWindow(e, 4);
   e->ebase = 4, e->edisp = 0;
+#ifdef BLINK_WINDOW
+  g_flatout = false;
+#endif
   EmitLoad(e, 3);
   Set(e, L_T);
   Get(e, L_VA);
@@ -4664,6 +4674,7 @@ static void RegionBody(struct Em *e) {
       e->next += e->len;
       e->acc = -1, e->ebase = -1;
 #ifdef BLINK_WINDOW
+      g_flatout = false;
       struct Eff fx;
       bool known = (Flat() & F_STK) && Effects(x, &fx);
       if (known && fx.base == 4 && !e->stk && (fx.write || !(Flat() & F_LFREE))) {
