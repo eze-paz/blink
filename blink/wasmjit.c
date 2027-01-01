@@ -248,12 +248,19 @@ struct Em {
   unsigned lzbits;
   u64 lzpc;
   bool legacy;  // VexMore translates an SSE instruction
+  u32 limit;  // JitSite count at which a region grows
   int acc;  // window of the memory access being translated, or -1
   struct {
     int base;      // register, -1 = closed
     unsigned end;  // first instruction (rg->ins) after it
   } win[2];
 };
+
+static int X(int bit) {  // BLINK_X: experiments
+  static int v = -1;
+  if (v < 0) v = getenv("BLINK_X") ? atoi(getenv("BLINK_X")) : 0;
+  return v & bit;
+}
 
 static void Op(struct Em *e, u8 x) {
   WB(e->c, x);
@@ -316,6 +323,10 @@ static void GetM(struct Em *e) {  // m, to read or write its fields
     return;
   }
 #endif
+  if (e->m && X(16)) {  // generated code is this thread's: its Machine is a constant
+    I32(e, (i32)(uintptr_t)e->m);
+    return;
+  }
   Get(e, L_M);
   AddG(e);
 }
@@ -1395,12 +1406,6 @@ static int Knob(int i) {
   return v[i];
 }
 
-static int X(int bit) {  // BLINK_X: experiments
-  static int v = -1;
-  if (v < 0) v = getenv("BLINK_X") ? atoi(getenv("BLINK_X")) : 0;
-  return v & bit;
-}
-
 static u32 JitMapSlot(struct JitRegion *rg, u64 pc) {
   return (pc ^ (pc >> 7)) & (rg->nmap - 1);
 }
@@ -1511,6 +1516,14 @@ static void NestedCall(struct Em *e) {
   IfUsual(e, 0x40);
   GetAt(e, &bc->cdepth), Mem(e, 0x28, 2, 0), WB(e->c, 0x22), WB(e->c, L_DL);
   I32(e, kNest), Op(e, 0x49);
+  if (X(32)) {  // the site the Leave after this will have: at the limit it is taken, and the callee copied in
+    u32 site = e->rg->sites ? (u32)(uintptr_t)(e->rg->sites + e->rg->nsites) : 1;
+    I32(e, 0), I32(e, 0), Mem(e, 0x28, 2, site + offsetof(struct JitSite, count));
+    I32(e, 1), Op(e, 0x6a), WB(e->c, 0x22), WB(e->c, L_W0);
+    Mem(e, 0x36, 2, site + offsetof(struct JitSite, count));
+    Get(e, L_W0), I32(e, (i32)e->limit - 1), Op(e, 0x47);  // (that Leave counts once more)
+    Op(e, 0x71);
+  }
   IfUsual(e, 0x40);
   GetAt(e, &bc->cdepth), Get(e, L_DL), I32(e, 1), Op(e, 0x6a), Mem(e, 0x36, 2, 0);
   GetAt(e, &bc->ek), Get(e, L_H), Mem(e, 0x28, 2, offsetof(struct JitEntry, k)), Mem(e, 0x36, 2, 0);
@@ -4566,6 +4579,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   // an exit taken this often is worth translating the region again with its target
   limit = body.n * Knob(3);
   if (limit < BLINK_GROW_MIN) limit = BLINK_GROW_MIN;
+  e.limit = limit;
   body.n = hints.n = 0;
   e.pass2 = true;
   RegionBody(&e);
