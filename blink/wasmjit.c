@@ -4634,6 +4634,22 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
   JITSTAT(bc, JS_BYTES, mod.n);
 #ifdef BLINK_JITSTATS
   JitStatFlush(bc);
+  if (k0 % 50 == 49) {  // how often the live regions have the same guest code
+    static u8 seen[1 << 20];
+    unsigned nr = 0, nblk = 0, nins = 0, ublk = 0, uins = 0, small = 0;
+    struct JitRegion *r;
+    u32 h;
+    memset(seen, 0, sizeof(seen));
+    for (r = bc->regions; r; r = r->next) {
+      ++nr, nblk += r->nb, nins += r->start[r->nb], small += r->nb < 8;
+      for (i = 0; i < r->nb; ++i) {
+        h = (r->pc[i] * 0x9E3779B97F4A7C15ull) >> 41;
+        if (!(seen[h >> 3] >> (h & 7) & 1)) ++ublk, uins += r->start[i + 1] - r->start[i];
+        seen[h >> 3] |= 1 << (h & 7);
+      }
+    }
+    fprintf(stderr, "dupstat regions %u (under 8 blocks %u) blocks %u insns %u; distinct blocks %u insns %u\n", nr, small, nblk, nins, ublk, uins);
+  }
 #endif
   rc = WalijitCompile(mod.p, mod.n, n | kSlotList, (int)(uintptr_t)slot);
   WFree(&mod), WFree(&sec), WFree(&code), WFree(&body);
