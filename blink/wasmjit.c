@@ -4377,6 +4377,31 @@ static void RegionBody(struct Em *e) {
   End(e);  // out
 }
 
+// on to the translated block at guest address `pc` (a local), by a tail call, if it is live and nothing
+// needs the dispatcher; else falls through. j: an i32 local to use
+static void JumpTo(struct Em *e, u8 pc, u8 j) {
+  struct BlockCache *bc = e->bc;
+  GetAt(e, &bc->jit), Mem(e, 0x28, 2, 0), AddG(e);
+  Get(e, pc), Get(e, pc), I64(e, 13), Op(e, 0x88), Op(e, 0x85);  // shr_u, xor
+  Op(e, 0xa7), GetAt(e, &bc->jmask), Mem(e, 0x28, 2, 0), Op(e, 0x71);
+  I32(e, sizeof(struct JitEntry)), Op(e, 0x6c), Op(e, 0x6a), Set(e, j);
+  Get(e, j), Mem(e, 0x29, 3, offsetof(struct JitEntry, pc)), Get(e, pc), Op(e, 0x51);
+  Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, gen));
+  GetAt(e, &bc->gen), Mem(e, 0x28, 2, 0), Op(e, 0x46), Op(e, 0x71);
+  Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot)), I32(e, 0), Op(e, 0x4a);
+  Op(e, 0x71);  // slot > 0
+  AttnCond(e), Op(e, 0x45), Op(e, 0x71);
+  If(e, 0x40);
+  Stat(e, JS_CHAIN);
+  GetAt(e, &bc->ek), Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, k));
+  Mem(e, 0x36, 2, 0);
+  Get(e, L_M);
+  Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot));
+  WB(e->c, 0x12), WUleb(e->c, F_JUMP);  // return_call e.j
+  End(e);
+  TakeTick(e);
+}
+
 // c: the function; hs: its entry of the branch hint section
 static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct JitRegion *rg,
                             struct Wbuf *c, struct Wbuf *hs) {
@@ -4430,8 +4455,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   GetAt(&e, &bc->grow), Get(&e, L_SITE), Mem(&e, 0x36, 2, 0);
   Op(&e, 0x0f);
   End(&e);
-  Get(&e, L_M);
-  WB(c, 0x12), WUleb(c, F_IMPORTS + g_nfun);
+  JumpTo(&e, L_NIP, L_H);
   End(&e);  // function
   WFree(&body), WFree(&hints);
 }
@@ -4475,25 +4499,7 @@ static void EmitNext(struct BlockCache *bc, struct Wbuf *c) {
   enum { NX_PC = 1, NX_J = 2 };
   WB(c, 2), WB(c, 1), WB(c, 0x7e), WB(c, 1), WB(c, 0x7f);  // locals: i64 pc, i32 j
   GetM(&e), Mem(&e, 0x29, 3, kOffIp), Set(&e, NX_PC);
-  GetAt(&e, &bc->jit), Mem(&e, 0x28, 2, 0), AddG(&e);
-  Get(&e, NX_PC), Get(&e, NX_PC), I64(&e, 13), Op(&e, 0x88), Op(&e, 0x85);  // shr_u, xor
-  Op(&e, 0xa7), GetAt(&e, &bc->jmask), Mem(&e, 0x28, 2, 0), Op(&e, 0x71);
-  I32(&e, sizeof(struct JitEntry)), Op(&e, 0x6c), Op(&e, 0x6a), Set(&e, NX_J);
-  Get(&e, NX_J), Mem(&e, 0x29, 3, offsetof(struct JitEntry, pc)), Get(&e, NX_PC), Op(&e, 0x51);
-  Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, gen));
-  GetAt(&e, &bc->gen), Mem(&e, 0x28, 2, 0), Op(&e, 0x46), Op(&e, 0x71);
-  Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, slot)), I32(&e, 0), Op(&e, 0x4a);
-  Op(&e, 0x71);  // slot > 0
-  AttnCond(&e), Op(&e, 0x45), Op(&e, 0x71);
-  If(&e, 0x40);
-  Stat(&e, JS_CHAIN);
-  GetAt(&e, &bc->ek), Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, k));
-  Mem(&e, 0x36, 2, 0);
-  Get(&e, L_M);
-  Get(&e, NX_J), Mem(&e, 0x28, 2, offsetof(struct JitEntry, slot));
-  WB(c, 0x12), WUleb(c, F_JUMP);  // return_call e.j
-  End(&e);
-  TakeTick(&e);
+  JumpTo(&e, NX_PC, NX_J);
   End(&e);  // function
 }
 // (first byte's address, last byte's) -> host delta of their page, 0 if not in the table
