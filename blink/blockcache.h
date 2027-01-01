@@ -180,6 +180,13 @@ struct BlockCache {
   i32 *freeslots;  // slots of regions dropped since, for new ones
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
+#ifdef BLINK_WINDOW
+  struct JitSpan {  // guest memory in a row that may all be read [0], or written and holds no code [1], [2] = the stack's
+    i64 lo, len;    // less margins
+    i64 rlo, rhi;
+  } span[3], runs[2][8];
+  u32 nruns[2], spank;
+#endif
   struct JitEntry *jit;  // [jmask + 1], zeroed: an entry with slot 0 is not callable
   u32 jmask;
   u32 njit;              // entries in use
