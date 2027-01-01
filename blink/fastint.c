@@ -452,6 +452,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
     ResetTlb(m);
   }
   ip = m->ip;
+  JITSTAT(bc, JS_FRUN, 1);
 
 #define EA()                                                                    \
   do {                                                                          \
@@ -534,6 +535,10 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       *pb = b;
       return e - b->f;
     }
+#ifdef BLINK_JITSTATS
+    ++bc->st[JS_FINS];
+    if (e > b->f) ++bc->spair[e[-1].k << 8 | e->k];
+#endif
     ip += e->len;
     switch (e->k) {
       FORMS(WR, ADD)
@@ -712,6 +717,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       if (*heat + 1u >= hot) return -1;  // the dispatcher counts this run, and queues it
       ++*heat;
     }
+    JITSTAT(bc, JS_FBLK, 1);
     e = b->f, end = e + b->n;
     continue;
   leave:

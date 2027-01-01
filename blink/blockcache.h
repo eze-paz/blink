@@ -192,6 +192,7 @@ struct BlockCache {
   u64 st[24];       // see enum JitStat
   u32 sop[1024];    // interpreted instructions by Mopcode
   u32 sfop[1024];   // handler calls from generated code by Mopcode
+  u32 spair[65536];  // FastRun: kinds one after the other
 #endif
 };
 
@@ -212,6 +213,9 @@ enum JitStat {
   JS_MODULES, // modules built
   JS_GROWN,   // ... for a region that grew
   JS_BYTES,   // their size
+  JS_FINS,    // instructions FastRun ran
+  JS_FBLK,    // blocks it went on to
+  JS_FRUN,    // times it was called
   JS_N
 };
 void JitStatFlush(struct BlockCache *);
