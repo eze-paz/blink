@@ -827,12 +827,18 @@ static bool Effects(const struct XedDecodedInst *x, struct Eff *f) {
 static u32 JitTlbIndex(i64 va) {
   return (u64)va >> 12 & (BLINK_JIT_TLB - 1);
 }
+// no page: a page that has another entry, and neither does the page after it have this one, so that
+// addresses looked up here are never in 0..4095 from it
+static i64 NoTag(u32 i) {
+  return (i64)(i ^ BLINK_JIT_TLB / 2) << 12;
+}
 // JitTlbIndex(va) * 32: where the page's entry is in bc->tlb. The table's address goes into the
 // offset of the loads from it (TlbOff), which costs them nothing.
 static void TlbEntry(struct Em *e, u8 va) {
+  _Static_assert(BLINK_JIT_TLB <= 1 << 20, "the index is in the address's low half");
   Get(e, va);
-  I64(e, 12 - 5), Op(e, 0x88);
   Op(e, 0xa7);  // i32.wrap_i64
+  I32(e, 12 - 5), Op(e, 0x76);
   I32(e, (BLINK_JIT_TLB - 1) * sizeof(struct JitTlb));
   Op(e, 0x71);  // i32.and
   AddG(e);
@@ -844,6 +850,14 @@ static u32 TlbOff(struct Em *e, u32 field) {
 }
 static u32 TagOff(struct Em *e, bool write) {
   return TlbOff(e, write ? offsetof(struct JitTlb, wtag) : offsetof(struct JitTlb, rtag));
+}
+
+// -> i32: the page of entry L_H has all of the size bytes at L_VA
+static void InPage(struct Em *e, u32 size, bool write) {
+  Get(e, L_VA);
+  Get(e, L_H), Mem(e, 0x29, 3, TagOff(e, write));
+  Op(e, 0x7d);                        // i64.sub: how far into the page
+  I64(e, 4096 - size), Op(e, 0x58);  // i64.le_u
 }
 
 // before instruction k of the block (ending at kend): open a window for the accesses through
@@ -880,16 +894,12 @@ static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
   Set(e, L_VA);
   TlbEntry(e, L_VA);
   Set(e, L_H);
-  // the last byte's page against the first byte's entry: a window over two pages never hits
-  Get(e, L_H), Mem(e, 0x29, 3, TagOff(e, wr));
-  Get(e, L_VA), I64(e, hi - lo - 1), Op(e, 0x7c), I64(e, -4096), Op(e, 0x83);
-  Op(e, 0x51);  // i64.eq
-  If(e, 0x7f);
-  Get(e, L_H), Mem(e, 0x28, 2, TlbOff(e, offsetof(struct JitTlb, delta)));
-  Else(e);
-  I32(e, 0);
+  Get(e, L_H), Mem(e, 0x28, 2, TlbOff(e, offsetof(struct JitTlb, delta))), Set(e, L_W0 + w);
+  InPage(e, hi - lo, wr);
+  Op(e, 0x45);  // i32.eqz
+  IfRare(e, 0x40);
+  I32(e, 0), Set(e, L_W0 + w);
   End(e);
-  Set(e, L_W0 + w);
 }
 static void CloseWindows(struct Em *e) {  // at run time: the page table may have changed
   int w;
@@ -917,12 +927,8 @@ static void MemCheck(struct Em *e, u32 size, bool write) {
     return;
   }
   TlbEntry(e, L_VA);
-  WB(e->c, 0x22), WB(e->c, L_H);
-  Mem(e, 0x29, 3, TagOff(e, write));
-  Get(e, L_VA);
-  if (size > 1) I64(e, size - 1), Op(e, 0x7c);
-  I64(e, -4096), Op(e, 0x83);
-  Op(e, 0x51);  // i64.eq: also false when the access crosses into the next page
+  Set(e, L_H);
+  InPage(e, size, write);
 }
 
 static void HostAddr(struct Em *e, bool write) {  // -> i32 host address of VA
@@ -5035,12 +5041,12 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
   t = bc->tlb + JitTlbIndex(page);
 #ifdef BLINK_JITSTATS
   if ((write ? t->wtag : t->rtag) == page) JITSTAT(bc, JS_XCALL, 1);
-  else if (t->rtag != -1 && t->rtag != page) JITSTAT(bc, JS_XLINK, 1);
+  else if (t->rtag != NoTag(JitTlbIndex(page)) && t->rtag != page) JITSTAT(bc, JS_XLINK, 1);
   else JITSTAT(bc, JS_TLB, 1);
 #endif
-  if (t->rtag != page) t->wtag = -1;
+  if (t->rtag != page) t->wtag = NoTag(JitTlbIndex(page));
   t->rtag = page;
-  if (t->delta != (u32)(uintptr_t)h - (u32)page) t->wtag = -1;  // the page has moved
+  if (t->delta != (u32)(uintptr_t)h - (u32)page) t->wtag = NoTag(JitTlbIndex(page));  // the page has moved
   t->delta = (u32)(uintptr_t)h - (u32)page;
   // stores into executable pages keep taking the slow path, so JitCodeWritten sees them
   if (write && (FindPageTableEntry(m, page) & PAGE_XD) &&
@@ -5121,8 +5127,7 @@ __attribute__((export_name("walijit_touch"))) u64 WalijitTouch(struct Machine *m
 void JitResetTlb(struct BlockCache *bc) {
   unsigned i;
   for (i = 0; i < BLINK_JIT_TLB; ++i) {
-    bc->tlb[i].rtag = -1;
-    bc->tlb[i].wtag = -1;
+    bc->tlb[i].rtag = bc->tlb[i].wtag = NoTag(i);
   }
 }
 
