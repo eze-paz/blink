@@ -1500,6 +1500,15 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
       return -1;
     }
   }
+#ifdef BLINK_WINDOW
+  // EXPERIMENT (BLINK_MEMLOW): an address that is only a wish (Go's heap) doesn't keep a map out of the block
+  static int low = -1;
+  if (low < 0) low = !!getenv("BLINK_MEMLOW");
+  if (low && virt >= kWindowSize && !(flags & (MAP_FIXED_LINUX | MAP_FIXED_NOREPLACE_LINUX | MAP_SHARED_LINUX)) &&
+      size <= 0x8000000) {
+    virt = 0;
+  }
+#endif
   newautomap = -1;
   fixedmap = false;
   if (flags & MAP_FIXED_LINUX) {
