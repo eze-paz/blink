@@ -547,7 +547,7 @@ void JitAnnounce(struct Machine *m) {
 // their own code, 4 FastRun calls the handlers
 int Cold(int bit) {
   static int v = -1;
-  if (v < 0) v = getenv("BLINK_COLD") ? atoi(getenv("BLINK_COLD")) : 0;
+  if (v < 0) v = getenv("BLINK_COLD") ? atoi(getenv("BLINK_COLD")) : 5;
   return v & bit;
 }
 // code in this range was unmapped or its protection changed: as if written
