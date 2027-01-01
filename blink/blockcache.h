@@ -168,6 +168,7 @@ struct BlockCache {
   void *freed[(BLINK_BLOCK_INSNS * (sizeof(struct FastInsn) + sizeof(struct BlockInsn)) + 63) / 64 + 1];
   u32 evicted;      // blocks that made room for another since the table last grew
 #ifdef BLINK_WASMJIT
+  i32 enter, ent, hopn;
   i32 stub;      // (experiment) slot of a function that only goes on
   u32 nmods;
   u32 rgen;      // generation the regions were made in
@@ -248,6 +249,7 @@ struct JitEntry *JitEntryFor(struct BlockCache *, u64);
 u16 *JitHeatFor(struct BlockCache *, u64);
 bool NewJitTable(struct BlockCache *);
 int JitHot(void);
+u32 RegP(void);
 void JitQueue(struct Machine *, struct BlockCache *, struct Block *);
 void JitGrow(struct Machine *, struct BlockCache *);
 void FreeWasmJit(struct Machine *);

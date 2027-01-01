@@ -163,31 +163,32 @@ static void WBytes(struct Wbuf *b, const void *s, u32 n) {
 
 // ---- wasm vocabulary ----
 
+enum { kP = 6 };  // (experiment) most registers passed from region to region as parameters
 enum {
   L_M = 0,    // param: struct Machine *
-  L_NIP = 1,  // i64: where to go when leaving
-  L_X = 2,    // i64 operands / result
-  L_Y = 3,
-  L_Z = 4,
-  L_VA = 5,  // i64: guest address
-  L_T = 6,   // i64: scratch
-  L_H = 7,   // i32: JitTlb entry
-  L_K = 8,   // i32: region block to run next
-  L_A = 9,   // i64 scratch for mul/div
-  L_B = 10,
-  L_C = 11,
-  L_D = 12,
-  L_SITE = 13,  // i32: struct JitSite * of the exit taken, 0 = to the dispatcher
-  L_W0 = 14,    // i32: page windows' host deltas, 0 = none
-  L_W1 = 15,
-  L_DL = 16,  // i32: host delta for the access being made
-  L_FX = 17,  // i64: operands and result of the pending flags
-  L_FY = 18,
-  L_FZ = 19,
-  L_F = 20,  // i32: m->flags
-  L_R = 21,  // i64 x 16: the guest's registers
-  L_G = 37,   // i32: where blink.wasm's memory starts (BLINK_JITBLOCK)
-  L_MB = 38,  // i32: m + base
+  L_NIP = kP + 1,  // i64: where to go when leaving
+  L_X = kP + 2,    // i64 operands / result
+  L_Y = kP + 3,
+  L_Z = kP + 4,
+  L_VA = kP + 5,  // i64: guest address
+  L_T = kP + 6,   // i64: scratch
+  L_H = kP + 7,   // i32: JitTlb entry
+  L_K = kP + 8,   // i32: region block to run next
+  L_A = kP + 9,   // i64 scratch for mul/div
+  L_B = kP + 10,
+  L_C = kP + 11,
+  L_D = kP + 12,
+  L_SITE = kP + 13,  // i32: struct JitSite * of the exit taken, 0 = to the dispatcher
+  L_W0 = kP + 14,    // i32: page windows' host deltas, 0 = none
+  L_W1 = kP + 15,
+  L_DL = kP + 16,  // i32: host delta for the access being made
+  L_FX = kP + 17,  // i64: operands and result of the pending flags
+  L_FY = kP + 18,
+  L_FZ = kP + 19,
+  L_F = kP + 20,  // i32: m->flags
+  L_R = kP + 21,  // i64 x 16: the guest's registers
+  L_G = kP + 37,   // i32: where blink.wasm's memory starts (BLINK_JITBLOCK)
+  L_MB = kP + 38,  // i32: m + base
 };
 
 enum {
@@ -195,6 +196,7 @@ enum {
   T_OP = 1,     // (i32 i64 i64 i64 i32) -> (): handler call through walijit_op
   T_LOAD = 2,   // (i32 i64 i32) -> i64
   T_STORE = 3,  // (i32 i64 i32 i64) -> ()
+  T_REGION = 6, // (i32 i64...) -> ()
   T_PROBE = 5,  // (i64 i64) -> i32 (4: (i32 i32) -> ())
 };
 
@@ -431,6 +433,33 @@ static void GetF(struct Em *e) {
 static void SetF(struct Em *e) {
   Set(e, L_F);
   MarkWritten(e, R_FLAGS);
+}
+// BLINK_REGS=bits, experiment: 1 registers loaded where a region is entered take a second trip through
+// memory; 2 registers stored before leaving are stored twice; 4 region to region by way of a function
+// that only looks up again and jumps on; 8 modules import the table (no e.j); 16 a jump back in a region
+// loads only what it has not got. BLINK_REGN=how many extra trips (1).
+static int Regs(void) {
+  static int v = -1;
+  const char *s;
+  if (v < 0) v = (s = getenv("BLINK_REGS")) ? atoi(s) : 0;
+  return v;
+}
+static int RegN(void) {
+  static int v = -1;
+  const char *s;
+  if (v < 0) v = (s = getenv("BLINK_REGN")) ? atoi(s) : 1;
+  return v;
+}
+// BLINK_REGP=mask: these registers live in the region functions' parameters, and in their locals all
+// the time; the Machine has them only when a handler or the slow path is called or the dispatcher is returned to
+u32 RegP(void) {
+  static int v = -1;
+  const char *s;
+  if (v < 0) {
+    v = (s = getenv("BLINK_REGP")) ? strtoul(s, 0, 0) & 0xffff : 0;
+    while (__builtin_popcount(v) > kP) v &= v - 1;
+  }
+  return v;
 }
 static void WriteBack(struct Em *e, u32 mask) {
   unsigned r;
@@ -963,15 +992,6 @@ static const u8 kStoreOp[4] = {0x3c, 0x3d, 0x3e, 0x37};  // i64.store8..i64.stor
 // An x86 host does that for plain accesses; others (ARM) don't, and there the program's aligned
 // accesses are atomic ones, as in the interpreter's Load64/Store64 (which needs no such test).
 // The host is x86 for sure when 0/0 has its sign bit set: only x86 makes that NaN.
-// BLINK_REGS=bits, experiment: 1 registers loaded where a region is entered take a second trip through
-// memory; 2 registers stored before leaving are stored twice; 4 region to region by way of a function
-// that only looks up again and jumps on; 8 modules import the table (no e.j)
-static int Regs(void) {
-  static int v = -1;
-  const char *s;
-  if (v < 0) v = (s = getenv("BLINK_REGS")) ? atoi(s) : 0;
-  return v;
-}
 static bool HostReorders(void) {
   static int on = -1;
   if (on < 0) {
@@ -1444,9 +1464,12 @@ static i32 NewSite(struct Em *e, u64 from) {
 // leave the function with L_NIP as the next ip: to the dispatcher (site 0), or on to the
 // translated block there, counted by the site
 static void Put(struct Em *e) {  // before a jump to another block or out
-  WriteBack(e, e->dirty);
-  if (Regs() & 2) WriteBack(e, e->dirty);
-  StatN(e, JX_OUTST, __builtin_popcount(e->dirty));
+  int i;
+  u32 d = e->dirty & ~RegP();
+  WriteBack(e, d);
+  for (i = 0; (Regs() & 2) && i < RegN(); ++i) WriteBack(e, d);
+  StatN(e, JX_OUTST, __builtin_popcount(d));
+  e->dirty &= RegP();
 }
 static void Leave(struct Em *e, i32 site) {
   I32(e, site);
@@ -1463,16 +1486,16 @@ static void Exit(struct Em *e, u64 pc) {
   if (e->lz && (need = FlagsAt(e, pc))) EmitFlags(e, need);
   if (t > e->cur) {  // a later block: its wasm block is still open, br lands on its code
     Stat(e, JS_XIN);  // (forward only, so no loop can form without the checks below)
-    WriteBack(e, e->dirty);
-    StatN(e, JX_FWDST, __builtin_popcount(e->dirty));
+    WriteBack(e, e->dirty & ~RegP());
+    StatN(e, JX_FWDST, __builtin_popcount(e->dirty & ~RegP()));
     if (e->pass2) StatN(e, JX_FWDLD, __builtin_popcount(e->bneed[t] & ~(e->bneed[e->cur] | e->written)));
-    if (e->pass2) Reload(e, e->bneed[t] & ~(e->bneed[e->cur] | e->written));  // (it has the rest)
+    if (e->pass2) Reload(e, e->bneed[t] & ~(e->bneed[e->cur] | e->written | RegP()));  // (it has the rest)
     Br(e, e->loopdepth + 2 * ((int)e->rg->nb - t) - 1);
     return;
   }
   I64(e, pc), Set(e, L_NIP);
   dirty = e->dirty;
-  if (t != e->cur || !e->selfdepth) Put(e), e->dirty = 0;  // (once, for both ways on)
+  if (t != e->cur || !e->selfdepth) Put(e);  // (once, for both ways on)
   if (t >= 0) {
     AttnCond(e);
     IfRare(e, 0x40);
@@ -1490,6 +1513,10 @@ static void Exit(struct Em *e, u64 pc) {
     Stat(e, JX_BACK);
     StatN(e, JX_BACKST, __builtin_popcount(dirty));
     if (e->pass2) StatN(e, JX_BACKLD, __builtin_popcount(e->bneed[t]));
+    if (Regs() & 16) {
+      if (e->pass2) Reload(e, e->bneed[t] & ~(e->bneed[e->cur] | e->written | RegP()));
+      t += e->rg->nb;
+    }
     I32(e, t);
     Set(e, L_K);
     Br(e, e->loopdepth);
@@ -1506,7 +1533,7 @@ static void Exit(struct Em *e, u64 pc) {
 // seen to go to (rg->dyn, found by the site's counter), else out
 static void ExitTo(struct Em *e, u8 target) {
   unsigned i;
-  Put(e), e->dirty = 0;
+  Put(e);
   for (i = 0; i < e->rg->ndyn; ++i) {
     if (e->rg->dyn[i].from != e->pc) continue;
     Get(e, target);
@@ -4392,22 +4419,24 @@ static void RegionBody(struct Em *e) {
   e->loopdepth = Loop(e);
   for (i = 0; i < 2 * nb; ++i) Block(e);
   Get(e, L_K);
-  WB(e->c, 0x0e), WUleb(e->c, nb - 1);  // br_table to each block's first label, the default the last's
+  WB(e->c, 0x0e), WUleb(e->c, (Regs() & 16 ? 2 : 1) * nb - 1);  // br_table to each block's first label, the default the last's
   for (i = 0; i < nb; ++i) WUleb(e->c, 2 * i);
+  for (i = 0; i < nb && (Regs() & 16); ++i) WUleb(e->c, 2 * i + 1);
   for (i = 0; i < nb; ++i) {
     End(e);  // from br_table: its registers are loaded here
     e->cur = i;
     e->next = rg->pc[i];
     if (e->pass2) {
       Stat(e, JX_LAND);
-      StatN(e, JX_LANDLD, __builtin_popcount(e->bneed[i]));
-      Reload(e, e->bneed[i]);
-      if (Regs() & 1) WriteBack(e, e->bneed[i]), Reload(e, e->bneed[i]);
+      n = e->bneed[i] & ~RegP();
+      StatN(e, JX_LANDLD, __builtin_popcount(n));
+      Reload(e, n);
+      for (k = 0; (Regs() & 1) && k < (unsigned)RegN(); ++k) WriteBack(e, n), Reload(e, n);
     }
     End(e);  // from an earlier block of the region: that has loaded them. Code of block i follows
     e->used = e->written = e->need = 0;
-    e->loaded = e->pass2 ? e->buse[i] : 0x1ffff;
-    e->dirty = 0;
+    e->loaded = e->pass2 ? e->buse[i] | RegP() : 0x1ffff;
+    e->dirty = RegP();
     e->lz = K_NONE;
     e->win[0].base = e->win[1].base = -1;
     if (e->pass2) StatN(e, JX_INS, rg->start[i + 1] - rg->start[i]);
@@ -4417,7 +4446,7 @@ static void RegionBody(struct Em *e) {
     for (k = 0; k < n; ++k) {
       if (out[k] == b.pc && !e->selfdepth) e->selfdepth = Loop(e);
     }
-    if (e->selfdepth) e->dirty = e->pass2 ? e->bset[i] : 0x1ffff;
+    if (e->selfdepth) e->dirty = e->pass2 ? e->bset[i] | RegP() : 0x1ffff;
     e->basedepth = e->depth;
     ends = false;
     for (k = rg->start[i]; k < rg->start[i + 1] && !ends; ++k) {
@@ -4453,6 +4482,17 @@ static void RegionBody(struct Em *e) {
 
 // on to the translated block at guest address `pc` (a local), by a tail call, if it is live and nothing
 // needs the dispatcher; else falls through. j: an i32 local to use
+static void PushP(struct Em *e) {  // the parameters after m
+  unsigned r;
+  for (r = 0; r < 16; ++r) {
+    if (!(RegP() >> r & 1)) continue;
+    if (e->rg) {
+      Get(e, L_R + r);
+    } else {
+      GetM(e), Mem(e, 0x29, 3, kOffRegs + 8 * r);
+    }
+  }
+}
 static void JumpTo(struct Em *e, u8 pc, u8 j) {
   struct BlockCache *bc = e->bc;
   GetAt(e, &bc->jit), Mem(e, 0x28, 2, 0), AddG(e);
@@ -4477,13 +4517,25 @@ static void JumpTo(struct Em *e, u8 pc, u8 j) {
   GetAt(e, &bc->ek), Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, k));
   Mem(e, 0x36, 2, 0);
   Get(e, L_M);
-  if ((Regs() & 4) && e->rg) {
-    GetAt(e, &bc->stub), Mem(e, 0x28, 2, 0);
+  PushP(e);
+  if (Regs() & 4) {  // through the stub, RegN() times
+    if (e->rg) {
+      GetAt(e, &bc->hopn), I32(e, RegN() - 1), Mem(e, 0x36, 2, 0);
+      GetAt(e, &bc->stub), Mem(e, 0x28, 2, 0);
+    } else {
+      GetAt(e, &bc->hopn), Mem(e, 0x28, 2, 0);
+      If(e, 0x7f);
+      GetAt(e, &bc->hopn), GetAt(e, &bc->hopn), Mem(e, 0x28, 2, 0), I32(e, 1), Op(e, 0x6b), Mem(e, 0x36, 2, 0);
+      GetAt(e, &bc->stub), Mem(e, 0x28, 2, 0);
+      Else(e);
+      Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot));
+      End(e);
+    }
   } else {
     Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot));
   }
-  if (Regs() & 8) {
-    WB(e->c, 0x13), WB(e->c, T_BLOCK), WB(e->c, 0);  // return_call_indirect
+  if (Regs() & 8 || RegP()) {
+    WB(e->c, 0x13), WB(e->c, RegP() ? T_REGION : T_BLOCK), WB(e->c, 0);  // return_call_indirect
   } else {
     WB(e->c, 0x12), WUleb(e->c, F_JUMP);  // return_call e.j
   }
@@ -4512,7 +4564,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   RegionBody(&e);
   e.c = c;
   WB(c, 8);                 // locals
-  WB(c, 6), WB(c, 0x7e);    // next ip, x y z va t
+  WB(c, 6 + kP - __builtin_popcount(RegP())), WB(c, 0x7e);    // next ip, x y z va t
   WB(c, 2), WB(c, 0x7f);    // h k
   WB(c, 4), WB(c, 0x7e);    // a b c d
   WB(c, 4), WB(c, 0x7f);    // site, windows, delta
@@ -4521,6 +4573,9 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   WB(c, 16), WB(c, 0x7e);   // registers
   WB(c, 2), WB(c, 0x7f);    // base, m + base
   Rebase(&e);
+  for (i = at = 0; i < 16; ++i) {
+    if (RegP() >> i & 1) Get(&e, 1 + at++), Set(&e, L_R + i);
+  }
   GetAt(&e, &bc->ek), Mem(&e, 0x28, 2, 0), Set(&e, L_K);
   WUleb(hs, hints.n / 5);
   for (i = 0; i < hints.n; i += 5) {
@@ -4530,7 +4585,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   WBytes(c, body.p, body.n);
   GetM(&e), Get(&e, L_NIP), Mem(&e, 0x37, 3, kOffIp);
   Get(&e, L_SITE), Op(&e, 0x45);
-  If(&e, 0x40), Op(&e, 0x0f), End(&e);
+  If(&e, 0x40), WriteBack(&e, RegP()), Op(&e, 0x0f), End(&e);
   // if (++site->count == limit) bc->grow = site; else return_call next(m)
   Get(&e, L_SITE), AddG(&e);
   Get(&e, L_SITE), AddG(&e), Mem(&e, 0x28, 2, offsetof(struct JitSite, count)), I32(&e, 1), Op(&e, 0x6a);
@@ -4539,9 +4594,11 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   Get(&e, L_H), I32(&e, (i32)limit), Op(&e, 0x46);
   If(&e, 0x40);
   GetAt(&e, &bc->grow), Get(&e, L_SITE), Mem(&e, 0x36, 2, 0);
+  WriteBack(&e, RegP());
   Op(&e, 0x0f);
   End(&e);
   JumpTo(&e, L_NIP, L_H);
+  WriteBack(&e, RegP());
   End(&e);  // function
   WFree(&body), WFree(&hints);
 }
@@ -4588,6 +4645,16 @@ static void EmitNext(struct BlockCache *bc, struct Wbuf *c) {
   JumpTo(&e, NX_PC, NX_J);
   End(&e);  // function
 }
+// (m): the region in slot bc->ent, its parameters from the Machine
+static void EmitEnter(struct BlockCache *bc, struct Wbuf *c) {
+  struct Em e = {c, 0, 0, bc};
+  WB(c, 0);  // locals
+  Get(&e, L_M);
+  PushP(&e);
+  GetAt(&e, &bc->ent), Mem(&e, 0x28, 2, 0);
+  WB(c, 0x13), WB(c, T_REGION), WB(c, 0);
+  End(&e);
+}
 // (first byte's address, last byte's) -> host delta of their page, 0 if not in the table
 static void EmitProbe(struct BlockCache *bc, struct Wbuf *c, bool write) {
   struct Em e = {c, 0, 0, bc};
@@ -4632,15 +4699,26 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
   for (i = 0; i < n; ++i) q[i]->mod = bc->nmods;
   mod.n = sec.n = code.n = 0;
   WBytes(&mod, kModHead, sizeof(kModHead));
-  if (Regs() & 8) {  // one import more: e.t, the table
+  if (RegP()) {  // one type more
+    u8 im[0x31];
+    memcpy(im, mod.p + mod.n - 0x31, 0x31);
+    mod.n -= 0x31;
+    mod.p[9] += 3 + __builtin_popcount(RegP()) + 1, ++mod.p[10];
+    WB(&mod, 0x60), WB(&mod, 1 + __builtin_popcount(RegP())), WB(&mod, 0x7f);
+    for (i = 0; i < (unsigned)__builtin_popcount(RegP()); ++i) WB(&mod, 0x7e);
+    WB(&mod, 0);
+    WBytes(&mod, im, 0x31);
+  }
+  if (Regs() & 8 || RegP()) {  // one import more: e.t, the table
     static const u8 kTab[] = {1, 0x65, 1, 0x74, 1, 0x70, 0, 0};
     mod.p[mod.n - 0x2f - 1] = 0x2f + sizeof(kTab);
     mod.p[mod.n - 0x2f] = 8;
     WBytes(&mod, kTab, sizeof(kTab));
   }
-  WUleb(&sec, n + 3);  // functions, next, the probes
-  for (i = 0; i <= n; ++i) WB(&sec, T_BLOCK);
-  WB(&sec, T_PROBE), WB(&sec, T_PROBE);
+  WUleb(&sec, n + 3 + !!RegP());  // functions, next, the probes
+  for (i = 0; i < n; ++i) WB(&sec, RegP() ? T_REGION : T_BLOCK);
+  WB(&sec, T_BLOCK), WB(&sec, T_PROBE), WB(&sec, T_PROBE);
+  if (RegP()) WB(&sec, T_BLOCK);
   Section(&mod, 3, &sec);
 #ifdef BLINK_JITBLOCK
   WB(&sec, 3);  // globals the host sets: base, size, table slot of its loop check (these two unused)
@@ -4653,7 +4731,7 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
     WB(&sec, 7), WBytes(&sec, "__blk_", 6), WB(&sec, "GLT"[i]), WB(&sec, 3), WB(&sec, i);
   }
 #else
-  x = (Regs() & 4) && !bc->stub;
+  x = RegP() ? !bc->enter : (Regs() & 4) && !bc->stub;
   WUleb(&sec, n + x);  // exports "0".."n-1"
 #endif
   for (i = 0; i < n + x; ++i) {
@@ -4661,18 +4739,20 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
     WUleb(&sec, k);
     WBytes(&sec, name, k);
     WB(&sec, 0);
-    WUleb(&sec, F_IMPORTS + i);
+    WUleb(&sec, F_IMPORTS + (i == n && RegP() ? n + 3 : i));
   }
   Section(&mod, 7, &sec);
   WBytes(&sec, kHints, sizeof(kHints) - 1), WUleb(&sec, n);
-  WUleb(&code, n + 3);
-  for (i = 0; i < n + 3; ++i) {
+  WUleb(&code, n + 3 + !!RegP());
+  for (i = 0; i < n + 3 + !!RegP(); ++i) {
     body.n = 0;
     if (i < n) {
       WUleb(&sec, F_IMPORTS + i);
       TranslateRegion(m, bc, q[i], &body, &sec);
     } else if (i == n) {
       EmitNext(bc, &body);
+    } else if (i == n + 3) {
+      EmitEnter(bc, &body);
     } else {
       EmitProbe(bc, &body, i == n + 2);
     }
@@ -4687,7 +4767,7 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
   JitStatFlush(bc);
 #endif
   memcpy(sl, slot, n * sizeof(*sl));
-  if (x) sl[n] = bc->stub = WalijitReserve(1);
+  if (x) sl[n] = *(RegP() ? &bc->enter : &bc->stub) = WalijitReserve(1);
   rc = WalijitCompile(mod.p, mod.n, (n + x) | kSlotList, (int)(uintptr_t)sl);
   WFree(&mod), WFree(&sec), WFree(&code), WFree(&body);
   return rc;
@@ -5231,7 +5311,7 @@ void ForgetWasmJit(struct Machine *m) {
   unassert(!pthread_mutex_init(&g_wbufs_lock, 0));
   if (!(bc = m->bcache)) return;
   ++bc->gen;
-  bc->stub = 0;
+  bc->stub = bc->enter = 0;
   DropRegions(m, bc);
   memset(bc->slots, 0, sizeof(bc->slots));
   memset(bc->jit, 0, (bc->jmask + 1) * sizeof(*bc->jit));
