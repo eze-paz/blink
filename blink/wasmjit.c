@@ -244,6 +244,7 @@ struct Em {
   bool pass2;
   u32 need;  // bneed of the current block so far
   u32 *bneed, *buse, *bset;
+  bool *btls;  // does it end in a call of __tls_get_addr that is done here? (both passes must agree)
   int lz;              // pending flags: K_NONE or how L_FX, L_FY, L_FZ were made
   unsigned lzbits;
   u64 lzpc;
@@ -3451,6 +3452,8 @@ static void TlsCall(struct Em *e, u64 target) {
   for (i = 0; i < sizeof(kCode); ++i) {
     if ((i < 12 || i > 15) && p[i] != kCode[i]) return;
   }
+  if (e->pass2 && !e->btls[e->cur]) return;  // (the plt's slot has just been filled in)
+  e->btls[e->cur] = true;
   gen += 16 + (i64)(i32)Read32(p + 12);
 #define AT(x) (x), Set(e, L_VA), UseWindow(e, -1), EmitLoad(e, 3)
   LoadReg(e, 0), Op(e, 0x1a), LoadReg(e, 2), Op(e, 0x1a), LoadReg(e, 4), Op(e, 0x1a);
@@ -4511,7 +4514,8 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   struct Wbuf body = {0}, hints = {0};
   struct Em e = {&body, &hints, m, bc};
   u32 limit, i, at, need[BLINK_REGION], use[BLINK_REGION], set[BLINK_REGION];
-  e.bneed = need, e.buse = use, e.bset = set;
+  bool tls[BLINK_REGION] = {0};
+  e.bneed = need, e.buse = use, e.bset = set, e.btls = tls;
   e.rg = rg;
   free(rg->sites), rg->sites = 0;
   body.n = 0;
