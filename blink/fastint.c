@@ -465,7 +465,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
 #define LOAD(dst, lg)                                                           \
   do {                                                                          \
     t = Tlb(bc, va);                                                            \
-    if (LIKELY((u64)t->rtag == ((va + (1u << (lg)) - 1) & -4096))) {            \
+    if (LIKELY(JitInPage(t->rtag, va, 1u << (lg)))) {            \
       dst = HostLoad((u8 *)(uintptr_t)((u32)va + t->delta), lg, order);         \
     } else {                                                                    \
       dst = LoadMiss(m, e, ip, va, lg);                                         \
@@ -475,7 +475,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
 #define STORE(lg, v, after)                                                     \
   do {                                                                          \
     t = Tlb(bc, va);                                                            \
-    if (LIKELY((u64)t->wtag == ((va + (1u << (lg)) - 1) & -4096))) {            \
+    if (LIKELY(JitInPage(t->wtag, va, 1u << (lg)))) {            \
       HostStore((u8 *)(uintptr_t)((u32)va + t->delta), lg, order, v);           \
       after;                                                                    \
     } else {                                                                    \
@@ -652,7 +652,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
         a64 *d = (a64 *)m->xmm[e->r];
         EA();
         t = Tlb(bc, va);
-        if (UNLIKELY((u64)t->rtag != ((va + 15) & -4096)) || (e->k == K_X_LDA && (va & 15))) goto miss_r;
+        if (UNLIKELY(!JitInPage(t->rtag, va, 16)) || (e->k == K_X_LDA && (va & 15))) goto miss_r;
         memcpy(&x, (u8 *)(uintptr_t)((u32)va + t->delta), 8);
         memcpy(&y, (u8 *)(uintptr_t)((u32)va + t->delta) + 8, 8);
         d[0] = x, d[1] = y;
@@ -663,7 +663,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
         a64 *s = (a64 *)m->xmm[e->r];
         EA();
         t = Tlb(bc, va);
-        if (UNLIKELY((u64)t->wtag != ((va + 15) & -4096)) || (e->k == K_X_STA && (va & 15))) goto miss_w;
+        if (UNLIKELY(!JitInPage(t->wtag, va, 16)) || (e->k == K_X_STA && (va & 15))) goto miss_w;
         x = s[0], y = s[1];
         memcpy((u8 *)(uintptr_t)((u32)va + t->delta), &x, 8);
         memcpy((u8 *)(uintptr_t)((u32)va + t->delta) + 8, &y, 8);

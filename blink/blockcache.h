@@ -143,10 +143,13 @@ struct JitEntry {
 };
 
 struct JitTlb {  // read by generated code: keep the layout in step with wasmjit.c
-  _Alignas(32) i64 rtag;  // guest page known readable, or -1
-  i64 wtag;               // the same page if known writable, or -1
+  _Alignas(32) i64 rtag;  // guest page known readable, less 1, or NoTag
+  i64 wtag;               // the same page if known writable, or NoTag
   u32 delta;              // host address - guest address in it
 };
+// the n bytes at va are in the page of this tag: 0..4096-n from its start, in one subtraction and one
+// unsigned compare
+#define JitInPage(tag, va, n) ((u64)(tag) - (u64)(va) >= (u64)(i64)((i64)(n) - 4097))
 
 struct BlockCache {
   u32 gen;  // first member: ResetInstructionCache bumps it
