@@ -984,6 +984,17 @@ static void AtomicMem(struct Em *e, u8 op, unsigned lg) {
 }
 
 static void FlagsForFault(struct Em *);
+static int C(int);
+static void SyncForMiss(struct Em *e) {
+  // UNSAFE, only to measure what this code costs: 512 a fault doesn't know its instruction, 1024 nor its registers
+  if (C(1024)) return;
+  FlagsForFault(e);
+  if (C(512)) {
+    WriteBack(e, e->dirty);
+  } else {
+    SyncForCall(e);
+  }
+}
 
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
   MemCheck(e, 1u << lg, false);
@@ -1003,8 +1014,7 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
     End(e);
   }
   Else(e);
-  FlagsForFault(e);
-  SyncForCall(e);
+  SyncForMiss(e);
   Get(e, L_M);
   Get(e, L_VA);
   I32(e, lg);
@@ -1031,8 +1041,7 @@ static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
     End(e);
   }
   Else(e);
-  FlagsForFault(e);
-  SyncForCall(e);
+  SyncForMiss(e);
   Get(e, L_M);
   Get(e, L_VA);
   I32(e, lg);
