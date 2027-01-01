@@ -5332,6 +5332,7 @@ i64 AotSkew(void) {
 }
 
 static struct SrcBlock g_atmp[BLINK_REGION];
+static u64 AotAt(struct AotRec *, u64);
 
 static void AotFlush(struct Machine *m, struct BlockCache *bc, struct JitRegion **q, struct AotRec **r,
                      unsigned n) {
