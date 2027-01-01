@@ -356,6 +356,7 @@ static void If(struct Em *e, u8 blocktype) {
 // sake of the call on its slow path.
 static void Hint(struct Em *e, bool likely) {  // for the if that comes next
   u32 at = e->c->n;
+  if (!e->hints) return;  // (next, the probes)
   WBytes(e->hints, &at, sizeof(at));
   WB(e->hints, likely);
 }
@@ -1349,11 +1350,9 @@ static void EmitCond(struct Em *e, unsigned cc) {
 // ---- instructions ----
 
 // a 66 prefix beside rex.w means nothing: compilers pad thread-local variable accesses in shared
-// libraries with them (data16 lea; data16 data16 rex.W call __tls_get_addr). Experiment: BLINK_D16=0 is off
+// libraries with them (data16 lea; data16 data16 rex.W call __tls_get_addr)
 bool Wide66(u64 rde) {
-  static int on = -1;
-  if (on < 0) on = !getenv("BLINK_D16") || atoi(getenv("BLINK_D16"));
-  return on && Osz(rde) && Rexw(rde);
+  return Osz(rde) && Rexw(rde);
 }
 static bool IsPlain(u64 rde) {  // 64-bit mode, 32/64-bit operands, no prefixes we skip
   return Mode(rde) == XED_MODE_LONG && Eamode(rde) == XED_MODE_LONG &&
@@ -3426,8 +3425,10 @@ static bool OpAllowed(unsigned op) {
   return ok[op & 1023];
 }
 
-// Experiment (BLINK_TLSCALL=0: off): a call to glibc's __tls_get_addr, known by its code, done here: what its
-// fast path does, or else the call. got: the plt's slot, which must still hold fn
+// A call through the plt to glibc's __tls_get_addr, known by its code: what its fast path does, done here,
+// and the call when that one would be slow, or the plt's slot (got) no longer holds it (fn).
+//   mov %fs:8,%rdx; mov generation(%rip),%rax; cmp %rax,(%rdx); jne slow; mov (%rdi),%rax; shl $4,%rax
+//   mov (%rdx,%rax),%rax; cmp $-1,%rax; je slow; add 8(%rdi),%rax; ret
 static const u8 *CodeAt(struct Em *e, u64 va, unsigned n) {
   return (va & 4095) + n <= 4096 ? SpyAddress(e->m, va) : 0;
 }
@@ -3435,12 +3436,10 @@ static void TlsCall(struct Em *e, u64 target) {
   static const u8 kCode[] = {0x64, 0x48, 0x8b, 0x14, 0x25, 8,    0,    0,    0,    0x48, 0x8b, 0x05, 0,    0, 0,
                              0,    0x48, 0x39, 0x02, 0x75, 0x16, 0x48, 0x8b, 0x07, 0x48, 0xc1, 0xe0, 0x04, 0x48, 0x8b,
                              0x04, 0x02, 0x48, 0x83, 0xf8, 0xff, 0x74, 0x05, 0x48, 0x03, 0x47, 0x08, 0xc3};
-  static int on = -1;
   const u8 *p;
   u64 got, fn, gen;
   unsigned i;
-  if (on < 0) on = !getenv("BLINK_TLSCALL") || atoi(getenv("BLINK_TLSCALL"));
-  if (!on || !(p = CodeAt(e, target, 10))) return;
+  if (!(p = CodeAt(e, target, 10))) return;
   if (Read32(p) == 0xfa1e0ff3) p += 4, target += 4;  // endbr64
   if (p[0] != 0xff || p[1] != 0x25) return;
   got = target + 6 + (i64)(i32)Read32(p + 2);
@@ -4437,9 +4436,6 @@ static void RegionBody(struct Em *e) {
     e->loaded = e->pass2 ? e->buse[i] : 0x1ffff;
     e->dirty = 0;
     e->lz = K_NONE;
-#ifdef BLINK_GPROF
-    GetAt(e, &e->bc->curpc), I64(e, rg->pc[i]), Mem(e, 0x37, 3, 0);
-#endif
     e->win[0].base = e->win[1].base = -1;
     b.pc = rg->pc[i], b.ins = rg->ins + rg->start[i], b.n = rg->start[i + 1] - rg->start[i];
     n = Successors(&b, out, &last);

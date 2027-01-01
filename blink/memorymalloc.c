@@ -2614,6 +2614,7 @@ MemoryDisappeared:
   // care about is not crashing. therefore it should not be
   // too concerning that this failure could occur after the
   // address space has been mutated.
+  if (!hostonly) InvalidateSystem(s, true, true);
   if (HasLinearMapping()) {
     free(ranges.p);
   }

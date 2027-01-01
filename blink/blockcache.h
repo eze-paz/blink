@@ -187,9 +187,6 @@ struct BlockCache {
   struct JitRegion *grown[BLINK_JIT_BATCH];  // made anew by JitGrow, not compiled yet
   u16 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitHeatFor)
 #endif
-#ifdef BLINK_GPROF
-  u64 curpc;  // guest pc of the block being run, for a sampler outside; bit 63: interpreted, 62: decoding, 61: translating
-#endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
   u64 st[24];       // see enum JitStat
@@ -198,11 +195,6 @@ struct BlockCache {
 #endif
 };
 
-#ifdef BLINK_GPROF
-#define CURPC(bc, v) (*(volatile u64 *)&(bc)->curpc = (v))
-#else
-#define CURPC(bc, v) ((void)0)
-#endif
 #ifdef BLINK_JITSTATS
 enum JitStat {
   JS_DISPATCH, JS_JITRUN, JS_BLOCKRUN, JS_INSNS, JS_ICACHE, JS_TLB, JS_BUILD,
@@ -234,7 +226,6 @@ static inline struct Block *BlockSlot(struct BlockCache *bc, u64 pc) {
 void FreeBlockCache(struct Machine *);
 
 #ifdef BLINK_WASMJIT
-bool Wide66(u64);
 extern bool g_jitoff;
 struct JitEntry *JitEntryFor(struct BlockCache *, u64);
 u16 *JitHeatFor(struct BlockCache *, u64);
@@ -253,6 +244,7 @@ void JitCodeChanged(struct Machine *, struct BlockCache *, bool);
 void JitArmCode(struct BlockCache *, u64, unsigned);
 void JitAnnounce(struct Machine *);
 bool JitHostReorders(void);
+bool Wide66(u64);
 u64 JitLoad(struct Machine *, i64, u32);
 void JitStore(struct Machine *, i64, u32, u64);
 u64 WalijitTouch(struct Machine *, i64, u32);

@@ -82,6 +82,10 @@ int LoadInstruction2(struct Machine *m, u64 pc) {
     // (resetall stays set for the dispatcher)
     if (atomic_load(&m->opcache->resetall)) ResetOpcodes(m);
   }
+  if (atomic_load_explicit(&m->invalidated, memory_order_acquire)) {  // the page at codehost may be gone
+    atomic_exchange(&m->invalidated, false);
+    ResetTlb(m);
+  }
   key = pc & (ARRAYLEN(m->opcache->icache) - 1);
   m->xedd = (struct XedDecodedInst *)m->opcache->icache[key];
   if ((pc & 4095) + 15 <= 4096) {

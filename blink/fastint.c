@@ -531,6 +531,27 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
     if (UNLIKELY(e == end)) goto next_block;
     if (e->k == K_SLOW) {
       m->ip = ip;
+      if (e->r) {  // its handler is called here, as BlockDispatch does
+        const struct BlockInsn *s = b->s + e->cc;
+        u64 rde, disp, uimm0, next;
+        m->xedd = (struct XedDecodedInst *)s->xedd;
+        rde = m->xedd->op.rde;
+        disp = m->xedd->op.disp;
+        uimm0 = m->xedd->op.uimm0;
+        m->oplen = Oplength(rde);
+        next = m->ip += Oplength(rde);
+        s->op(A);
+        if (m->stashaddr) CommitStash(m);
+        m->oplen = 0;
+        ip = m->ip;
+        if (UNLIKELY(atomic_load_explicit(&m->attention, memory_order_acquire) ||
+                     atomic_load_explicit(&m->codestale, memory_order_acquire) ||
+                     atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
+          return -1;
+        }
+        if (ip != next) goto next_block;
+        NEXT;
+      }
       *pb = b;
       return e - b->f;
     }
@@ -701,7 +722,6 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
                  bc->epoch != atomic_load_explicit(&g_jitepoch, memory_order_relaxed))) {
       return -1;
     }
-    CURPC(bc, ip | 1ull << 63);
     b = BlockSlot(bc, ip);
     if (b->pc != ip || b->gen != bc->gen) return -2;
     if (b->jit) {  // queued once: translated by now?

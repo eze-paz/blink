@@ -2265,6 +2265,8 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   for (ns = i = 0; i < n; ++i) {
 #ifdef BLINK_WASMJIT
     FastClassify((const struct XedDecodedInst *)t[i].xedd, f + i);
+    // FastRun may call its handler (not a system call's: fork unwinds through BlockDispatch)
+    if (!f[i].k) f[i].r = ClassifyOp(((struct XedDecodedInst *)t[i].xedd)->op.rde) != kOpPrecious;
 #else
     memset(f + i, 0, sizeof(*f));
 #endif
@@ -2312,9 +2314,6 @@ bool JitDecodeBlock(struct Machine *m, struct SrcBlock *b, u64 pc, bool spec) {
 }
 #endif
 
-#ifdef BLINK_GPROF
-__attribute__((import_module("walijit"), import_name("stat"))) void WalijitStat(int, i64);
-#endif
 static dontinline void BlockDispatch(P) {
   u64 pc, next;
   unsigned i;
@@ -2337,9 +2336,6 @@ static dontinline void BlockDispatch(P) {
       return;
     }
 #ifdef BLINK_WASMJIT
-#ifdef BLINK_GPROF
-    WalijitStat(9999, (i64)(uintptr_t)&bc->curpc);
-#endif
     JitResetTlb(bc);
     bc->epoch = atomic_load_explicit(&g_jitepoch, memory_order_acquire);
     if (!NewJitTable(bc)) {
@@ -2396,10 +2392,7 @@ again:
       JITSTAT(bc, JS_JITRUN, 1);
       bc->ek = j->k;
       ((void (*)(struct Machine *))(uintptr_t)j->slot)(m);
-      if (bc->grow) {
-        CURPC(bc, GetPc(m) | 5ull << 61);
-        JitGrow(m, bc);
-      }
+      if (bc->grow) JitGrow(m, bc);
       if (atomic_load_explicit(&m->attention, memory_order_acquire) ||
           atomic_load_explicit(&m->codestale, memory_order_acquire)) {
         return;
@@ -2413,10 +2406,8 @@ again:
     }
   }
 #endif
-  CURPC(bc, pc | 1ull << 63);
   b = BlockSlot(bc, pc);
   if (b->pc != pc || b->gen != bc->gen) {
-    CURPC(bc, pc | 3ull << 62);
     if (b->n && b->pc != (u64)-1 && b->gen == bc->gen && bc->bmask + 1 < BLINK_BLOCKS &&
         ++bc->evicted > (bc->bmask + 1) / 4 && GrowBlocks(m, bc)) {
       b = BlockSlot(bc, pc);
@@ -2426,14 +2417,12 @@ again:
       JitlessDispatch(A);  // fault or page-crossing instruction: the slow path
       return;
     }
-    CURPC(bc, pc | 1ull << 63);
   }
 #ifdef BLINK_WASMJIT
   // hotness is counted by pc, not in the block (block slots get rebuilt too often
   // for a block to reach the threshold)
   if (b->jit >= 0 && ++*JitHeatFor(bc, pc) >= JitHot()) {
     *JitHeatFor(bc, pc) = 0;
-    CURPC(bc, pc | 5ull << 61);
     if (g_jitoff) {
       b->jit = -1;
     } else if (j->pc == pc && j->queued && j->gen == bc->gen) {
@@ -2441,7 +2430,6 @@ again:
     } else {
       JitQueue(m, bc, b);
     }
-    CURPC(bc, pc | 1ull << 63);
   }
 #endif
   JITSTAT(bc, JS_BLOCKRUN, 1);
