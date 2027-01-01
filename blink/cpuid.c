@@ -17,6 +17,8 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/assert.h"
+#include <stdlib.h>
+
 #include "blink/endian.h"
 #include "blink/machine.h"
 
@@ -132,6 +134,11 @@ void OpCpuid(P) {
       // Family 6, model 0x2c (Westmere, the first with SSE4.2 and PCLMULQDQ). OpenCV takes no
       // feature bit from a family below 6: it aborted with "SSE2 - NOT AVAILABLE".
       ax = 0x000206c2;
+      {
+        static int model = -1;  // experiment: BLINK_CPU=1 says Haswell (AVX2, FMA, BMI: what the bits below say)
+        if (model < 0) model = getenv("BLINK_CPU") ? 0x000306c3 : 0x000206c2;
+        ax = model;
+      }
       bx = 1 << 16 | 8 << 8;  // one logical cpu per package; clflush line: 8 * 8 bytes
       cx |= 1 << 0;    // sse3
       cx |= 1 << 1;    // pclmulqdq
