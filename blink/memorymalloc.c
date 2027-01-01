@@ -123,6 +123,11 @@ static u8 g_zeros[4096];
 static void WindowHide(i64 virt) {  // before: not readable any more, by the page table
   u8 *p = g_winbase + virt, *q = g_zeros;
   if (g_hidden[virt >> 12]) return;
+  if ((u64)(uintptr_t)p + 4096 > (u64)__builtin_wasm_memory_size(0) << 16) {
+    fprintf(stderr, "SPIKE: hide %#" PRIx64 " at %p past the memory: %lu pages, block at %p, pid %d\n", virt, (void *)p,
+            (unsigned long)__builtin_wasm_memory_size(0), (void *)g_winbase, (int)getpid());
+    _exit(98);
+  }
   if (memcmp(p, g_zeros, 4096)) {
     unassert((q = (u8 *)malloc(4096)));
     memcpy(q, p, 4096);
