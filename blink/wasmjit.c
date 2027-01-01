@@ -1371,10 +1371,10 @@ static void AttnCond(struct Em *e) {
 static int Knob(int i) {
   static const char *const kName[] = {"BLINK_WASMJIT_BLOCKS", "BLINK_WASMJIT_INSNS",
                                       "BLINK_WASMJIT_DYN", "BLINK_WASMJIT_GROW",
-                                      "BLINK_WASMJIT_MORE"};
+                                      "BLINK_WASMJIT_MORE", "BLINK_WASMJIT_FIRST"};
   static const int kDef[] = {BLINK_REGION, BLINK_REGION_INSNS, BLINK_DYN_PER_JUMP,
-                             BLINK_GROW_PER_BYTE, 0};
-  static int v[5] = {-1, -1, -1, -1, -1};
+                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST};
+  static int v[6] = {-1, -1, -1, -1, -1, -1};
   if (v[i] < 0) {
     const char *s = getenv(kName[i]);
     v[i] = s ? atoi(s) : kDef[i];
@@ -4924,7 +4924,7 @@ static _Thread_local struct SrcBlock g_tmp[BLINK_REGION];  // blocks decoded for
 
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct SrcBlock *tmp = g_tmp;
-  struct Src s[BLINK_REGION_FIRST];
+  struct Src s[BLINK_REGION];
   unsigned nb;
   struct JitRegion *rg;
   struct JitEntry *j;
@@ -4940,7 +4940,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
     return;
   }
   s[0].pc = b->pc, s[0].ins = tmp->i, s[0].n = tmp->n;
-  nb = AddWarm(m, bc, s, 1, 0, BLINK_REGION_FIRST - 1, false, tmp, 1);
+  nb = AddWarm(m, bc, s, 1, 0, Knob(5) - 1, false, tmp, 1);
   if (!(rg = MakeRegion(bc, s, nb, 0, 0))) return;
   j->rg = rg;
   j->pc = b->pc;
