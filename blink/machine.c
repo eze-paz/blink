@@ -2411,6 +2411,7 @@ again:
       b = BlockSlot(bc, pc);
     }
     JITSTAT(bc, JS_BUILD, 1);
+    JITSTAT(bc, JS_REB, !!*JitHeatFor(bc, pc));
     if (!BuildBlock(m, bc, b, pc)) {
       JitlessDispatch(A);  // fault or page-crossing instruction: the slow path
       return;

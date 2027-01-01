@@ -115,7 +115,7 @@ void ResetTlb(struct Machine *m) {
   if (m->bcache) JitResetTlb(m->bcache);  // the translator's page table too
 #endif
 #ifdef BLINK_BLOCKCACHE
-  if (m->bcache) JITSTAT(m->bcache, JS_TLB, 1);
+  if (m->bcache) JITSTAT(m->bcache, JS_TLBR, 1);
 #endif
 }
 

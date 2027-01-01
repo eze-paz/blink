@@ -189,7 +189,7 @@ struct BlockCache {
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
-  u64 st[24];       // see enum JitStat
+  u64 st[40];       // see enum JitStat
   u32 sop[1024];    // interpreted instructions by Mopcode
   u32 sfop[1024];   // handler calls from generated code by Mopcode
   u32 spair[65536];  // FastRun: kinds one after the other
@@ -216,6 +216,8 @@ enum JitStat {
   JS_FINS,    // instructions FastRun ran
   JS_FBLK,    // blocks it went on to
   JS_FRUN,    // times it was called
+  JS_REB,     // blocks decoded that ran before
+  JS_TLBR,    // page tables emptied
   JS_N
 };
 void JitStatFlush(struct BlockCache *);
