@@ -123,7 +123,10 @@ static u8 g_zeros[4096];
 static void WindowHide(i64 virt) {  // before: not readable any more, by the page table
   u8 *p = g_winbase + virt, *q = g_zeros;
   if (g_hidden[virt >> 12]) return;
-  if (memcmp(p, g_zeros, 4096)) unassert((q = (u8 *)malloc(4096))), memcpy(q, p, 4096);
+  if (memcmp(p, g_zeros, 4096)) {
+    unassert((q = (u8 *)malloc(4096)));
+    memcpy(q, p, 4096);
+  }
   g_hidden[virt >> 12] = q;
   memset(p, 0xF7, 4096);
 }
