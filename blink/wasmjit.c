@@ -5216,9 +5216,18 @@ void FreeWasmJit(struct Machine *m) {  // the thread ends
 struct AotRec {
   u32 kind, nb, ndyn;
   const u8 *at;
-  bool done;
+  u32 name;  // of the file its first block is in
+  const u32 *names;  // its list's: index -> g_aot.name
+};
+struct AotName {
+  char *path;
+  bool known;
+  i64 delta;  // address - file offset
 };
 static struct {
+  struct AotName *name;
+  u32 nname;
+  u64 pages[65536];
   int mode;  // 0 not looked yet, 1 off, 2 record, 4 replay
   struct Machine *m;
   u64 *set;  // pc | 1ull << 63: dealt with
@@ -5268,26 +5277,43 @@ static void AotInit(struct Machine *m) {
     return;
   }
   i64 t0 = AotNow();
-  if (!(f = fopen(s, "rb"))) return;
-  fseek(f, 0, SEEK_END), z = ftell(f), fseek(f, 0, SEEK_SET);
-  p = (u8 *)malloc(z);
-  z = fread(p, 1, z, f);
-  fclose(f);
-  for (e = p + z; p + 12 <= e;) {
-    memcpy(h, p, 12), p += 12;
-    if (g_aot.nrec == cap) {
-      cap = cap ? cap * 2 : 4096;
-      g_aot.rec = (struct AotRec *)realloc(g_aot.rec, cap * sizeof(*g_aot.rec));
-    }
-    if (g_aot.what >> !h[0] & 1) {
-      struct AotRec *r = g_aot.rec + g_aot.nrec++;
-      r->kind = h[0], r->nb = h[1], r->ndyn = h[2], r->at = p, r->done = false;
-      for (i = 0; i < h[1]; ++i) {
-        u64 pc = Read64(p + i * 8) & ~AOT_HI;
-        *AotFind(pc) = pc;
+  char *list = strdup(s), *path, *sp = 0;
+  for (path = strtok_r(list, ":", &sp); path; path = strtok_r(0, ":", &sp)) {
+    u32 *names, k, nn;
+    if (!(f = fopen(path, "rb"))) continue;
+    fseek(f, 0, SEEK_END), z = ftell(f), fseek(f, 0, SEEK_SET);
+    p = (u8 *)malloc(z);
+    z = fread(p, 1, z, f);
+    fclose(f);
+    e = p + z;
+    nn = Read32(p), p += 4;
+    names = (u32 *)malloc(nn * 4);
+    for (k = 0; k < nn; ++k, p += 4 + Read32(p)) {
+      u32 len = Read32(p);
+      for (i = 0; i < g_aot.nname; ++i) {
+        if (strlen(g_aot.name[i].path) == len && !memcmp(g_aot.name[i].path, p + 4, len)) break;
       }
+      if (i == g_aot.nname) {
+        g_aot.name = (struct AotName *)realloc(g_aot.name, (i + 1) * sizeof(*g_aot.name));
+        memset(g_aot.name + i, 0, sizeof(*g_aot.name));
+        g_aot.name[i].path = strndup((char *)p + 4, len);
+        ++g_aot.nname;
+      }
+      names[k] = i;
     }
-    p += h[1] * 8 + h[2] * 16;
+    while (p + 12 <= e) {
+      memcpy(h, p, 12), p += 12;
+      if (g_aot.nrec == cap) {
+        cap = cap ? cap * 2 : 4096;
+        g_aot.rec = (struct AotRec *)realloc(g_aot.rec, cap * sizeof(*g_aot.rec));
+      }
+      if (g_aot.what >> !h[0] & 1) {
+        struct AotRec *r = g_aot.rec + g_aot.nrec++;
+        r->kind = h[0], r->nb = h[1], r->ndyn = h[2], r->at = p, r->names = names;
+        r->name = names[Read64(p) >> 40 & 0xffff];
+      }
+      p += h[1] * 8 + h[2] * 16;
+    }
   }
   g_aot.mode = 4;
   g_aot.ns += AotNow() - t0;
@@ -5338,7 +5364,8 @@ static void AotFlush(struct Machine *m, struct BlockCache *bc, struct JitRegion 
       if (IsLive(bc, j, rg->pc[k])) {  // in another region too: which one it led to was written down
         unsigned a;
         for (a = 0; a < r[i]->nb; ++a) {
-          if (Read64(r[i]->at + a * 8) == (rg->pc[k] | AOT_HI)) break;
+          u64 ref = Read64(r[i]->at + a * 8);
+          if (ref & AOT_HI && AotAt(r[i], ref) == rg->pc[k]) break;
         }
         if (a == r[i]->nb) continue;
       } else if (IsLive(bc, j, j->pc)) {
@@ -5352,36 +5379,46 @@ static void AotFlush(struct Machine *m, struct BlockCache *bc, struct JitRegion 
   }
 }
 
+// a list's reference -> address, 0 if its file isn't mapped
+static u64 AotAt(struct AotRec *r, u64 ref) {
+  struct AotName *n = g_aot.name + r->names[ref >> 40 & 0xffff];
+  return n->known ? (ref & 0xffffffffffull) + n->delta : 0;
+}
 static bool AotMapped(struct Machine *m, u64 pc) {
   return (FindPageTableEntry(m, pc & -4096) & (PAGE_V | PAGE_U | PAGE_XD)) == (PAGE_V | PAGE_U);
 }
 
-dontinline static bool AotBuild(struct Machine *m, struct BlockCache *bc, u64 pc) {
+dontinline static void AotBuild(struct Machine *m, struct BlockCache *bc, u32 name) {
   static struct Src s[BLINK_REGION];
   static struct JitRegion *q[1024];
   static struct AotRec *qr[1024];
-  struct JitEntry *j;
+  struct JitDyn dyn[BLINK_REGION_DYN];
   struct AotRec *r;
-  unsigned i, k, nb, n = 0;
-  u64 x;
-  i64 t0 = AotNow();
+  unsigned i, k, nb, nd, n = 0;
+  u64 x, head;
   JitFlushQueue(m, bc);
   if (bc->rgen != bc->gen) DropRegions(m, bc);
   for (i = 0; i < g_aot.nrec; ++i) {
     r = g_aot.rec + i;
-    if (r->done || !AotMapped(m, Read64(r->at) & ~AOT_HI)) continue;
-    r->done = true;
+    if (r->name != name) continue;
+    head = AotAt(r, Read64(r->at));
+    if (IsLive(bc, JitEntryFor(bc, head), head)) continue;  // another list had it
     for (nb = k = 0; k < r->nb; ++k) {
-      x = Read64(r->at + k * 8) & ~AOT_HI;
-      *AotFind(x) |= AOT_HI;
-      if (!AotMapped(m, x) || !JitDecodeBlock(m, g_atmp + nb, x, true)) continue;
+      if (!(x = AotAt(r, Read64(r->at + k * 8)))) continue;
+      if (!AotMapped(m, x) || !JitDecodeBlock(m, g_atmp + nb, x, true)) {
+        if (!k) break;
+        continue;
+      }
       s[nb].pc = x, s[nb].ins = g_atmp[nb].i, s[nb].n = g_atmp[nb].n;
       ++nb;
     }
     if (!nb) continue;
-    struct JitDyn dyn[BLINK_REGION_DYN];
-    memcpy(dyn, r->at + r->nb * 8, r->ndyn * sizeof(*dyn));
-    if (!(q[n] = MakeRegion(bc, s, nb, dyn, r->ndyn))) continue;
+    for (nd = k = 0; k < r->ndyn; ++k) {
+      dyn[nd].from = AotAt(r, Read64(r->at + r->nb * 8 + k * 16));
+      dyn[nd].to = AotAt(r, Read64(r->at + r->nb * 8 + k * 16 + 8));
+      if (dyn[nd].from && dyn[nd].to && SrcIndex(s, nb, dyn[nd].to) >= 0) ++nd;
+    }
+    if (!(q[n] = MakeRegion(bc, s, nb, dyn, nd))) continue;
     for (k = 0; k < nb; ++k) g_aot.x86 += s[k].n;
     g_aot.nblocks += nb, ++g_aot.nregs;
     qr[n++] = r;
@@ -5389,17 +5426,61 @@ dontinline static bool AotBuild(struct Machine *m, struct BlockCache *bc, u64 pc
   }
   AotFlush(m, bc, q, qr, n);
   m->xedd = (struct XedDecodedInst *)m->opcache->icache;
-  *AotFind(pc) |= AOT_HI;
-  g_aot.ns += AotNow() - t0;
-  j = JitEntryFor(bc, pc);
-  return IsLive(bc, j, pc);
 }
 
 bool AotMiss(struct Machine *m, struct BlockCache *bc, u64 pc) {
+  u32 i;
+  u64 page = pc >> 12;
+  struct FileMap *fm;
   if (!g_aot.mode) AotInit(m);
-  if (g_aot.mode != 4 || m != g_aot.m) return false;
-  if (*AotFind(pc) != pc) return false;
-  return AotBuild(m, bc, pc);
+  if (g_aot.mode != 4 || m != g_aot.m || m->system->isfork) return false;
+  for (i = page * 0x9E3779B1u >> 16; g_aot.pages[i & 65535]; ++i) {
+    if (g_aot.pages[i & 65535] == page) return false;
+  }
+  g_aot.pages[i & 65535] = page;
+  i64 t0 = AotNow();
+  if ((fm = GetFileMap(m->system, pc)) && fm->offset >= 0) {
+    for (i = 0; i < g_aot.nname; ++i) {
+      if (g_aot.name[i].known || strcmp(g_aot.name[i].path, fm->path)) continue;
+      g_aot.name[i].known = true, g_aot.name[i].delta = fm->virt - fm->offset;
+      AotBuild(m, bc, i);
+      break;
+    }
+  }
+  g_aot.ns += AotNow() - t0;
+  return IsLive(bc, JitEntryFor(bc, pc), pc);
+}
+
+// address -> reference; its file's name goes into g_aot.name
+static bool AotRef(struct Machine *m, u64 x, u64 *ref) {
+  u32 i;
+  static struct FileMap *fm;
+  if (!fm || x < (u64)fm->virt || x >= (u64)(fm->virt + fm->size) || GetFileMap(m->system, x) != fm)
+    fm = GetFileMap(m->system, x);
+  if (!fm || fm->offset < 0) return false;
+  for (i = 0; i < g_aot.nname; ++i) {
+    if (!strcmp(g_aot.name[i].path, fm->path)) break;
+  }
+  if (i == g_aot.nname) {
+    g_aot.name = (struct AotName *)realloc(g_aot.name, (i + 1) * sizeof(*g_aot.name));
+    g_aot.name[i].path = fm->path;
+    ++g_aot.nname;
+  }
+  *ref = (u64)i << 40 | (x - fm->virt + fm->offset);
+  return true;
+}
+static void AotPut(FILE *f, struct Machine *m, u32 kind, const u64 *pc, u32 nb, const struct JitDyn *d, u32 nd) {
+  u32 i, n, h[3];
+  u64 o[BLINK_REGION], y[BLINK_REGION_DYN * 2];
+  for (n = i = 0; i < nb; ++i) {
+    if (AotRef(m, pc[i] & ~AOT_HI, o + n)) o[n++] |= pc[i] & AOT_HI;
+    else if (!i) return;
+  }
+  for (h[2] = i = 0; i < nd; ++i) {
+    if (AotRef(m, d[i].from, y + h[2] * 2) && AotRef(m, d[i].to, y + h[2] * 2 + 1)) ++h[2];
+  }
+  h[0] = kind, h[1] = n;
+  fwrite(h, 1, 12, f), fwrite(o, 8, n, f), fwrite(y, 16, h[2], f);
 }
 
 static int AotCmp(const void *a, const void *b) {
@@ -5409,7 +5490,7 @@ static int AotCmp(const void *a, const void *b) {
 
 void AotExit(struct Machine *m) {
   FILE *f;
-  u32 h[3], i, k, n, nr = 0, nc = 0, cb = 0;
+  u32 i, k, n, nr = 0, nc = 0, cb = 0;
   u64 *v, x, out[BLINK_BLOCK_INSNS + 2], last;
   struct BlockCache *bc = m->bcache;
   struct JitRegion *rg;
@@ -5422,6 +5503,19 @@ void AotExit(struct Machine *m) {
     return;
   }
   if (g_aot.mode != 2 || !(f = fopen(getenv("BLINK_AOTREC"), "wb"))) return;
+  for (struct Dll *e = dll_first(m->system->filemaps); e; e = dll_next(m->system->filemaps, e)) {
+    struct FileMap *fm = FILEMAP_CONTAINER(e);
+    for (i = 0; i < g_aot.nname && strcmp(g_aot.name[i].path, fm->path); ++i) {
+    }
+    if (i < g_aot.nname) continue;
+    g_aot.name = (struct AotName *)realloc(g_aot.name, (i + 1) * sizeof(*g_aot.name));
+    g_aot.name[g_aot.nname++].path = fm->path;
+  }
+  fwrite(&g_aot.nname, 1, 4, f);
+  for (i = 0; i < g_aot.nname; ++i) {
+    k = strlen(g_aot.name[i].path);
+    fwrite(&k, 1, 4, f), fwrite(g_aot.name[i].path, 1, k, f);
+  }
   n = g_aot.n;
   v = (u64 *)malloc((n + 1) * 8);
   for (i = k = 0; i <= g_aot.mask; ++i) {
@@ -5430,8 +5524,7 @@ void AotExit(struct Machine *m) {
   qsort(v, n, 8, AotCmp);
   for (rg = bc->regions; rg; rg = rg->next) {
     if (rg->slot <= 0) continue;
-    h[0] = 1, h[1] = rg->nb, h[2] = rg->ndyn;
-    fwrite(h, 1, 12, f);
+    u64 o[BLINK_REGION];
     // its head first
     for (k = 0; k < rg->nb; ++k) {
       if (rg->pc[k] == rg->head) break;
@@ -5439,10 +5532,9 @@ void AotExit(struct Machine *m) {
     for (i = 0; i < rg->nb; ++i) {
       x = rg->pc[!i ? k : i == k ? 0 : i];
       *AotFind(x) = x | AOT_HI;
-      if (JitEntryFor(bc, x)->rg == rg) x |= AOT_HI;
-      fwrite(&x, 1, 8, f);
+      o[i] = JitEntryFor(bc, x)->rg == rg ? x | AOT_HI : x;
     }
-    fwrite(rg->dyn, 1, rg->ndyn * 16, f);
+    AotPut(f, m, 1, o, rg->nb, rg->dyn, rg->ndyn);
     ++nr;
   }
   for (i = 0; i < n; ++i) {  // the rest: from the lowest address on, whatever is reached from there
@@ -5463,9 +5555,9 @@ void AotExit(struct Machine *m) {
         ins += s[nb].n, ++nb;
       }
     }
-    h[0] = 0, h[1] = nb, h[2] = 0;
-    fwrite(h, 1, 12, f);
-    for (j = 0; j < nb; ++j) x = s[j].pc | AOT_HI, fwrite(&x, 1, 8, f);
+    u64 o[BLINK_REGION];
+    for (j = 0; j < nb; ++j) o[j] = s[j].pc | AOT_HI;
+    AotPut(f, m, 0, o, nb, 0, 0);
     ++nc, cb += nb;
   }
   fclose(f);
