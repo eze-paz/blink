@@ -64,6 +64,9 @@ WalijitCompile(const u8 *, u32, int, int);
 // 1: relaxed_madd is there and is the CPU's fused multiply-add; anything else: it isn't (or the host is old)
 __attribute__((import_module("walijit"), import_name("fused"))) int
 WalijitFused(void);
+// 1: modules are given e.a, the translated functions in an array by table slot (wasm GC); anything else: not
+__attribute__((import_module("walijit"), import_name("refs"))) int
+WalijitRefs(void);
 
 #ifdef BLINK_JITSTATS
 __attribute__((import_module("walijit"), import_name("stat"))) void WalijitStat(int,
@@ -192,6 +195,7 @@ enum {
 
 enum {
   T_BLOCK = 0,  // (i32) -> ()
+  T_REFS = 6,   // array of (ref null T_BLOCK), only with HasRefs
   T_OP = 1,     // (i32 i64 i64 i64 i32) -> (): handler call through walijit_op
   T_LOAD = 2,   // (i32 i64 i32) -> i64
   T_STORE = 3,  // (i32 i64 i32 i64) -> ()
@@ -4377,6 +4381,16 @@ static void RegionBody(struct Em *e) {
   End(e);  // out
 }
 
+// by return_call_ref on the array e.a rather than through the host's e.j: one call less on the way, and
+// each region jumps from a place of its own, which the CPU predicts better
+static bool HasRefs(void) {
+  static int v;  // 0: not asked yet
+#ifndef BLINK_JITBLOCK  // (its modules' globals are numbered from 0)
+  if (!v) v = WalijitRefs() == 1 ? 1 : -1;
+#endif
+  return v > 0;
+}
+
 // on to the translated block at guest address `pc` (a local), by a tail call, if it is live and nothing
 // needs the dispatcher; else falls through. j: an i32 local to use
 static void JumpTo(struct Em *e, u8 pc, u8 j) {
@@ -4396,8 +4410,14 @@ static void JumpTo(struct Em *e, u8 pc, u8 j) {
   GetAt(e, &bc->ek), Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, k));
   Mem(e, 0x36, 2, 0);
   Get(e, L_M);
+  if (HasRefs()) WB(e->c, 0x23), WB(e->c, 0);  // global.get e.a
   Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot));
-  WB(e->c, 0x12), WUleb(e->c, F_JUMP);  // return_call e.j
+  if (HasRefs()) {
+    WB(e->c, 0xfb), WB(e->c, 0x0b), WB(e->c, T_REFS);  // array.get
+    WB(e->c, 0x15), WB(e->c, T_BLOCK);                 // return_call_ref
+  } else {
+    WB(e->c, 0x12), WUleb(e->c, F_JUMP);  // return_call e.j
+  }
   End(e);
   TakeTick(e);
 }
@@ -4484,6 +4504,9 @@ static const u8 kModHead[] = {
     0x04,
 };
 
+enum { kModTypes = 10 + 0x26 };  // the types end there
+_Static_assert(sizeof(kModHead) == kModTypes + 2 + 0x2f, "");
+
 static void Section(struct Wbuf *mod, u8 id, struct Wbuf *body) {
   WB(mod, id);
   WUleb(mod, body->n);
@@ -4543,6 +4566,15 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
   g_nfun = n;
   mod.n = sec.n = code.n = 0;
   WBytes(&mod, kModHead, sizeof(kModHead));
+  if (HasRefs()) {  // one type and one import more
+    mod.n = kModTypes;
+    mod.p[9] += 4, ++mod.p[10];
+    WB(&mod, 0x5e), WB(&mod, 0x63), WB(&mod, T_BLOCK), WB(&mod, 1);  // array (mut (ref null T_BLOCK))
+    k = mod.n;
+    WBytes(&mod, kModHead + kModTypes, sizeof(kModHead) - kModTypes);
+    mod.p[k + 1] += 8, ++mod.p[k + 2];
+    WBytes(&mod, "\x01\x65\x01\x61\x03\x63\x06\x01", 8);  // e.a: global (mut (ref null T_REFS))
+  }
   WUleb(&sec, n + 3);  // functions, next, the probes
   for (i = 0; i <= n; ++i) WB(&sec, T_BLOCK);
   WB(&sec, T_PROBE), WB(&sec, T_PROBE);
