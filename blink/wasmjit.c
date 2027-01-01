@@ -239,6 +239,11 @@ struct Em {
   u32 used, written;   // registers (and flags, bit 16) read / written so far
   u32 loaded, stored;  // known from the first pass: kept in locals / stored when leaving
   u32 dirty;           // may differ from the Machine's here
+  // registers kept in locals within a block only (`perblock`): loaded where the block starts, stored where
+  // it is left. bneed: used in it before it surely sets them; buse: all it uses or sets; bset: sets
+  bool perblock, pass2;
+  u32 need;
+  u32 *bneed, *buse, *bset;
   int lz;              // pending flags: K_NONE or how L_FX, L_FY, L_FZ were made
   unsigned lzbits;
   u64 lzpc;
@@ -396,9 +401,11 @@ static void End(struct Em *e) {
 
 static void LoadReg(struct Em *e, unsigned r) {
   e->used |= 1u << r;
+  e->need |= 1u << r & ~e->written;
   Get(e, L_R + r);
 }
 static void MarkWritten(struct Em *e, unsigned r) {
+  if (e->depth != e->basedepth) e->need |= 1u << r & ~e->written;  // (set on one path only)
   e->written |= 1u << r;
   e->dirty |= 1u << r;
 }
@@ -412,6 +419,7 @@ static void StoreRegFrom(struct Em *e, unsigned r, u8 local) {
 }
 static void GetF(struct Em *e) {
   e->used |= 1u << R_FLAGS;
+  e->need |= 1u << R_FLAGS & ~e->written;
   Get(e, L_F);
 }
 static void SetF(struct Em *e) {
@@ -1377,10 +1385,11 @@ static void AttnCond(struct Em *e) {
 static int Knob(int i) {
   static const char *const kName[] = {"BLINK_WASMJIT_BLOCKS", "BLINK_WASMJIT_INSNS",
                                       "BLINK_WASMJIT_DYN", "BLINK_WASMJIT_GROW",
-                                      "BLINK_WASMJIT_MORE", "BLINK_WASMJIT_FIRST"};
+                                      "BLINK_WASMJIT_MORE", "BLINK_WASMJIT_FIRST",
+                                      "BLINK_WASMJIT_REGS"};
   static const int kDef[] = {BLINK_REGION, BLINK_REGION_INSNS, BLINK_DYN_PER_JUMP,
-                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST};
-  static int v[6] = {-1, -1, -1, -1, -1, -1};
+                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST, 0};
+  static int v[7] = {-1, -1, -1, -1, -1, -1, -1};
   if (v[i] < 0) {
     const char *s = getenv(kName[i]);
     v[i] = s ? atoi(s) : kDef[i];
@@ -1424,9 +1433,13 @@ static i32 NewSite(struct Em *e, u64 from) {
 
 // leave the function with L_NIP as the next ip: to the dispatcher (site 0), or on to the
 // translated block there, counted by the site
+static void Put(struct Em *e) {  // before a jump to another block or out
+  if (e->perblock) WriteBack(e, e->dirty);
+}
 static void Leave(struct Em *e, i32 site) {
   I32(e, site);
   Set(e, L_SITE);
+  Put(e);
   Br(e, e->outdepth);
 }
 
@@ -1437,6 +1450,7 @@ static void Exit(struct Em *e, u64 pc) {
   if (e->lz && (need = FlagsAt(e, pc))) EmitFlags(e, need);
   if (t > e->cur) {  // a later block: its wasm block is still open, br lands on its code
     Stat(e, JS_XIN);  // (forward only, so no loop can form without the checks below)
+    Put(e);
     Br(e, e->loopdepth + (int)e->rg->nb - t);
     return;
   }
@@ -1455,6 +1469,7 @@ static void Exit(struct Em *e, u64 pc) {
     }
     I32(e, t);
     Set(e, L_K);
+    Put(e);
     Br(e, e->loopdepth);
     return;
   }
@@ -1490,6 +1505,7 @@ static void ExitTo(struct Em *e, u8 target) {
     If(e, 0x40);
     Stat(e, JS_XIN);
     Get(e, L_D), Op(e, 0xa7), I32(e, 255), Op(e, 0x71), Set(e, L_K);
+    Put(e);
     Br(e, e->loopdepth);
     End(e);
   }
@@ -4346,7 +4362,12 @@ static void RegionBody(struct Em *e) {
     End(e);  // code of block i follows
     e->cur = i;
     e->next = rg->pc[i];
-    e->dirty = e->stored;
+    if (e->perblock) {
+      if (e->pass2) Reload(e, e->bneed[i]);
+      e->used = e->written = e->need = 0;
+      e->loaded = e->pass2 ? e->buse[i] : 0x1ffff;
+    }
+    e->dirty = e->perblock ? 0 : e->stored;
     e->lz = K_NONE;
     e->win[0].base = e->win[1].base = -1;
     b.pc = rg->pc[i], b.ins = rg->ins + rg->start[i], b.n = rg->start[i + 1] - rg->start[i];
@@ -4355,6 +4376,7 @@ static void RegionBody(struct Em *e) {
     for (k = 0; k < n; ++k) {
       if (out[k] == b.pc && !e->selfdepth) e->selfdepth = Loop(e);
     }
+    if (e->perblock && e->selfdepth) e->dirty = e->pass2 ? e->bset[i] : 0x1ffff;
     e->basedepth = e->depth;
     ends = false;
     for (k = rg->start[i]; k < rg->start[i + 1] && !ends; ++k) {
@@ -4379,6 +4401,10 @@ static void RegionBody(struct Em *e) {
     }
     if (!ends) Exit(e, e->next);  // on to the next instruction
     if (e->selfdepth) End(e);
+    if (e->perblock && !e->pass2) {
+      e->buse[i] = e->used | e->written, e->bset[i] = e->written;
+      e->bneed[i] = e->selfdepth ? e->buse[i] : e->need;
+    }
   }
   End(e);  // loop
   End(e);  // out
@@ -4414,7 +4440,9 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
                             struct Wbuf *c, struct Wbuf *hs) {
   struct Wbuf body = {0}, hints = {0};
   struct Em e = {&body, &hints, m, bc};
-  u32 limit, i, at;
+  u32 limit, i, at, need[BLINK_REGION], use[BLINK_REGION], set[BLINK_REGION];
+  e.perblock = Knob(6);
+  e.bneed = need, e.buse = use, e.bset = set;
   e.rg = rg;
   free(rg->sites), rg->sites = 0;
   body.n = 0;
@@ -4428,6 +4456,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   limit = body.n * Knob(3);
   if (limit < BLINK_GROW_MIN) limit = BLINK_GROW_MIN;
   body.n = hints.n = 0;
+  e.pass2 = true;
   RegionBody(&e);
   e.c = c;
   WB(c, 8);                 // locals
@@ -4441,14 +4470,14 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   WB(c, 2), WB(c, 0x7f);    // base, m + base
   Rebase(&e);
   GetAt(&e, &bc->ek), Mem(&e, 0x28, 2, 0), Set(&e, L_K);
-  Reload(&e, e.loaded);
+  if (!e.perblock) Reload(&e, e.loaded);
   WUleb(hs, hints.n / 5);
   for (i = 0; i < hints.n; i += 5) {
     memcpy(&at, hints.p + i, 4);
     WUleb(hs, c->n + at), WB(hs, 1), WB(hs, hints.p[i + 4]);
   }
   WBytes(c, body.p, body.n);
-  WriteBack(&e, e.stored);
+  if (!e.perblock) WriteBack(&e, e.stored);
   GetM(&e), Get(&e, L_NIP), Mem(&e, 0x37, 3, kOffIp);
   Get(&e, L_SITE), Op(&e, 0x45);
   If(&e, 0x40), Op(&e, 0x0f), End(&e);
