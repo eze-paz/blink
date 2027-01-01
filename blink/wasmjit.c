@@ -232,21 +232,17 @@ struct Em {
   u32 len;
   int depth;      // open wasm blocks/loops/ifs
   int outdepth;   // the block whose end leaves the function
-  int missdepth;  // the same for EmitMiss
   int loopdepth;  // the region loop
   int selfdepth;  // the current block's own loop, 0 = none
   int basedepth;  // depth of straight-line code in the current block
   int cur;        // region block being translated
-  u32 used, written;   // registers (and flags, bit 16) read / written so far
-  u32 loaded, stored;  // known from the first pass: kept in locals / stored when leaving
-  u32 dirty;           // may differ from the Machine's here
-  // registers kept in locals within a block only (`perblock`): loaded where the block starts, stored where
-  // it is left. bneed: used in it before it surely sets them; buse: all it uses or sets; bset: sets
-  bool perblock, pass2;
-  bool commit;   // the current instruction has set a register or flags: it can't be started again
-  bool commit0;  // the same where the open Guard began
-  bool guardmx;  // that Guard looks at MXCSR too
-  u32 need;
+  u32 used, written;  // registers (and flags, bit 16) the current block has read / written so far
+  u32 loaded;         // those it keeps in locals
+  u32 dirty;          // may differ from the Machine's here
+  // of each block, known from a first pass over the region. bneed: the registers it uses before it has surely
+  // set them, loaded where it starts; buse: all it uses or sets; bset: those it sets
+  bool pass2;
+  u32 need;  // bneed of the current block so far
   u32 *bneed, *buse, *bset;
   int lz;              // pending flags: K_NONE or how L_FX, L_FY, L_FZ were made
   unsigned lzbits;
@@ -395,11 +391,13 @@ static void End(struct Em *e) {
 
 // ---- guest registers, flags and leaving ----
 //
-// A region's function keeps the guest registers it uses, and the flags, in wasm locals. They
-// are loaded from the Machine when it is entered and the ones it changes are stored back in one
-// place when it is left; before a call that may fault or run a handler, the changed ones are
-// stored first (WriteBack), and after a handler they are loaded again (Reload). Which ones
-// those are is known from a first translation pass whose output is thrown away.
+// A block of a region keeps the guest registers it uses, and the flags, in wasm locals. They are
+// loaded from the Machine where it starts, and the ones it changes are stored back where it is
+// left, so that no local lives longer than its block: V8 has few registers, and a region's whole
+// set in them means storing and loading those nobody needs. Only a jump to a later block of the
+// region takes along what that one needs. Before a call that may fault or run a handler, the
+// changed ones are stored first (WriteBack), and after a handler they are loaded again (Reload).
+// Which ones those are is known from a first translation pass whose output is thrown away.
 
 #define R_FLAGS 16  // the flags word's bit in the register masks
 
@@ -410,7 +408,6 @@ static void LoadReg(struct Em *e, unsigned r) {
 }
 static void MarkWritten(struct Em *e, unsigned r) {
   if (e->depth != e->basedepth) e->need |= 1u << r & ~e->written;  // (set on one path only)
-  e->commit = true;
   e->written |= 1u << r;
   e->dirty |= 1u << r;
 }
@@ -987,31 +984,10 @@ static void AtomicMem(struct Em *e, u8 op, unsigned lg) {
 }
 
 static void FlagsForFault(struct Em *);
-static int Knob(int);
-
-// The page isn't in the table (or the access crosses pages): leave the region at this instruction, for the
-// interpreter to run from here; it puts the page in the table, and faults if need be. Nothing comes back
-// into the block, so this takes a fraction of the code of a call. Not for an instruction half done.
-static void EmitMiss(struct Em *e) {
-  bool commit = e->commit;
-  FlagsForFault(e);
-  I64(e, e->pc), Set(e, L_NIP);
-  if (e->perblock) WriteBack(e, e->dirty);
-  Br(e, e->missdepth);
-  e->commit = commit;
-}
 
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
-  bool leave = Knob(7) & 1 && !e->commit;
   MemCheck(e, 1u << lg, false);
-  if (leave) {
-    Op(e, 0x45);
-    IfRare(e, 0x40);
-    EmitMiss(e);
-    End(e);
-  } else {
-    IfUsual(e, 0x7e);
-  }
+  IfUsual(e, 0x7e);
   HostAddr(e, false);
   if (!HostReorders()) {
     Mem(e, kLoadOp[lg], 0, 0);
@@ -1026,7 +1002,6 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
     Get(e, L_H), AtomicMem(e, kAtomicLoadOp[lg], lg);
     End(e);
   }
-  if (leave) return;
   Else(e);
   FlagsForFault(e);
   SyncForCall(e);
@@ -1039,16 +1014,8 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
 }
 
 static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
-  bool leave = Knob(7) & 2 && !e->commit;
   MemCheck(e, 1u << lg, true);
-  if (leave) {
-    Op(e, 0x45);
-    IfRare(e, 0x40);
-    EmitMiss(e);
-    End(e);
-  } else {
-    IfUsual(e, 0x40);
-  }
+  IfUsual(e, 0x40);
   HostAddr(e, true);
   if (!HostReorders()) {
     Get(e, val), Mem(e, kStoreOp[lg], 0, 0);
@@ -1063,7 +1030,6 @@ static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
     Get(e, L_H), Get(e, val), AtomicMem(e, kAtomicStoreOp[lg], lg);
     End(e);
   }
-  if (leave) return;
   Else(e);
   FlagsForFault(e);
   SyncForCall(e);
@@ -1418,12 +1384,9 @@ static void AttnCond(struct Em *e) {
 // BLINK_WASMJIT_<name>=N: tuning, for measurements
 static int Knob(int i) {
   static const char *const kName[] = {"BLINK_WASMJIT_BLOCKS", "BLINK_WASMJIT_INSNS",
-                                      "BLINK_WASMJIT_DYN", "BLINK_WASMJIT_GROW",
-                                      "BLINK_WASMJIT_MORE", "BLINK_WASMJIT_FIRST",
-                                      "BLINK_WASMJIT_REGS", "BLINK_WASMJIT_MISS"};
-  static const int kDef[] = {BLINK_REGION, BLINK_REGION_INSNS, BLINK_DYN_PER_JUMP,
-                             BLINK_GROW_PER_BYTE, 0, BLINK_REGION_FIRST, 1, 7};
-  static int v[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+                                      "BLINK_WASMJIT_DYN", "BLINK_WASMJIT_GROW"};
+  static const int kDef[] = {BLINK_REGION, BLINK_REGION_INSNS, BLINK_DYN_PER_JUMP, BLINK_GROW_PER_BYTE};
+  static int v[4] = {-1, -1, -1, -1};
   if (v[i] < 0) {
     const char *s = getenv(kName[i]);
     v[i] = s ? atoi(s) : kDef[i];
@@ -1468,7 +1431,7 @@ static i32 NewSite(struct Em *e, u64 from) {
 // leave the function with L_NIP as the next ip: to the dispatcher (site 0), or on to the
 // translated block there, counted by the site
 static void Put(struct Em *e) {  // before a jump to another block or out
-  if (e->perblock) WriteBack(e, e->dirty);
+  WriteBack(e, e->dirty);
 }
 static void Leave(struct Em *e, i32 site) {
   I32(e, site);
@@ -1486,7 +1449,7 @@ static void Exit(struct Em *e, u64 pc) {
   if (t > e->cur) {  // a later block: its wasm block is still open, br lands on its code
     Stat(e, JS_XIN);  // (forward only, so no loop can form without the checks below)
     Put(e);
-    if (e->pass2 && e->perblock) Reload(e, e->bneed[t] & ~(e->bneed[e->cur] | e->written));  // (it has the rest)
+    if (e->pass2) Reload(e, e->bneed[t] & ~(e->bneed[e->cur] | e->written));  // (it has the rest)
     Br(e, e->loopdepth + 2 * ((int)e->rg->nb - t) - 1);
     return;
   }
@@ -1710,7 +1673,6 @@ static bool IsSse(u64 rde) {
 // aligned if asked), MXCSR rounding to nearest if asked; sets L_VA/L_H for memory
 static void Guard(struct Em *e, unsigned size, bool write, bool align, bool mx) {
   bool any = false;
-  e->guardmx = mx, e->commit0 = e->commit;
   if (!IsModrmRegister(e->rde)) {
     EmitEa(e, true);
     MemCheck(e, size, write);
@@ -1730,11 +1692,6 @@ static void Guard(struct Em *e, unsigned size, bool write, bool align, bool mx) 
 // else: refill the page table for next time, run the handler; close the if
 static void GuardElse(struct Em *e, bool write) {
   Else(e);
-  if (!IsModrmRegister(e->rde) && !e->guardmx && Knob(7) & 4 && !e->commit0) {
-    EmitMiss(e);
-    End(e);
-    return;
-  }
   if (!IsModrmRegister(e->rde)) {
     Get(e, L_M), Get(e, L_VA), I32(e, write), Call(e, F_TOUCH), Op(e, 0x1a);
   }
@@ -3408,10 +3365,9 @@ static bool StringOp(struct Em *e, unsigned op) {
   }
   out = top = 0;
   if (Rep(rde)) {
-    // from the second time round these differ from the Machine's, which a fault or a miss there must know
+    // from the second time round these differ from the Machine's, which a fault there must know
     MarkWritten(e, 1), MarkWritten(e, 7);
     if (op <= 0x0A5) MarkWritten(e, 6);
-    e->commit = false;  // (it may start again after any element)
     out = Block(e);
     top = Loop(e);
     LoadReg(e, 1), Op(e, 0x50), BrIf(e, out);
@@ -4400,7 +4356,7 @@ static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg) {
 }
 
 // the blocks of e->rg: loop { block*2nb { br_table k } load0 } code0 ... codeN-1 }, inside a block
-// that ends where the registers are stored
+// that ends where the function is left
 static void RegionBody(struct Em *e) {
   struct JitRegion *rg = e->rg;
   unsigned i, k, n, nb = rg->nb;
@@ -4410,7 +4366,6 @@ static void RegionBody(struct Em *e) {
   e->depth = 0, e->lz = K_NONE;
   rg->nsites = 0;
   e->outdepth = Block(e);
-  e->missdepth = Block(e);
   e->loopdepth = Loop(e);
   for (i = 0; i < 2 * nb; ++i) Block(e);
   Get(e, L_K);
@@ -4420,13 +4375,11 @@ static void RegionBody(struct Em *e) {
     End(e);  // from br_table: its registers are loaded here
     e->cur = i;
     e->next = rg->pc[i];
-    if (e->perblock && e->pass2) Reload(e, e->bneed[i]);
+    if (e->pass2) Reload(e, e->bneed[i]);
     End(e);  // from an earlier block of the region: that has loaded them. Code of block i follows
-    if (e->perblock) {
-      e->used = e->written = e->need = 0;
-      e->loaded = e->pass2 ? e->buse[i] : 0x1ffff;
-    }
-    e->dirty = e->perblock ? 0 : e->stored;
+    e->used = e->written = e->need = 0;
+    e->loaded = e->pass2 ? e->buse[i] : 0x1ffff;
+    e->dirty = 0;
     e->lz = K_NONE;
     e->win[0].base = e->win[1].base = -1;
     b.pc = rg->pc[i], b.ins = rg->ins + rg->start[i], b.n = rg->start[i + 1] - rg->start[i];
@@ -4435,7 +4388,7 @@ static void RegionBody(struct Em *e) {
     for (k = 0; k < n; ++k) {
       if (out[k] == b.pc && !e->selfdepth) e->selfdepth = Loop(e);
     }
-    if (e->perblock && e->selfdepth) e->dirty = e->pass2 ? e->bset[i] : 0x1ffff;
+    if (e->selfdepth) e->dirty = e->pass2 ? e->bset[i] : 0x1ffff;
     e->basedepth = e->depth;
     ends = false;
     for (k = rg->start[i]; k < rg->start[i + 1] && !ends; ++k) {
@@ -4450,7 +4403,6 @@ static void RegionBody(struct Em *e) {
       e->acc = -1;
       if (!KeepsLazy(e->rde)) SettleFlags(e);
       PlanWindow(e, k, rg->start[i + 1]);
-      e->commit = false;
       if (!Native(e, &ends)) {
         normal = ClassifyOp(e->rde) == kOpNormal ||
                  (Mopcode(e->rde) >= 0x070 && Mopcode(e->rde) <= 0x07F) ||
@@ -4461,15 +4413,12 @@ static void RegionBody(struct Em *e) {
     }
     if (!ends) Exit(e, e->next);  // on to the next instruction
     if (e->selfdepth) End(e);
-    if (e->perblock && !e->pass2) {
+    if (!e->pass2) {
       e->buse[i] = e->used | e->written, e->bset[i] = e->written;
       e->bneed[i] = e->selfdepth ? e->buse[i] : e->need;
     }
   }
   End(e);  // loop
-  End(e);  // miss
-  GetAt(e, &e->bc->miss), I32(e, 1), Mem(e, 0x36, 2, 0);
-  I32(e, 0), Set(e, L_SITE);
   End(e);  // out
 }
 
@@ -4507,17 +4456,13 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   struct Wbuf body = {0}, hints = {0};
   struct Em e = {&body, &hints, m, bc};
   u32 limit, i, at, need[BLINK_REGION], use[BLINK_REGION], set[BLINK_REGION];
-  e.perblock = Knob(6);
   e.bneed = need, e.buse = use, e.bset = set;
   e.rg = rg;
   free(rg->sites), rg->sites = 0;
   body.n = 0;
-  e.stored = 0x1ffff;
   RegionBody(&e);  // first pass: which registers it uses and writes, how many ways out
   rg->sites = (struct JitSite *)calloc(rg->nsites + 1, sizeof(struct JitSite));
   unassert(rg->sites);
-  e.loaded = e.used | e.written;
-  e.stored = e.written;
   // an exit taken this often is worth translating the region again with its target
   limit = body.n * Knob(3);
   if (limit < BLINK_GROW_MIN) limit = BLINK_GROW_MIN;
@@ -4536,14 +4481,12 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   WB(c, 2), WB(c, 0x7f);    // base, m + base
   Rebase(&e);
   GetAt(&e, &bc->ek), Mem(&e, 0x28, 2, 0), Set(&e, L_K);
-  if (!e.perblock) Reload(&e, e.loaded);
   WUleb(hs, hints.n / 5);
   for (i = 0; i < hints.n; i += 5) {
     memcpy(&at, hints.p + i, 4);
     WUleb(hs, c->n + at), WB(hs, 1), WB(hs, hints.p[i + 4]);
   }
   WBytes(c, body.p, body.n);
-  if (!e.perblock) WriteBack(&e, e.stored);
   GetM(&e), Get(&e, L_NIP), Mem(&e, 0x37, 3, kOffIp);
   Get(&e, L_SITE), Op(&e, 0x45);
   If(&e, 0x40), Op(&e, 0x0f), End(&e);
@@ -5021,11 +4964,11 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
   return nb;
 }
 
-static _Thread_local struct SrcBlock g_tmp[BLINK_REGION];  // blocks decoded for a region
+static _Thread_local struct SrcBlock g_tmp[BLINK_REGION_FIRST];  // blocks decoded for a region
 
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct SrcBlock *tmp = g_tmp;
-  struct Src s[BLINK_REGION];
+  struct Src s[BLINK_REGION_FIRST];
   unsigned nb;
   struct JitRegion *rg;
   struct JitEntry *j;
@@ -5041,7 +4984,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
     return;
   }
   s[0].pc = b->pc, s[0].ins = tmp->i, s[0].n = tmp->n;
-  nb = AddWarm(m, bc, s, 1, 0, Knob(5) - 1, false, tmp, 1);
+  nb = AddWarm(m, bc, s, 1, 0, BLINK_REGION_FIRST - 1, false, tmp, 1);
   if (!(rg = MakeRegion(bc, s, nb, 0, 0))) return;
   j->rg = rg;
   j->pc = b->pc;
@@ -5102,7 +5045,7 @@ void JitGrow(struct Machine *m, struct BlockCache *bc) {
     if (!TakeBlock(m, bc, pc, s[0].pc, tmp)) return;
     s[nb].pc = pc, s[nb].ins = tmp[0].i, s[nb].n = tmp[0].n;
     ++nb;
-    nb = AddWarm(m, bc, s, nb, nb - 1, MAX(BLINK_GROW_MORE, old->nb * Knob(4) / 100), true, tmp, 1);
+    nb = AddWarm(m, bc, s, nb, nb - 1, BLINK_GROW_MORE, true, tmp, 1);
   } else if (!from) {
     return;
   }
@@ -5252,7 +5195,7 @@ void FreeWasmJit(struct Machine *m) {  // the thread ends
   free(m->bcache->freeslots);
   m->bcache->freeslots = 0;
   if (m != g_machine) return;  // (the decoding buffers are this thread's own)
-  for (i = 0; i < BLINK_REGION; ++i) free(g_tmp[i].i);
+  for (i = 0; i < BLINK_REGION_FIRST; ++i) free(g_tmp[i].i);
   memset(g_tmp, 0, sizeof(g_tmp));
 }
 
