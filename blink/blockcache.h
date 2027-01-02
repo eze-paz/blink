@@ -123,7 +123,6 @@ struct JitRegion {
   u64 head;   // the block it was made for
   struct JitRegion *next, *prev;  // in BlockCache::regions
   struct JitRegion *old, *old2;  // the regions it replaces once compiled, or 0
-  bool robbed;            // blocks of it are entered elsewhere now
   struct JitRegion *neu;  // the region waiting to replace this one, or 0
   struct JitSite *sites;
   u64 *pc;                // [nb]

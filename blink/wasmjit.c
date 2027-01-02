@@ -4313,7 +4313,6 @@ static struct JitRegion *MakeRegion(struct BlockCache *bc, struct Src *s, unsign
   rg->nb = nb, rg->ndyn = ndyn, rg->nsites = 0, rg->slot = 0;
   rg->sites = 0;
   rg->old = rg->old2 = rg->neu = 0;
-  rg->robbed = false;
   rg->pc = (u64 *)(rg + 1);
   rg->dyn = (struct JitDyn *)(rg->pc + nb);
   rg->ins = (struct BlockInsn *)(rg->dyn + ndyn);
@@ -4795,9 +4794,9 @@ static void Enter(struct BlockCache *bc, struct JitRegion *rg, int slot, struct 
   for (i = 0; i < rg->nb; ++i) {
     j = JitEntryFor(bc, rg->pc[i]);
     if (j->queued) continue;
-    if (j->gen == bc->gen && j->slot > 0 && j->rg != old && j->rg != old2) {
-      if (old || rg->pc[i] != rg->head) continue;
-      j->rg->robbed = true;
+    if (j->gen == bc->gen && j->slot > 0 && j->rg != old && j->rg != old2 &&
+        (old || rg->pc[i] != rg->head)) {
+      continue;
     }
     if (!IsLive(bc, j, j->pc)) ++bc->njit;
     j->pc = rg->pc[i];
@@ -4805,40 +4804,6 @@ static void Enter(struct BlockCache *bc, struct JitRegion *rg, int slot, struct 
     j->slot = slot;
     j->k = i;
     j->rg = rg;
-  }
-}
-
-// the regions whose blocks are all in rg, which is new: their entries lead to rg from now on
-static void TakeOver(struct BlockCache *bc, struct JitRegion *rg) {
-  unsigned i, k;
-  struct JitEntry *j;
-  struct JitRegion *o;
-  for (i = 0; i < rg->nb; ++i) {
-    j = JitEntryFor(bc, rg->pc[i]);
-    if (!IsLive(bc, j, rg->pc[i]) || (o = j->rg) == rg || o->neu || o->nb > rg->nb) continue;
-    for (k = 0; k < o->nb && RegionIndex(rg, o->pc[k]) >= 0; ++k) {
-    }
-    if (k < o->nb) continue;
-    for (k = 0; k < o->nb; ++k) {
-      j = JitEntryFor(bc, o->pc[k]);
-      if (j->rg != o || !IsLive(bc, j, o->pc[k])) continue;
-      j->slot = rg->slot, j->k = RegionIndex(rg, o->pc[k]), j->rg = rg;
-    }
-    o->robbed = true;
-  }
-}
-
-// regions that lost entries: those with none left go
-static void DropRobbed(struct BlockCache *bc) {
-  unsigned i;
-  struct JitRegion *rg, *next;
-  for (rg = bc->regions; rg; rg = next) {
-    next = rg->next;
-    if (!rg->robbed || rg->neu) continue;
-    rg->robbed = false;
-    for (i = 0; i < rg->nb && JitEntryFor(bc, rg->pc[i])->rg != rg; ++i) {
-    }
-    if (i == rg->nb) DropRegion(bc, rg);
   }
 }
 
@@ -4918,9 +4883,6 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
     old = q[i]->old, old2 = q[i]->old2;
     q[i]->old = q[i]->old2 = 0;
     Enter(bc, q[i], slot[i], old, old2);
-#ifndef NOTAKEOVER
-    TakeOver(bc, q[i]);
-#endif
     if (old2) gone[ngone++] = old2->slot;
     FreeRegion(bc, old);
     FreeRegion(bc, old2);
@@ -4929,7 +4891,6 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
     bc->slotused += fresh - nf;
     bc->nfree -= nf;
     while (ngone) FreeSlot(bc, gone[--ngone]);
-    DropRobbed(bc);
   } else if (++bc->fails >= 3) {
     g_jitoff = true;
   }
