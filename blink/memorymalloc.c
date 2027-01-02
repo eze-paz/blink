@@ -2679,12 +2679,36 @@ static bool IsClean(i64 a) {
   return g_winclean[a >> 18] >> (a >> 12 & 63) & 1;
 }
 
+static struct WinFile *NewWinFile(void) {
+  struct WinFile *f;
+  for (f = g_winfiles; f < g_winfiles + ARRAYLEN(g_winfiles); ++f) {
+    if (!f->left) return f;
+  }
+  return 0;
+}
+
 static void WindowFile(i64 virt, i64 end, int fd, i64 offset) {
   i64 a;
-  struct WinFile *f;
-  for (f = g_winfiles; f->left; ++f) {
-    if (f == g_winfiles + ARRAYLEN(g_winfiles) - 1) return;
+  struct WinFile *f, *g;
+  // (a library is mapped whole, and then its parts over that: no page may be in two of these)
+  for (f = g_winfiles; f < g_winfiles + ARRAYLEN(g_winfiles); ++f) {
+    if (!f->left || f->end <= virt || f->virt >= end) continue;
+    if (f->end > end) {
+      if (f->virt < virt && (g = NewWinFile())) {
+        *g = *f;
+        g->end = virt;
+        for (g->left = 0, a = g->virt; a < virt; a += 4096) g->left += IsClean(a);
+        f->left -= g->left;
+      } else {
+        for (a = f->virt; a < virt; a += 4096) WindowWritten(a);
+      }
+      f->offset += end - f->virt;
+      f->virt = end;
+    } else {
+      f->end = virt;
+    }
   }
+  if (!(f = NewWinFile())) return;
   f->virt = virt, f->end = end, f->offset = offset;
   f->left = (end - virt + 4095) >> 12;
   if ((f->lazy = GetLazyFile(fd, offset, f->left)) == -1) {
@@ -2698,7 +2722,7 @@ static struct WinFile *TakeClean(i64 virt) {  // page virt is no longer one of t
   struct WinFile *f;
   g_winclean[virt >> 18] &= ~((u64)1 << (virt >> 12 & 63));
   for (f = g_winfiles; !f->left || virt < f->virt || virt >= f->end; ++f) {
-    unassert(f < g_winfiles + ARRAYLEN(g_winfiles) - 1);
+    unassert(f + 1 < g_winfiles + ARRAYLEN(g_winfiles));
   }
   --f->left;
   return f;

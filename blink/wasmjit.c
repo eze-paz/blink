@@ -5259,8 +5259,7 @@ static bool FindStack(struct Machine *m, i64 sp) {
   }
   bc->stk[0] = bc->stk[1] = 0;
   bc->nostk = true;
-  atomic_store_explicit(&m->opcache->resetall, true, memory_order_release);
-  atomic_store_explicit(&m->codestale, true, memory_order_release);
+  ++bc->gen;  // translate all anew
   return false;
 }
 #endif
