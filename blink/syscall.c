@@ -471,13 +471,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
   } else {
     SwapSeal();
   }
-#ifdef BLINK_WINDOW
-  WindowFork(true, false);
-#endif
   pid = fork();
-#ifdef BLINK_WINDOW
-  if (pid) WindowFork(false, false);
-#endif
 #ifdef __HAIKU__
   // haiku wipes tls after fork() in child
   // https://dev.haiku-os.org/ticket/17896
@@ -523,10 +517,6 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     atomic_store(&m->system->sigfdgot, 0);
 #endif
     RemoveOtherThreads(m->system);
-#ifdef BLINK_WINDOW
-    WindowFork(false, true);
-    ResetTlb(m);
-#endif
 #ifdef __wasm__
     m->remotesigs = 0;
     WaliThreadReg(m->tid, &m->remotesigs, &m->attention);
@@ -1408,11 +1398,7 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
     if (addr > m->system->brk) {
       size = addr - m->system->brk;
       CleanseMemory(m->system, size);
-      if (m->system->rss < GetMaxRss(m->system)
-#ifdef BLINK_WINDOW
-          && (m->system->brk >= kWindowSize || WindowIsFree(m->system->brk, size))
-#endif
-      ) {
+      if (m->system->rss < GetMaxRss(m->system)) {
         if (size / 4096 + m->system->vss < GetMaxVss(m->system)) {
           if (ReserveVirtual(m->system, m->system->brk, addr - m->system->brk,
                              PAGE_FILE | PAGE_RW | PAGE_U | PAGE_XD, -1, 0, 0,
@@ -1537,14 +1523,11 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
     goto CreateTheMap;
   }
 #ifdef BLINK_WINDOW
-  // (the address is only a wish: Go's for its heap, which would be slow there)
-  if (virt < kWindowSize && !WindowIsFree(virt, size)) virt = 0;
-  if ((!virt || virt >= kWindowSize) && !(flags & MAP_SHARED_LINUX) && IsForWindow(size, prot, fildes)) {
-    i64 at;
-    if ((at = WindowAlloc(size)) != -1) {
-      virt = at;
-      goto CreateTheMap;
-    }
+  if ((flags & MAP_SHARED_LINUX) &&
+      (!virt || virt < kWindowSize || !IsFullyUnmapped(m->system, virt, size))) {
+    // generated code would bypass a shared page inside the window
+    if ((virt = FindVirtual(m->system, kWindowSize, size)) == -1) goto Finished;
+    goto CreateTheMap;
   }
 #endif
   if ((!virt || !IsFullyUnmapped(m->system, virt, size))) {
@@ -1561,6 +1544,10 @@ CreateTheMap:
                         !!(flags & MAP_SHARED_LINUX), fixedmap);
   if (virt != -1 && newautomap != -1) {
     m->system->automap = newautomap;
+  }
+  if (virt != -1 && (flags & MAP_STACK_LINUX) && fildes == -1 && !(flags & MAP_SHARED_LINUX) &&
+      !(size & 4095)) {
+    PlaceStack(m->system, virt, size);
   }
 Finished:
   return virt;
@@ -1606,22 +1593,12 @@ static i64 MremapLocked(struct Machine *m, i64 old, u64 oldsize, u64 newsize,
     return enomem();
   }
   if (!fixed && IsValidAddrSize(old + oldsize, newsize - oldsize) &&
-      IsFullyUnmapped(s, old + oldsize, newsize - oldsize)
-#ifdef BLINK_WINDOW
-      && (old >= kWindowSize || WindowIsFree(old + oldsize, newsize - oldsize))
-#endif
-  ) {
+      IsFullyUnmapped(s, old + oldsize, newsize - oldsize)) {
     return ReserveVirtual(s, old + oldsize, newsize - oldsize, key, -1, 0, 0, 0) == -1 ? -1 : old;
   }
   if (!maymove) return enomem();
 #ifdef BLINK_WINDOW
-  bool flat = old < kWindowSize || (fixed && want < kWindowSize);
-  if (flat && !fixed && (virt = WindowAlloc(newsize)) != -1) {
-    fixed = true;
-    want = virt;
-  }
-#else
-  const bool flat = false;
+  return enomem();  // (memory in the window is where its address says)
 #endif
   virt = want;
   if (!fixed) {
@@ -1630,14 +1607,6 @@ static i64 MremapLocked(struct Machine *m, i64 old, u64 oldsize, u64 newsize,
     if (s->automap >= FLAG_automapend) s->automap = FLAG_automapstart;
   }
   if (ReserveVirtual(s, virt, newsize, key, -1, 0, 0, fixed) == -1) return -1;
-#ifdef BLINK_WINDOW
-  if (flat) {  // a page there is where its address says: it can't move
-    if (!CopyVirtual(s, old, virt, MIN(oldsize, newsize))) {
-      FreeVirtual(s, virt, newsize);
-      return enomem();
-    }
-  } else
-#endif
   if (!MoveVirtual(s, old, virt, MIN(oldsize, newsize))) {  // no memory for tables
     MoveVirtual(s, virt, old, MIN(oldsize, newsize));
     FreeVirtual(s, virt, newsize);

@@ -461,13 +461,6 @@ static bool LoadElf(struct Machine *m,  //
   Elf64_Phdr_ *phdr;
   i64 end = INT64_MIN;
   bool execstack = true;
-#ifdef BLINK_WINDOW
-  {
-    i64 lo, n = GetElfMemorySize(ehdr, esize, &lo);
-    bool dyn = Read16(ehdr->type) == ET_DYN_ && !lo;
-    if (n > 0 && WindowStart(&lo, n) && dyn) m->system->brk = lo;
-  }
-#endif
   elf->aslr = ChooseAslr(ehdr, esize, m->system->brk, &elf->base);
   m->ip = elf->at_entry = elf->aslr + Read64(ehdr->entry);
   m->cs.sel = USER_CS_LINUX;
@@ -521,18 +514,10 @@ static bool LoadElf(struct Machine *m,  //
       WriteErrorString(")\n");
       exit(EXIT_FAILURE_EXEC_FAILED);
     }
-    aslr = elf->aslr ? elf->aslr - (16 * 1024 * 1024) : FLAG_dyninterpaddr;
-#ifdef BLINK_WINDOW
-    {
-      i64 lo, n = GetElfMemorySize(ehdri, st.st_size, &lo);
-      if (n > 0 && (lo = WindowAlloc(n)) != -1) {
-        aslr = lo;
-      } else if (aslr < kWindowSize) {
-        aslr = FLAG_dyninterpaddr;
-      }
-    }
-#endif
-    aslr = ChooseAslr(ehdri, st.st_size, aslr, &elf->at_base);
+    aslr = ChooseAslr(
+        ehdri, st.st_size,
+        elf->aslr ? elf->aslr - (16 * 1024 * 1024) : FLAG_dyninterpaddr,
+        &elf->at_base);
     m->ip = elf->at_base + Read64(ehdri->entry);
     for (prot = i = 0; i < Read16(ehdri->phnum); ++i) {
       phdr = GetElfProgramHeaderAddress(ehdri, st.st_size, i);
@@ -892,15 +877,12 @@ error: unsupported executable; we need:\n\
     stack = HasLinearMapping() && FLAG_vabits <= 47 && !kSkew
                 ? 0
                 : kStackTop - kStackSize;
-#ifdef BLINK_WINDOW
-    i64 at;
-    if ((at = WindowAlloc(kStackSize)) != -1) stack = at;
-#endif
     if ((stack = ReserveVirtual(
              m->system, stack, kStackSize,
              PAGE_FILE | PAGE_U | PAGE_RW | (execstack ? 0 : PAGE_XD), -1, 0, 0,
              0)) != -1) {
       unassert(AddFileMap(m->system, stack, kStackSize, "[stack]", -1));
+      PlaceStack(m->system, stack, kStackSize);
       // (the last page stays empty: what is near the stack pointer is all stack, see wasmjit.c kStkMargin)
       Put64(m->sp, stack + kStackSize - 4096);
     } else {

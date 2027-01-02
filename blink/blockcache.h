@@ -180,11 +180,9 @@ struct BlockCache {
   i32 *freeslots;  // slots of regions dropped since, for new ones
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
-#ifdef BLINK_WINDOW
-  i64 flatlen;   // flat memory (memorymalloc.c): bytes from g_winlow on that loads may try, less margins; 0 = none
-  i64 stk[2];    // the stack, all of it at its slots, writable and no code: first address and bytes, less margins
-  bool nostk;    // the stack is somewhere else
-#endif
+  i64 stk[2];    // the stack where it is in one piece, writable and no code: first address and bytes, less margins
+  u32 stkdelta;  // what to add to an address there
+  bool nostk;    // the stack is not like that
   struct JitEntry *jit;  // [jmask + 1], zeroed: an entry with slot 0 is not callable
   u32 jmask;
   u32 njit;              // entries in use

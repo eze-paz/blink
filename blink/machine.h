@@ -532,6 +532,8 @@ int LoadInstruction2(struct Machine *, u64);
 void ExecuteInstruction(struct Machine *);
 u64 AllocatePageTable(struct System *);
 u64 AllocateAnonymousPage(struct System *);
+void PlaceStack(struct System *, i64, i64);
+bool IsStackPage(struct System *, i64, u32 *);
 void FreeAnonymousPage(struct System *, u8 *);
 u64 ReadLazyPage(struct System *, u8 *, u64);
 void DropLazyPage(struct System *, u64);
@@ -566,19 +568,6 @@ char *FormatProcMaps(struct Machine *, size_t *);
 extern char *g_guest_cmdline;
 extern size_t g_guest_cmdline_len;
 i64 FindVirtual(struct System *, i64, i64);
-#ifdef BLINK_WINDOW
-extern u8 *g_winbase;
-extern i64 g_winlow;
-extern bool g_flat;
-i64 WindowAlloc(i64);
-bool WindowStart(i64 *, i64);
-bool WindowIsFree(i64, i64);
-bool IsForWindow(i64, int, int);
-bool IsFlatPage(i64, u64);
-bool CopyVirtual(struct System *, i64, i64, i64);
-void WindowFork(bool, bool);
-bool WindowFault(struct System *, i64, u8 *, u64);
-#endif
 int FreeVirtual(struct System *, i64, i64);
 void CleanseMemory(struct System *, size_t);
 void LoadArgv(struct Machine *, char *, char *, char **, char **, u8[16]);
