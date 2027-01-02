@@ -214,7 +214,7 @@ bool WindowStart(i64 *virt, i64 size) {
   static bool tried;
   struct rlimit lim;
   if (HasLinearMapping()) return false;
-  size = ROUNDUP(size, 65536) + kBrkRoom;
+  size = ROUNDUP(size, 65536) + (getenv("BLINK_BRK") ? (i64)atoi(getenv("BLINK_BRK")) << 20 : kBrkRoom);
   if (!tried) {
     tried = true;
     // half of what the host can give at most: these pages can't be swapped out. Hosts with little
@@ -2397,7 +2397,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           }
 #endif
           // (rss_delta is 0 when as many pages came as went: threads still have to forget the old ones)
-          InvalidateSystem(s, replaced || mutated || rss_delta,
+          // (new pages where there were none: nobody has to forget anything)
+          InvalidateSystem(s, replaced || mutated || (rss_delta && !slots),
                            executable_code_was_made_non_executable);
           LiveDrop();
           return result;
