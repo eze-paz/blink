@@ -1954,6 +1954,9 @@ static void RemoveVirtual(struct System *s, i64 virt, i64 size,
             HasLinearMapping()) {
           AddPageToRanges(ranges, virt, end);
         }
+#ifdef BLINK_WINDOW
+        if (WindowOwns(virt, 4096)) WindowMark(virt, 4096, true);
+#endif
         *address_space_was_mutated = true;
         --*vss_delta;
       }
@@ -2559,11 +2562,6 @@ int FreeVirtual(struct System *s, i64 virt, i64 size) {
     }
   }
   free(ranges.p);
-#ifdef BLINK_WINDOW
-  for (i64 a = MAX(virt, 0); a < MIN(virt + size, g_wintop); a += 4096) {
-    if (WindowOwns(a, 4096)) WindowMark(a, 4096, true);
-  }
-#endif
   s->vss += vss_delta;
   s->rss += rss_delta;
   s->memchurn -= vss_delta;
