@@ -4888,28 +4888,26 @@ struct JitEntry *JitEntryFor(struct BlockCache *bc, u64 pc) {
 }
 
 u16 *JitHeatFor(struct BlockCache *bc, u64 pc) {
-  return bc->heat + ((pc ^ (pc >> 13)) & (BLINK_JIT_ENTRIES - 1));
+  return bc->heat + ((pc ^ (pc >> 13)) & (BLINK_JIT_HEAT - 1));
 }
 
-static u32 JtKnob(int i) {  // experiment: entries to start with, entries per block (when it grows), most entries
-  static u32 k[3];
-  static const char *const name[] = {"BLINK_JTMIN", "BLINK_JTLOAD", "BLINK_JTMAX"};
-  static const u32 def[] = {BLINK_JIT_ENTRIES0, 2, BLINK_JIT_ENTRIES};
-  if (!k[i]) k[i] = getenv(name[i]) ? atoi(getenv(name[i])) : def[i];
-  return k[i];
-}
 bool NewJitTable(struct BlockCache *bc) {
-  bc->jmask = JtKnob(0) - 1;
-  return !!(bc->jit = (struct JitEntry *)calloc(bc->jmask + 1, sizeof(struct JitEntry)));
+  bc->jmask = BLINK_JIT_ENTRIES0 - 1;
+  return !!(bc->jit = (struct JitEntry *)calloc(BLINK_JIT_ENTRIES0, sizeof(struct JitEntry)));
 }
 
-// a thread's table grows with what it has translated: most threads translate little. Only the
-// dispatcher comes here and nothing is queued, so no one holds an entry.
+// a thread's table grows with what it has translated: most threads translate little. It stays mostly
+// empty, as a block whose entry goes to another is interpreted until it is hot again, and then translated
+// once more.
+static bool JitTableFull(struct BlockCache *bc) {
+  return bc->njit * 8 > bc->jmask && bc->jmask + 1 < BLINK_JIT_ENTRIES;
+}
+// Only the dispatcher comes here and nothing is queued, so no one holds an entry.
 static void GrowJitTable(struct BlockCache *bc) {
   unsigned i;
   u32 mask = bc->jmask * 4 + 3;
   struct JitEntry *j, *old = bc->jit, *neu;
-  if (bc->njit * JtKnob(1) <= bc->jmask || mask >= JtKnob(2)) return;
+  if (!JitTableFull(bc)) return;  // (flushing the queue may have dropped everything)
   if (!(neu = (struct JitEntry *)calloc(mask + 1, sizeof(*neu)))) return;
   bc->jit = neu;
   bc->njit = 0;
@@ -4973,7 +4971,6 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
 
 static _Thread_local struct SrcBlock g_tmp[BLINK_REGION_FIRST];  // blocks decoded for a region
 
-static u32 JtKnob(int);
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct SrcBlock *tmp = g_tmp;
   struct Src s[BLINK_REGION_FIRST];
@@ -4981,7 +4978,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct JitRegion *rg;
   struct JitEntry *j;
   if (bc->rgen != bc->gen) DropRegions(m, bc);
-  if (bc->njit * JtKnob(1) > bc->jmask && bc->jmask + 1 < JtKnob(2)) {
+  if (JitTableFull(bc)) {
     JitFlushQueue(m, bc);
     GrowJitTable(bc);
   }

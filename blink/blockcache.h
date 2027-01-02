@@ -18,10 +18,13 @@
 #define BLINK_JIT_HOT 2000  // a block run this often is queued for translation (1000: a page 0.7 s of 14 sooner, for 290 MB more; 32: 14,700 modules for one page, slower than not translating)
 #endif
 #ifndef BLINK_JIT_ENTRIES
-#define BLINK_JIT_ENTRIES 65536  // most translated blocks kept per thread (power of 2)
+#define BLINK_JIT_ENTRIES 1048576  // most entries of a thread's table of translated blocks (power of 2)
 #endif
 #ifndef BLINK_JIT_ENTRIES0
 #define BLINK_JIT_ENTRIES0 1024  // ... and what the table starts with (it grows by 4)
+#endif
+#ifndef BLINK_JIT_HEAT
+#define BLINK_JIT_HEAT 65536  // run counters of blocks not translated yet, per thread (power of 2)
 #endif
 #ifndef BLINK_JIT_SLOTS
 #define BLINK_JIT_SLOTS 65536  // function-table slots per thread; full = flush all
@@ -185,7 +188,7 @@ struct BlockCache {
   u32 njit;              // entries in use
   u32 ngrown;
   struct JitRegion *grown[BLINK_JIT_BATCH];  // made anew by JitGrow, not compiled yet
-  u16 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitHeatFor)
+  u16 heat[BLINK_JIT_HEAT];  // runs through the interpreter, by pc (JitHeatFor)
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
