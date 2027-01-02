@@ -2288,9 +2288,6 @@ static bool BuildBlock(struct Machine *m, struct BlockCache *bc, struct Block *b
   b->n = n;
   b->gen = bc->gen;
   b->pc = pc;
-#ifdef BLINK_WASMJIT
-  HotSeen(m, bc, pc);
-#endif
   return true;
 }
 

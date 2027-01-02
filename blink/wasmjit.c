@@ -4649,8 +4649,6 @@ static void DropRegions(struct Machine *m, struct BlockCache *bc) {
   bc->ngrown = 0;
   bc->njit = 0;
   while (bc->regions) FreeRegion(bc, bc->regions);
-  free(bc->hotdone);
-  bc->hotdone = 0;
   bc->slotused = 0;
   bc->nfree = 0;
   bc->grow = 0;
@@ -4822,10 +4820,6 @@ static bool IsNoPc(u64 pc) {
   return false;
 }
 
-static void HotNote(struct Machine *, struct BlockCache *, struct JitRegion *);
-static bool HotBuild(struct Machine *, struct BlockCache *, u64);
-
-static pthread_mutex_t_ g_hotlock;
 void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
   unsigned i, n, fresh, nf, s;
   int rc;
@@ -4876,7 +4870,6 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
     if (old) old->neu = 0;
     if (!rc) {
       Enter(bc, q[i], slot[i], old);
-      HotNote(m, bc, q[i]);
       FreeRegion(bc, old);
     } else {
       FreeRegion(bc, q[i]);
@@ -4898,19 +4891,25 @@ u16 *JitHeatFor(struct BlockCache *bc, u64 pc) {
   return bc->heat + ((pc ^ (pc >> 13)) & (BLINK_JIT_ENTRIES - 1));
 }
 
+static u32 JtKnob(int i) {  // experiment: entries to start with, entries per block (when it grows), most entries
+  static u32 k[3];
+  static const char *const name[] = {"BLINK_JTMIN", "BLINK_JTLOAD", "BLINK_JTMAX"};
+  static const u32 def[] = {BLINK_JIT_ENTRIES0, 2, BLINK_JIT_ENTRIES};
+  if (!k[i]) k[i] = getenv(name[i]) ? atoi(getenv(name[i])) : def[i];
+  return k[i];
+}
 bool NewJitTable(struct BlockCache *bc) {
-  bc->jmask = (getenv("BLINK_HOTTAB") ? BLINK_JIT_ENTRIES : BLINK_JIT_ENTRIES0) - 1;
+  bc->jmask = JtKnob(0) - 1;
   return !!(bc->jit = (struct JitEntry *)calloc(bc->jmask + 1, sizeof(struct JitEntry)));
 }
 
 // a thread's table grows with what it has translated: most threads translate little. Only the
 // dispatcher comes here and nothing is queued, so no one holds an entry.
-static void GrowJitTable(struct BlockCache *bc, u32 more) {
+static void GrowJitTable(struct BlockCache *bc) {
   unsigned i;
   u32 mask = bc->jmask * 4 + 3;
   struct JitEntry *j, *old = bc->jit, *neu;
-  if ((bc->njit + more) * 2 <= bc->jmask || mask >= BLINK_JIT_ENTRIES) return;
-  while ((bc->njit + more) * 2 > mask && mask * 4 + 3 < BLINK_JIT_ENTRIES) mask = mask * 4 + 3;
+  if (bc->njit * JtKnob(1) <= bc->jmask || mask >= JtKnob(2)) return;
   if (!(neu = (struct JitEntry *)calloc(mask + 1, sizeof(*neu)))) return;
   bc->jit = neu;
   bc->njit = 0;
@@ -4974,6 +4973,7 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
 
 static _Thread_local struct SrcBlock g_tmp[BLINK_REGION_FIRST];  // blocks decoded for a region
 
+static u32 JtKnob(int);
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct SrcBlock *tmp = g_tmp;
   struct Src s[BLINK_REGION_FIRST];
@@ -4981,16 +4981,12 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct JitRegion *rg;
   struct JitEntry *j;
   if (bc->rgen != bc->gen) DropRegions(m, bc);
-  if (bc->njit * 2 > bc->jmask && bc->jmask + 1 < BLINK_JIT_ENTRIES) {
+  if (bc->njit * JtKnob(1) > bc->jmask && bc->jmask + 1 < JtKnob(2)) {
     JitFlushQueue(m, bc);
-    GrowJitTable(bc, 0);
+    GrowJitTable(bc);
   }
   j = JitEntryFor(bc, b->pc);
   if (j->queued) JitFlushQueue(m, bc);  // the entry is wanted for another block
-  if (HotBuild(m, bc, b->pc)) {
-    b->jit = 1;
-    return;
-  }
   if (!JitDecodeBlock(m, tmp, b->pc, false)) {  // it has a system call
     b->jit = -1;
     return;
@@ -5187,7 +5183,6 @@ void ForgetWasmJit(struct Machine *m) {
   struct BlockCache *bc;
   // (another thread of the parent's may have held it)
   unassert(!pthread_mutex_init(&g_wbufs_lock, 0));
-  unassert(!pthread_mutex_init(&g_hotlock, 0));
   if (!(bc = m->bcache)) return;
   ++bc->gen;
   DropRegions(m, bc);
@@ -5207,266 +5202,9 @@ void FreeWasmJit(struct Machine *m) {  // the thread ends
   m->bcache->jit = 0;
   free(m->bcache->freeslots);
   m->bcache->freeslots = 0;
-  free(m->bcache->hotdone);
-  m->bcache->hotdone = 0;
   if (m != g_machine) return;  // (the decoding buffers are this thread's own)
   for (i = 0; i < BLINK_REGION_FIRST; ++i) free(g_tmp[i].i);
   memset(g_tmp, 0, sizeof(g_tmp));
-}
-
-// ---- hot list (experiment, sw-aot) ----
-// The regions a run of a program ended up with, by file and offset. BLINK_HOTREC=file: write them, at most
-// every 5 s and at exit. BLINK_HOTLIST=file: a block that heads one is translated as that region after
-// BLINK_HOTRUNS (1) runs instead of JitHot(), in one module with those recorded after it (BLINK_HOTAHEAD
-// of them, 31), which mostly run soon after. Blocks are decoded from the memory that is there: a wrong
-// list costs time, never correctness.
-
-#include <time.h>
-struct HotRec {  // references: file << 40 | offset in it
-  u32 nb, nd;
-  u64 a[];  // nb blocks, the head first; nd pairs (struct JitDyn)
-};
-struct HotSet {
-  struct HotRec **r;  // in the order they were first seen
-  u32 n, *map, mask;  // by head: index + 1
-};
-static struct {
-  _Atomic(int) state;  // 0 nothing known; 2 ready
-  struct {
-    char *path;
-    _Atomic(u64) delta;  // address - offset where it was last seen, 0 = not seen
-  } file[1024];          // [1..nfile]
-  _Atomic(u32) nfile;
-  struct HotSet have, rec;
-  const char *out;
-  int ahead, runs;
-  struct Machine *only;  // BLINK_HOTMAIN: the first thread, the one that uses the list
-  i64 wrote;
-  _Atomic(u32) built, builds;
-} g_hot;
-static pthread_mutex_t_ g_hotlock = PTHREAD_MUTEX_INITIALIZER_;
-
-static i64 HotNow(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-static u32 *HotSlot(struct HotSet *h, u64 ref) {
-  u32 i = (ref * 0x9E3779B97F4A7C15ull) >> 40;
-  while (h->map[i & h->mask] && h->r[h->map[i & h->mask] - 1]->a[0] != ref) ++i;
-  return h->map + (i & h->mask);
-}
-static void HotPut(struct HotSet *h, struct HotRec *r) {
-  u32 i, *p;
-  if (!h->map || h->n * 2 > h->mask) {
-    h->mask = h->map ? h->mask * 2 + 1 : 4095;
-    free(h->map);
-    unassert((h->map = (u32 *)calloc(h->mask + 1, 4)));
-    unassert((h->r = (struct HotRec **)realloc(h->r, (h->mask + 1) * sizeof(*h->r))));
-    for (i = 0; i < h->n; ++i) *HotSlot(h, h->r[i]->a[0]) = i + 1;
-  }
-  p = HotSlot(h, r->a[0]);
-  if (!*p) {
-    h->r[h->n] = r;
-    *p = ++h->n;
-  } else if (r->nb >= h->r[*p - 1]->nb) {
-    free(h->r[*p - 1]);
-    h->r[*p - 1] = r;
-  } else {
-    free(r);
-  }
-}
-static u32 HotFile(const char *path, u32 len) {  // its number (under g_hotlock)
-  u32 i;
-  for (i = 1; i <= g_hot.nfile; ++i) {
-    if (strlen(g_hot.file[i].path) == len && !memcmp(g_hot.file[i].path, path, len)) return i;
-  }
-  if (i == ARRAYLEN(g_hot.file) || !(g_hot.file[i].path = strndup(path, len))) return 0;
-  g_hot.nfile = i;
-  return i;
-}
-static void HotRead(const char *path) {
-  FILE *f;
-  long z;
-  u8 *b, *p, *e;
-  u32 i, n, names[ARRAYLEN(g_hot.file) + 1] = {0};
-  struct HotRec *r;
-  if (!(f = fopen(path, "rb"))) return;
-  fseek(f, 0, SEEK_END), z = ftell(f), fseek(f, 0, SEEK_SET);
-  b = p = (u8 *)malloc(z);
-  e = p + fread(p, 1, z, f);
-  fclose(f);
-  n = Read32(p), p += 4;
-  for (i = 1; i <= n; ++i, p += 4 + Read32(p)) names[i] = HotFile((char *)p + 4, Read32(p));
-  while (p + 8 <= e) {
-    n = Read32(p) + 2 * Read32(p + 4);
-    r = (struct HotRec *)malloc(sizeof(*r) + n * 8);
-    memcpy(r, p, 8 + n * 8), p += 8 + n * 8;
-    for (i = 0; i < n; ++i) r->a[i] = (u64)names[r->a[i] >> 40] << 40 | (r->a[i] & 0xffffffffffull);
-    HotPut(&g_hot.have, r);
-  }
-  free(b);
-}
-static void HotWrite(void) {  // (under g_hotlock)
-  FILE *f;
-  u32 i, n;
-  if (!(f = fopen(g_hot.out, "wb"))) return;
-  n = g_hot.nfile;
-  fwrite(&n, 1, 4, f);
-  for (i = 1; i <= g_hot.nfile; ++i) {
-    n = strlen(g_hot.file[i].path);
-    fwrite(&n, 1, 4, f), fwrite(g_hot.file[i].path, 1, n, f);
-  }
-  for (i = 0; i < g_hot.rec.n; ++i) {
-    fwrite(g_hot.rec.r[i], 8, 1 + g_hot.rec.r[i]->nb + 2 * g_hot.rec.r[i]->nd, f);
-  }
-  fclose(f);
-  g_hot.wrote = HotNow();
-}
-static void HotInit(struct Machine *m) {
-  LOCK(&g_hotlock);
-  if (!g_hot.state) {
-    g_hot.ahead = getenv("BLINK_HOTAHEAD") ? atoi(getenv("BLINK_HOTAHEAD")) : 31;
-    g_hot.runs = getenv("BLINK_HOTRUNS") ? atoi(getenv("BLINK_HOTRUNS")) : 1;
-    g_hot.out = getenv("BLINK_HOTREC");
-    g_hot.only = getenv("BLINK_HOTMAIN") ? m : 0;
-    if (getenv("BLINK_HOTLIST")) HotRead(getenv("BLINK_HOTLIST"));
-    g_hot.state = 2;
-  }
-  UNLOCK(&g_hotlock);
-}
-
-static u64 HotRef(struct Machine *m, struct BlockCache *bc, u64 pc) {  // 0 = not in a file
-  struct FileMap *fm;
-  if (pc - bc->hlo >= bc->hhi - bc->hlo) {
-    LOCK(&m->system->mmap_lock);
-    if ((fm = GetFileMap(m->system, pc)) && fm->offset >= 0) {
-      LOCK(&g_hotlock);
-      bc->hfile = HotFile(fm->path, strlen(fm->path));
-      UNLOCK(&g_hotlock);
-      bc->hlo = fm->virt, bc->hhi = fm->virt + fm->size, bc->hdelta = fm->virt - fm->offset;
-      g_hot.file[bc->hfile].delta = bc->hdelta;
-    } else {
-      bc->hfile = 0, bc->hlo = pc & -4096, bc->hhi = bc->hlo + 4096;
-    }
-    UNLOCK(&m->system->mmap_lock);
-  }
-  return bc->hfile ? (u64)bc->hfile << 40 | (pc - bc->hdelta) : 0;
-}
-static u64 HotAt(u64 ref) {  // 0 = its file hasn't been seen
-  u64 d = g_hot.file[ref >> 40].delta;
-  return ref >> 40 && d ? (ref & 0xffffffffffull) + d : 0;
-}
-
-// this thread just decoded the block at pc
-void HotSeen(struct Machine *m, struct BlockCache *bc, u64 pc) {
-  u64 ref;
-  u16 *heat;
-  u32 i;
-  if (!g_hot.state) HotInit(m);
-  if (!g_hot.have.n || (g_hot.only && g_hot.only != m)) return;
-  if (!(ref = HotRef(m, bc, pc)) || !(i = *HotSlot(&g_hot.have, ref))) return;
-  if (bc->hotdone && bc->hotdone[i - 1]) return;
-  heat = JitHeatFor(bc, pc);
-  if (*heat < JitHot() - g_hot.runs) *heat = JitHot() - g_hot.runs;
-}
-
-static struct JitRegion *HotRegion(struct Machine *m, struct BlockCache *bc, const struct HotRec *r) {
-  struct Src s[BLINK_REGION];
-  struct SrcBlock *tmp;
-  struct JitDyn dyn[BLINK_REGION_DYN];
-  struct JitRegion *rg = 0;
-  u32 i, nb = 0, nd = 0;
-  u64 x;
-  if (!(tmp = (struct SrcBlock *)calloc(r->nb, sizeof(*tmp)))) return 0;
-  for (i = 0; i < r->nb; ++i) {
-    if (!(x = HotAt(r->a[i])) || !TakeBlock(m, bc, x, 0, tmp + i)) {
-      if (!i) goto done;
-      continue;
-    }
-    s[nb].pc = x, s[nb].ins = tmp[i].i, s[nb].n = tmp[i].n, ++nb;
-  }
-  for (i = 0; i < r->nd; ++i) {
-    dyn[nd].from = HotAt(r->a[r->nb + i * 2]), dyn[nd].to = HotAt(r->a[r->nb + i * 2 + 1]);
-    if (dyn[nd].from && dyn[nd].to && SrcIndex(s, nb, dyn[nd].to) >= 0) ++nd;
-  }
-  rg = MakeRegion(bc, s, nb, dyn, nd);
-done:
-  for (i = 0; i < r->nb; ++i) free(tmp[i].i);
-  free(tmp);
-  return rg;
-}
-
-// pc is the head of a listed region: translate it and the ones after it in the list
-static bool HotBuild(struct Machine *m, struct BlockCache *bc, u64 pc) {
-  u32 i, k, blocks = 0;
-  u64 x, ref;
-  struct JitEntry *j;
-  struct JitRegion *rg;
-  if (!g_hot.have.n || (g_hot.only && g_hot.only != m)) return false;
-  if (!(ref = HotRef(m, bc, pc)) || !(i = *HotSlot(&g_hot.have, ref))) return false;
-  --i;
-  if (bc->hotdone && bc->hotdone[i]) return false;
-  JitFlushQueue(m, bc);
-  if (!bc->hotdone && !(bc->hotdone = (u8 *)calloc(g_hot.have.n, 1))) return false;
-  k = MIN((u64)g_hot.have.n, (u64)i + 1 + g_hot.ahead);
-  if (k == g_hot.have.n && g_hot.ahead > 65535) i = 0;  // all of it
-  for (x = i; x < k; ++x) {
-    if (!bc->hotdone[x] && HotAt(g_hot.have.r[x]->a[0])) blocks += g_hot.have.r[x]->nb;
-  }
-  GrowJitTable(bc, blocks);
-  for (; i < k; ++i) {
-    if (bc->hotdone[i] || !(x = HotAt(g_hot.have.r[i]->a[0]))) continue;
-    j = JitEntryFor(bc, x);
-    if (j->queued) JitFlushQueue(m, bc);
-    bc->hotdone[i] = 1;
-    if (!(rg = HotRegion(m, bc, g_hot.have.r[i]))) continue;
-    j->rg = rg, j->pc = x, j->gen = bc->gen, j->slot = 0, j->queued = true;
-    bc->queue[bc->nqueue++] = j;
-    ++g_hot.built;
-    if (bc->nqueue == BLINK_JIT_BATCH) JitFlushQueue(m, bc);
-  }
-  JitFlushQueue(m, bc);
-  ++g_hot.builds;
-  if (!(g_hot.builds & (g_hot.builds - 1)) || !(g_hot.builds & 255)) {
-    fprintf(stderr, "T hot tid %d: %u regions listed, built %u in %u goes\n", m->tid, g_hot.have.n, g_hot.built, g_hot.builds);
-  }
-  return IsLive(bc, JitEntryFor(bc, pc), pc);
-}
-
-static void HotNote(struct Machine *m, struct BlockCache *bc, struct JitRegion *rg) {
-  u32 i;
-  u64 x;
-  struct HotRec *r;
-  if (!g_hot.out || m->system->isfork) return;
-  if (!(r = (struct HotRec *)malloc(sizeof(*r) + (rg->nb + 2 * rg->ndyn) * 8))) return;
-  if (!(r->a[0] = HotRef(m, bc, rg->head))) {
-    free(r);
-    return;
-  }
-  for (r->nb = 1, i = 0; i < rg->nb; ++i) {
-    if (rg->pc[i] != rg->head && (x = HotRef(m, bc, rg->pc[i]))) r->a[r->nb++] = x;
-  }
-  for (r->nd = i = 0; i < rg->ndyn; ++i) {
-    u64 from = HotRef(m, bc, rg->dyn[i].from), to = HotRef(m, bc, rg->dyn[i].to);
-    if (from && to) r->a[r->nb + 2 * r->nd] = from, r->a[r->nb + 2 * r->nd++ + 1] = to;
-  }
-  LOCK(&g_hotlock);
-  HotPut(&g_hot.rec, r);
-  if (HotNow() - g_hot.wrote > 5000) HotWrite();
-  UNLOCK(&g_hotlock);
-}
-
-void HotExit(struct Machine *m) {
-  if (m->system->isfork) return;
-  if (g_hot.out) {
-    LOCK(&g_hotlock);
-    HotWrite();
-    UNLOCK(&g_hotlock);
-  }
-  if (g_hot.have.n) {
-    fprintf(stderr, "T hot list %u regions, built %u in %u goes\n", g_hot.have.n, g_hot.built, g_hot.builds);
-  }
 }
 
 #endif /* BLINK_BLOCKCACHE && BLINK_WASMJIT */

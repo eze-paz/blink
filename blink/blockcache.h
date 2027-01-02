@@ -186,9 +186,6 @@ struct BlockCache {
   u32 ngrown;
   struct JitRegion *grown[BLINK_JIT_BATCH];  // made anew by JitGrow, not compiled yet
   u16 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitHeatFor)
-  u64 hlo, hhi, hdelta;  // addresses of the file looked up last (HotRef), address - offset in it
-  u32 hfile;             // ... its number, 0 = not a file's
-  u8 *hotdone;           // [listed regions] this thread has translated it
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
@@ -239,8 +236,6 @@ void JitGrow(struct Machine *, struct BlockCache *);
 void FreeWasmJit(struct Machine *);
 void JitFlushQueue(struct Machine *, struct BlockCache *);
 void JitResetTlb(struct BlockCache *);
-void HotSeen(struct Machine *, struct BlockCache *, u64);
-void HotExit(struct Machine *);
 bool JitDecodeBlock(struct Machine *, struct SrcBlock *, u64, bool);
 bool JitStale(struct Machine *, struct JitEntry *);
 extern _Atomic(unsigned) g_jitepoch;
