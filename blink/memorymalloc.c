@@ -2691,6 +2691,11 @@ static struct WinFile *NewWinFile(void) {
 static void WindowFile(i64 virt, i64 end, int fd, i64 offset) {
   i64 a;
   struct WinFile *f, *g;
+  int spk = getenv("SPK") ? atoi(getenv("SPK")) : 0;
+  if (spk == 1) return;
+  if (spk == 3) { struct stat st; VfsFstat(fd, &st); return; }
+  if (spk == 4) { int k = VfsFcntl(fd, F_DUPFD_CLOEXEC, kLazyFd); return; }
+  if (spk == 2 && ((virt + 65535) & -65536) + 65536 > end) return;
   // (a library is mapped whole, and then its parts over that: no page may be in two of these)
   for (f = g_winfiles; f < g_winfiles + ARRAYLEN(g_winfiles); ++f) {
     if (!f->left || f->end <= virt || f->virt >= end) continue;

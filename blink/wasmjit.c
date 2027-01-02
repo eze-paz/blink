@@ -5258,8 +5258,6 @@ static bool FindStack(struct Machine *m, i64 sp) {
     if ((u64)(sp - bc->stk[0]) < (u64)bc->stk[1]) return true;
   }
   bc->stk[0] = bc->stk[1] = 0;
-  { u64 pt = FindPageTableEntry(m, sp & -4096);
-  fprintf(stderr, "SPIKE nostk tid %d sp %llx lo %llx hi %llx pt %llx flat %d ip %llx njit %d\n", m->tid, sp, lo, hi, pt, g_flat, m->ip, bc->njit); }
   bc->nostk = true;
   ++bc->gen;  // translate all anew
   return false;
