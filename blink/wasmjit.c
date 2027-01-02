@@ -356,6 +356,7 @@ static void If(struct Em *e, u8 blocktype) {
 // sake of the call on its slow path.
 static void Hint(struct Em *e, bool likely) {  // for the if that comes next
   u32 at = e->c->n;
+  if (!e->hints) return;  // (next, the probes)
   WBytes(e->hints, &at, sizeof(at));
   WB(e->hints, likely);
 }
