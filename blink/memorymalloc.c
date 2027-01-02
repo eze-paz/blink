@@ -214,12 +214,12 @@ bool WindowStart(i64 *virt, i64 size) {
   static bool tried;
   struct rlimit lim;
   if (HasLinearMapping()) return false;
-  size = ROUNDUP(size, 65536) + (getenv("BLINK_BRK") ? (i64)atoi(getenv("BLINK_BRK")) << 20 : kBrkRoom);
+  size = ROUNDUP(size, 65536) + kBrkRoom;
   if (!tried) {
     tried = true;
     // half of what the host can give at most: these pages can't be swapped out. Hosts with little
     // (phones) go without.
-    if (getenv("BLINK_FLAT") && !atoi(getenv("BLINK_FLAT"))) return false;
+    if (getenv("BLINK_NOFLAT")) return false;
     if (getrlimit(RLIMIT_AS, &lim) || lim.rlim_cur < 0x40000000) return false;
     g_wincap = MIN(lim.rlim_cur, kWindowSize) / 2 >> 12;
     if ((want & 65535) || want < 65536 || (u64)size >> 12 > g_wincap) return false;
@@ -287,15 +287,10 @@ static bool IsElfFile(int fd) {
   errno = err;
   return res;
 }
-static i64 BigReserve(void) {
-  static i64 v;
-  if (!v) v = getenv("BLINK_RES") ? (i64)atoi(getenv("BLINK_RES")) << 20 : kBigReserve;
-  return v;
-}
 // may a new private map be in flat memory? Of files only programs: they are read at once
 bool IsForWindow(i64 size, int prot, int fd) {
   return g_flat && (prot & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC) &&
-         (prot || size <= BigReserve()) && (fd == -1 || IsElfFile(fd));
+         (prot || size <= kBigReserve) && (fd == -1 || IsElfFile(fd));
 }
 
 // [virt, end) was mapped
@@ -2229,8 +2224,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   }
 
   int lazy = -1;
-  i64 offset0 = offset;
-  (void)offset0;
+#ifdef BLINK_WINDOW
+  const i64 offset0 = offset;
+#endif
   if (fd != -1 && !shared && !slots) lazy = GetLazyFile(fd, offset, pages);
 
   // a shared map is ONE host map of the whole range, its guest pages pointing into it: a host map per 4 KiB page
@@ -2691,11 +2687,6 @@ static struct WinFile *NewWinFile(void) {
 static void WindowFile(i64 virt, i64 end, int fd, i64 offset) {
   i64 a;
   struct WinFile *f, *g;
-  int spk = getenv("SPK") ? atoi(getenv("SPK")) : 0;
-  if (spk == 1) return;
-  if (spk == 3) { struct stat st; VfsFstat(fd, &st); return; }
-  if (spk == 4) { int k = VfsFcntl(fd, F_DUPFD_CLOEXEC, kLazyFd); return; }
-  if (spk == 2 && ((virt + 65535) & -65536) + 65536 > end) return;
   // (a library is mapped whole, and then its parts over that: no page may be in two of these)
   for (f = g_winfiles; f < g_winfiles + ARRAYLEN(g_winfiles); ++f) {
     if (!f->left || f->end <= virt || f->virt >= end) continue;
