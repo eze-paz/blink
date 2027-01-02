@@ -90,6 +90,12 @@ static u64 TrackHostPage(u8 *ptr) {
 static bool IsZeroPage(const u8 *);
 #ifdef BLINK_WINDOW
 static void SlotPoison(i64, bool);
+static void WindowWritten(i64);
+static void WindowFile(i64, i64, int, i64);
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#define MADV_KEEPONFORK 19
+#endif
 #endif
 
 #ifdef BLINK_WINDOW
@@ -216,9 +222,9 @@ bool WindowStart(i64 *virt, i64 size) {
     g_winlow = want;
     g_flat = true;
     WindowTake(want, size);
-  } else if (!g_flat) {
+  } else if (!g_winbase) {
     return false;
-  } else if (!WindowIsFree(want, size)) {  // (another program in the same process)
+  } else if (g_flat = true, !WindowIsFree(want, size)) {  // (another program in the same process)
     g_brkroom = g_brkroomend = 0;
     if (*virt || (at = WindowAlloc(size)) == -1) {
       g_flat = false;
@@ -1835,6 +1841,7 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
     s->memstat.committed -= 1;
 #ifdef BLINK_WINDOW
     if (IsAtSlot(virt, entry)) {
+      WindowWritten(virt & -4096);
       SlotPoison(virt & -4096, false);
       --*rss_delta;
       return false;
@@ -2362,6 +2369,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       Mapped:
         if (virt >= end) {
 #ifdef BLINK_WINDOW
+          if (slots && fd != -1 && !(flags & PAGE_RW)) WindowFile(result, end, fd, offset0);
           if (mine) WindowMapped(result, end, slots, shared || fd != -1 || (flags & PAGE_RW), fd, offset0);
 #endif
           s->rss += rss_delta;
@@ -2640,6 +2648,89 @@ bool IsFullyUnmapped(struct System *s, i64 virt, i64 size) {
 }
 
 #ifdef BLINK_WINDOW
+// A fork would copy all of each library's code. So the pages of files that were never writable, and
+// so are as the file has them, are left out of it (madvise MADV_WIPEONFORK), and the child reads
+// them when they are touched, as without flat memory: which the child then does without, until it
+// executes another program.
+static struct WinFile {
+  i64 virt, end, offset, left;  // left: of its pages, those still in g_winclean
+  int lazy;                     // of which we have that many references
+} g_winfiles[1024];
+static u64 g_winclean[kWindowSize / 4096 / 64];
+
+static bool IsClean(i64 a) {
+  return g_winclean[a >> 18] >> (a >> 12 & 63) & 1;
+}
+
+static void WindowFile(i64 virt, i64 end, int fd, i64 offset) {
+  i64 a;
+  struct WinFile *f;
+  for (f = g_winfiles; f->left; ++f) {
+    if (f == g_winfiles + ARRAYLEN(g_winfiles) - 1) return;
+  }
+  f->virt = virt, f->end = end, f->offset = offset;
+  f->left = (end - virt + 4095) >> 12;
+  if ((f->lazy = GetLazyFile(fd, offset, f->left)) == -1) {
+    f->left = 0;
+    return;
+  }
+  for (a = virt; a < end; a += 4096) g_winclean[a >> 18] |= (u64)1 << (a >> 12 & 63);
+}
+
+static struct WinFile *TakeClean(i64 virt) {  // page virt is no longer one of them
+  struct WinFile *f;
+  g_winclean[virt >> 18] &= ~((u64)1 << (virt >> 12 & 63));
+  for (f = g_winfiles; !f->left || virt < f->virt || virt >= f->end; ++f) {
+    unassert(f < g_winfiles + ARRAYLEN(g_winfiles) - 1);
+  }
+  --f->left;
+  return f;
+}
+static void WindowWritten(i64 virt) {
+  if (IsClean(virt)) PutLazyRef(TakeClean(virt)->lazy, 1);
+}
+
+// the next run of such pages from *virt on, whole pages of the host's; false = no more
+static bool NextClean(i64 *virt, i64 *end) {
+  i64 a, b;
+  for (a = *virt; a < g_wintop; a += 65536) {
+    for (b = a; b < g_wintop && IsClean(b); b += 4096) {
+    }
+    if ((b &= -65536) > a) {
+      *virt = a;
+      *end = b;
+      return true;
+    }
+  }
+  return false;
+}
+
+// before a fork, and after it in the parent and the child
+void WindowFork(struct System *s, bool before, bool child) {
+  i64 a, b;
+  bool is2m;
+  u8 *mi;
+  u64 pt;
+  struct WinFile *f;
+  for (a = g_winlow; NextClean(&a, &b); a = b) {
+    if (!child) {
+      madvise(g_winbase + a, b - a, before ? MADV_WIPEONFORK : MADV_KEEPONFORK);
+      continue;
+    }
+    for (; a < b; a += 4096) {
+      unassert((mi = FindPteSlot(s, a, false, &is2m)) && !is2m);
+      pt = LoadPte(mi);
+      f = TakeClean(a);
+      StorePte(mi, (pt & ~(PAGE_TA | PAGE_HOST | PAGE_ACC)) | PAGE_RSRV | PAGE_LAZY |
+                       (u64)f->lazy << (12 + kLazyPageBits) | (u64)(f->offset + (a - f->virt)));
+      s->rss -= 1;
+      s->memstat.committed -= 1;
+      s->memstat.reserved += 1;
+    }
+  }
+  if (child) g_flat = false;
+}
+
 // Page virt (its entry at mi) gets key's protection, and its bytes go to its slot when it can be read
 // now, or away from there. *was and *now: the entry before and after. false = it is not mapped, or
 // there is no memory
@@ -2684,6 +2775,7 @@ static bool SlotProtect(struct System *s, i64 virt, u8 *mi, u64 key, bool guard,
       if (in) SlotPoison(virt, true);
       continue;
     }
+    if (out || (key & PAGE_RW)) WindowWritten(virt);
     if (in) {
       s->rss += 1;
       if (pt & PAGE_RSRV) {
