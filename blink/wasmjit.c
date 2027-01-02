@@ -5240,6 +5240,7 @@ static struct {
   struct HotSet have, rec;
   const char *out;
   int ahead, runs;
+  struct Machine *only;  // BLINK_HOTMAIN: the first thread, the one that uses the list
   i64 wrote;
   _Atomic(u32) built, builds;
 } g_hot;
@@ -5322,12 +5323,13 @@ static void HotWrite(void) {  // (under g_hotlock)
   fclose(f);
   g_hot.wrote = HotNow();
 }
-static void HotInit(void) {
+static void HotInit(struct Machine *m) {
   LOCK(&g_hotlock);
   if (!g_hot.state) {
     g_hot.ahead = getenv("BLINK_HOTAHEAD") ? atoi(getenv("BLINK_HOTAHEAD")) : 31;
     g_hot.runs = getenv("BLINK_HOTRUNS") ? atoi(getenv("BLINK_HOTRUNS")) : 1;
     g_hot.out = getenv("BLINK_HOTREC");
+    g_hot.only = getenv("BLINK_HOTMAIN") ? m : 0;
     if (getenv("BLINK_HOTLIST")) HotRead(getenv("BLINK_HOTLIST"));
     g_hot.state = 2;
   }
@@ -5361,8 +5363,9 @@ void HotSeen(struct Machine *m, struct BlockCache *bc, u64 pc) {
   u64 ref;
   u16 *heat;
   u32 i;
-  if (!g_hot.state) HotInit();
-  if (!g_hot.have.n || !(ref = HotRef(m, bc, pc)) || !(i = *HotSlot(&g_hot.have, ref))) return;
+  if (!g_hot.state) HotInit(m);
+  if (!g_hot.have.n || (g_hot.only && g_hot.only != m)) return;
+  if (!(ref = HotRef(m, bc, pc)) || !(i = *HotSlot(&g_hot.have, ref))) return;
   if (bc->hotdone && bc->hotdone[i - 1]) return;
   heat = JitHeatFor(bc, pc);
   if (*heat < JitHot() - g_hot.runs) *heat = JitHot() - g_hot.runs;
@@ -5400,7 +5403,8 @@ static bool HotBuild(struct Machine *m, struct BlockCache *bc, u64 pc) {
   u64 x, ref;
   struct JitEntry *j;
   struct JitRegion *rg;
-  if (!g_hot.have.n || !(ref = HotRef(m, bc, pc)) || !(i = *HotSlot(&g_hot.have, ref))) return false;
+  if (!g_hot.have.n || (g_hot.only && g_hot.only != m)) return false;
+  if (!(ref = HotRef(m, bc, pc)) || !(i = *HotSlot(&g_hot.have, ref))) return false;
   --i;
   if (bc->hotdone && bc->hotdone[i]) return false;
   JitFlushQueue(m, bc);
@@ -5424,6 +5428,9 @@ static bool HotBuild(struct Machine *m, struct BlockCache *bc, u64 pc) {
   }
   JitFlushQueue(m, bc);
   ++g_hot.builds;
+  if (!(g_hot.builds & (g_hot.builds - 1)) || !(g_hot.builds & 255)) {
+    fprintf(stderr, "T hot tid %d: %u regions listed, built %u in %u goes\n", m->tid, g_hot.have.n, g_hot.built, g_hot.builds);
+  }
   return IsLive(bc, JitEntryFor(bc, pc), pc);
 }
 
