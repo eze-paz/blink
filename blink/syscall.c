@@ -57,7 +57,6 @@
 #include "blink/assert.h"
 #include "blink/atomic.h"
 #include "blink/bitscan.h"
-#include "blink/blockcache.h"
 #include "blink/bus.h"
 #include "blink/case.h"
 #include "blink/checked.h"
@@ -392,9 +391,6 @@ static void ClearChildTid(struct Machine *m) {
 _Noreturn void SysExitGroup(struct Machine *m, int rc) {
   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
   LOGF("tid %d exit_group(%d)", m->tid, rc);
-#if defined(BLINK_BLOCKCACHE) && defined(BLINK_WASMJIT)
-  JitCopyStat(m);
-#endif
   ClearChildTid(m);
   if (m->system->isfork) {
 #ifndef NDEBUG

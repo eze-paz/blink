@@ -984,17 +984,6 @@ static void AtomicMem(struct Em *e, u8 op, unsigned lg) {
 }
 
 static void FlagsForFault(struct Em *);
-static int C(int);
-static void SyncForMiss(struct Em *e) {
-  // UNSAFE, only to measure what this code costs: 512 a fault doesn't know its instruction, 1024 nor its registers
-  if (C(1024)) return;
-  FlagsForFault(e);
-  if (C(512)) {
-    WriteBack(e, e->dirty);
-  } else {
-    SyncForCall(e);
-  }
-}
 
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
   MemCheck(e, 1u << lg, false);
@@ -1014,7 +1003,8 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
     End(e);
   }
   Else(e);
-  SyncForMiss(e);
+  FlagsForFault(e);
+  SyncForCall(e);
   Get(e, L_M);
   Get(e, L_VA);
   I32(e, lg);
@@ -1041,7 +1031,8 @@ static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
     End(e);
   }
   Else(e);
-  SyncForMiss(e);
+  FlagsForFault(e);
+  SyncForCall(e);
   Get(e, L_M);
   Get(e, L_VA);
   I32(e, lg);
@@ -1403,24 +1394,6 @@ static int Knob(int i) {
   }
   return v[i];
 }
-
-// BLINK_C: experiments on how many copies of the same guest code there are
-//   1 the newest region with a block takes its entry; regions nobody can enter go
-//   2 growth takes no block that is translated elsewhere
-//   4 growth at a block of another region takes that whole region in, which goes (8: too big for that = copy as ever)
-//  16 no growth across calls and rets
-//  64 every region twice, and jumps go to one or the other (128: the same jump code, no second copy)
-// 2048 a block waiting to be compiled in one region isn't put in others
-// 4096 the table of entries is at most a quarter full (16384: an eighth), 8192 and can be 4 times as large
-// 256 a region whose blocks are all in a newer one goes
-static int C(int bit) {
-  static int v = -1;
-  if (v < 0) v = getenv("BLINK_C") ? atoi(getenv("BLINK_C")) : 0;
-  return v & bit;
-}
-static u32 g_stride;       // from a region's table slot to its second copy's
-static u64 g_left, g_ins;  // ways out taken, in regions gone; guest instructions translated
-static unsigned g_mods;
 
 static u32 JitMapSlot(struct JitRegion *rg, u64 pc) {
   return (pc ^ (pc >> 7)) & (rg->nmap - 1);
@@ -4339,7 +4312,8 @@ static struct JitRegion *MakeRegion(struct BlockCache *bc, struct Src *s, unsign
   rg->magic = kJitRegionLive;
   rg->nb = nb, rg->ndyn = ndyn, rg->nsites = 0, rg->slot = 0;
   rg->sites = 0;
-  rg->old = rg->neu = rg->old2 = 0, rg->robbed = false;
+  rg->old = rg->old2 = rg->neu = 0;
+  rg->robbed = false;
   rg->pc = (u64 *)(rg + 1);
   rg->dyn = (struct JitDyn *)(rg->pc + nb);
   rg->ins = (struct BlockInsn *)(rg->dyn + ndyn);
@@ -4372,9 +4346,6 @@ static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg) {
   if (!rg) return;
   unassert(rg->magic == kJitRegionLive);
   rg->magic = kJitRegionDead;
-  if (rg->sites && rg->slot) {
-    for (u32 i = 0; i < rg->nsites; ++i) g_left += rg->sites[i].count;
-  }
   if (rg->next) rg->next->prev = rg->prev;
   if (rg->prev) {
     rg->prev->next = rg->next;
@@ -4454,7 +4425,7 @@ static void RegionBody(struct Em *e) {
 
 // on to the translated block at guest address `pc` (a local), by a tail call, if it is live and nothing
 // needs the dispatcher; else falls through. j: an i32 local to use
-static void JumpTo(struct Em *e, u8 pc, u8 j, u32 *mine) {
+static void JumpTo(struct Em *e, u8 pc, u8 j) {
   struct BlockCache *bc = e->bc;
   GetAt(e, &bc->jit), Mem(e, 0x28, 2, 0), AddG(e);
   Get(e, pc), Get(e, pc), I64(e, 13), Op(e, 0x88), Op(e, 0x85);  // shr_u, xor
@@ -4475,12 +4446,6 @@ static void JumpTo(struct Em *e, u8 pc, u8 j, u32 *mine) {
   Mem(e, 0x36, 2, 0);
   Get(e, L_M);
   Get(e, j), Mem(e, 0x28, 2, offsetof(struct JitEntry, slot));
-  if (mine && C(64 | 128)) {
-    Get(e, L_SITE), I32(e, 4), Op(e, 0x76);
-    *mine = e->c->n + 1;  // the byte that says which copy this is
-    I32(e, 0), Op(e, 0x73), I32(e, 1), Op(e, 0x71);
-    GetAt(e, &g_stride), Mem(e, 0x28, 2, 0), Op(e, 0x6c), Op(e, 0x6a);
-  }
   WB(e->c, 0x12), WUleb(e->c, F_JUMP);  // return_call e.j
   End(e), End(e), End(e), End(e);
   TakeTick(e);
@@ -4488,7 +4453,7 @@ static void JumpTo(struct Em *e, u8 pc, u8 j, u32 *mine) {
 
 // c: the function; hs: its entry of the branch hint section
 static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct JitRegion *rg,
-                            struct Wbuf *c, struct Wbuf *hs, u32 *mine) {
+                            struct Wbuf *c, struct Wbuf *hs) {
   struct Wbuf body = {0}, hints = {0};
   struct Em e = {&body, &hints, m, bc};
   u32 limit, i, at, need[BLINK_REGION], use[BLINK_REGION], set[BLINK_REGION];
@@ -4536,7 +4501,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   GetAt(&e, &bc->grow), Get(&e, L_SITE), Mem(&e, 0x36, 2, 0);
   Op(&e, 0x0f);
   End(&e);
-  JumpTo(&e, L_NIP, L_H, mine);
+  JumpTo(&e, L_NIP, L_H);
   End(&e);  // function
   WFree(&body), WFree(&hints);
 }
@@ -4580,7 +4545,7 @@ static void EmitNext(struct BlockCache *bc, struct Wbuf *c) {
   enum { NX_PC = 1, NX_J = 2 };
   WB(c, 2), WB(c, 1), WB(c, 0x7e), WB(c, 1), WB(c, 0x7f);  // locals: i64 pc, i32 j
   GetM(&e), Mem(&e, 0x29, 3, kOffIp), Set(&e, NX_PC);
-  JumpTo(&e, NX_PC, NX_J, 0);
+  JumpTo(&e, NX_PC, NX_J);
   End(&e);  // function
 }
 // (first byte's address, last byte's) -> host delta of their page, 0 if not in the table
@@ -4604,10 +4569,7 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
                        unsigned n, const i32 *slot) {
   struct Wbuf mod = {0}, sec = {0}, code = {0}, body = {0};
   static const char kHints[] = "\x19metadata.code.branch_hint";
-  unsigned i, k, nq = n, hat;
-  i32 slot2[4 * BLINK_JIT_BATCH];
-  u32 mine = 0;
-  struct Wbuf again = {0}, hagain = {0};
+  unsigned i, k;
   int rc;
   char name[12];
   // for finding a module that is translated wrong: BLINK_WASMJIT_MAX=N builds the first N modules of the
@@ -4624,12 +4586,6 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
   if ((jmax >= 0 && k0 >= jmax) || k0 == jskip) return -1;
   if (jmax >= 0 || jskip >= 0) LOGF("jit module %d: %u regions, first %#" PRIx64 " (%u blocks), last %#" PRIx64, k0, n,
        q[0]->head, q[0]->nb, q[n - 1]->head);
-  ++g_mods;
-  if (C(64)) {
-    g_stride = BLINK_JIT_CHUNK;
-    for (i = 0; i < n; ++i) slot2[2 * i] = slot[i], slot2[2 * i + 1] = slot[i] + BLINK_JIT_CHUNK;
-    slot = slot2, n *= 2;
-  }
   g_nfun = n;
   mod.n = sec.n = code.n = 0;
   WBytes(&mod, kModHead, sizeof(kModHead));
@@ -4664,17 +4620,7 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
     body.n = 0;
     if (i < n) {
       WUleb(&sec, F_IMPORTS + i);
-      if (nq == n || !(i & 1)) {
-        hat = sec.n;
-        TranslateRegion(m, bc, q[nq == n ? i : i / 2], &body, &sec, &mine);
-        g_ins += q[nq == n ? i : i / 2]->start[q[nq == n ? i : i / 2]->nb];
-        again.n = hagain.n = 0;
-        if (nq != n) WBytes(&again, body.p, body.n), WBytes(&hagain, sec.p + hat, sec.n - hat);
-      } else {  // the second copy
-        unassert(!again.p[mine]);
-        again.p[mine] = 1;
-        WBytes(&body, again.p, again.n), WBytes(&sec, hagain.p, hagain.n);
-      }
+      TranslateRegion(m, bc, q[i], &body, &sec);
     } else if (i == n) {
       EmitNext(bc, &body);
     } else {
@@ -4691,7 +4637,7 @@ static int BuildModule(struct Machine *m, struct BlockCache *bc, struct JitRegio
   JitStatFlush(bc);
 #endif
   rc = WalijitCompile(mod.p, mod.n, n | kSlotList, (int)(uintptr_t)slot);
-  WFree(&mod), WFree(&sec), WFree(&code), WFree(&body), WFree(&again), WFree(&hagain);
+  WFree(&mod), WFree(&sec), WFree(&code), WFree(&body);
   return rc;
 }
 
@@ -4734,6 +4680,13 @@ static void DropRegion(struct BlockCache *bc, struct JitRegion *rg) {
     j->rg = 0;
   }
   FreeSlot(bc, rg->slot);
+  FreeRegion(bc, rg);
+}
+
+// a region that was to replace others isn't wanted any more
+static void ForgetGrown(struct BlockCache *bc, struct JitRegion *rg) {
+  if (rg->old) rg->old->neu = 0;
+  if (rg->old2) rg->old2->neu = 0;
   FreeRegion(bc, rg);
 }
 
@@ -4787,9 +4740,7 @@ dontinline void JitCodeChanged(struct Machine *m, struct BlockCache *bc, bool al
         rg = bc->grown[i];
         if (RegionChanged(m, rg, &w) || RegionChanged(m, rg->old, &w) ||
             (rg->old2 && RegionChanged(m, rg->old2, &w))) {
-          rg->old->neu = 0;
-          if (rg->old2) rg->old2->neu = 0;
-          FreeRegion(bc, rg);
+          ForgetGrown(bc, rg);
           ++dropped;
         } else {
           bc->grown[n++] = rg;
@@ -4822,7 +4773,7 @@ static bool EnsureSlots(struct BlockCache *bc, unsigned n) {
     g_jitoff = true;
     return false;
   }
-  if ((bc->slots[c] = WalijitReserve(BLINK_JIT_CHUNK * (C(64) ? 2 : 1))) <= 0) {
+  if ((bc->slots[c] = WalijitReserve(BLINK_JIT_CHUNK)) <= 0) {
     bc->slots[c] = 0;
     g_jitoff = true;
     return false;
@@ -4835,7 +4786,7 @@ static bool IsLive(struct BlockCache *bc, struct JitEntry *j, u64 pc) {
 }
 
 // the region is callable in table slot `slot`: its blocks' entries lead to it, unless they
-// already lead to another region (old: the one it replaces)
+// already lead to another region (old, old2: those it replaces)
 static void Enter(struct BlockCache *bc, struct JitRegion *rg, int slot, struct JitRegion *old,
                   struct JitRegion *old2) {
   unsigned i;
@@ -4845,8 +4796,8 @@ static void Enter(struct BlockCache *bc, struct JitRegion *rg, int slot, struct 
     j = JitEntryFor(bc, rg->pc[i]);
     if (j->queued) continue;
     if (j->gen == bc->gen && j->slot > 0 && j->rg != old && j->rg != old2) {
-      if (!C(1) && (rg->pc[i] != rg->head || old)) continue;
-      if (j->rg) j->rg->robbed = true;
+      if (old || rg->pc[i] != rg->head) continue;
+      j->rg->robbed = true;
     }
     if (!IsLive(bc, j, j->pc)) ++bc->njit;
     j->pc = rg->pc[i];
@@ -4857,60 +4808,38 @@ static void Enter(struct BlockCache *bc, struct JitRegion *rg, int slot, struct 
   }
 }
 
-// regions whose blocks are all in rg: their entries lead to rg from now on
+// the regions whose blocks are all in rg, which is new: their entries lead to rg from now on
 static void TakeOver(struct BlockCache *bc, struct JitRegion *rg) {
   unsigned i, k;
   struct JitEntry *j;
   struct JitRegion *o;
   for (i = 0; i < rg->nb; ++i) {
     j = JitEntryFor(bc, rg->pc[i]);
-    if (!IsLive(bc, j, rg->pc[i]) || !(o = j->rg) || o == rg || o->neu || o->nb > rg->nb) continue;
+    if (!IsLive(bc, j, rg->pc[i]) || (o = j->rg) == rg || o->neu || o->nb > rg->nb) continue;
     for (k = 0; k < o->nb && RegionIndex(rg, o->pc[k]) >= 0; ++k) {
     }
     if (k < o->nb) continue;
     for (k = 0; k < o->nb; ++k) {
       j = JitEntryFor(bc, o->pc[k]);
-      if (j->queued || j->rg != o || !IsLive(bc, j, o->pc[k])) continue;
+      if (j->rg != o || !IsLive(bc, j, o->pc[k])) continue;
       j->slot = rg->slot, j->k = RegionIndex(rg, o->pc[k]), j->rg = rg;
     }
     o->robbed = true;
   }
 }
 
+// regions that lost entries: those with none left go
 static void DropRobbed(struct BlockCache *bc) {
   unsigned i;
   struct JitRegion *rg, *next;
   for (rg = bc->regions; rg; rg = next) {
     next = rg->next;
-    if (!rg->robbed) continue;
+    if (!rg->robbed || rg->neu) continue;
+    rg->robbed = false;
     for (i = 0; i < rg->nb && JitEntryFor(bc, rg->pc[i])->rg != rg; ++i) {
     }
-    if (i < rg->nb) {
-      rg->robbed = false;
-    } else if (rg->slot && !rg->neu) {
-      DropRegion(bc, rg);
-    }
+    if (i == rg->nb) DropRegion(bc, rg);
   }
-}
-
-void JitCopyStat(struct Machine *m) {
-  static u8 seen[1 << 20];
-  unsigned i, nr = 0, nblk = 0, nins = 0, ublk = 0, uins = 0;
-  u64 h, left = g_left;
-  struct JitRegion *r;
-  if (!getenv("BLINK_CSTAT") || !m->bcache) return;
-  for (r = m->bcache->regions; r; r = r->next) {
-    if (!r->slot) continue;
-    ++nr, nblk += r->nb, nins += r->start[r->nb];
-    for (i = 0; i < r->nsites; ++i) left += r->sites[i].count;
-    for (i = 0; i < r->nb; ++i) {
-      h = (r->pc[i] * 0x9E3779B97F4A7C15ull) >> 41;
-      if (!(seen[h >> 3] >> (h & 7) & 1)) ++ublk, uins += r->start[i + 1] - r->start[i];
-      seen[h >> 3] |= 1 << (h & 7);
-    }
-  }
-  fprintf(stderr, "cstat modules %u translated %" PRIu64 " live regions %u blocks %u insns %u distinct blocks %u insns %u left %.1fM\n",
-          g_mods, g_ins, nr, nblk, nins, ublk, uins, left / 1e6);
 }
 
 // BLINK_WASMJIT_NOPC=lo-hi,pc,...: regions entered at these guest pcs (hex; lo-hi is lo <= pc < hi)
@@ -4941,13 +4870,11 @@ static bool IsNoPc(u64 pc) {
 }
 
 void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
-  unsigned i, n, fresh, nf, s;
+  unsigned i, n, fresh, nf, s, ngone = 0;
   int rc;
   struct JitEntry *j;
-  i32 slot[2 * BLINK_JIT_BATCH];
+  i32 slot[2 * BLINK_JIT_BATCH], gone[BLINK_JIT_BATCH];
   struct JitRegion *old, *old2, *q[2 * BLINK_JIT_BATCH];
-  i32 gone[2 * BLINK_JIT_BATCH];
-  unsigned ngone = 0;
   if (bc->rgen != bc->gen) DropRegions(m, bc);
   for (n = i = 0; i < bc->nqueue; ++i) {
     j = bc->queue[i];
@@ -4968,11 +4895,7 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
   if (!n) return;
   nf = MIN(bc->nfree, fresh);  // so many of them in slots of dropped regions
   if (bc->slotused + fresh - nf <= BLINK_JIT_SLOTS && fresh > nf && !EnsureSlots(bc, fresh - nf)) {
-    for (i = 0; i < n; ++i) {
-      if (q[i]->old) q[i]->old->neu = 0;
-      if (q[i]->old2) q[i]->old2->neu = 0;
-      FreeRegion(bc, q[i]);
-    }
+    for (i = 0; i < n; ++i) ForgetGrown(bc, q[i]);
     return;
   }
   if (bc->slotused + fresh - nf > BLINK_JIT_SLOTS) {
@@ -4988,26 +4911,25 @@ void JitFlushQueue(struct Machine *m, struct BlockCache *bc) {
   rc = BuildModule(m, bc, q, n, slot);
   m->xedd = (struct XedDecodedInst *)m->opcache->icache;  // (it may point into a region that goes)
   for (i = 0; i < n; ++i) {
-    old = q[i]->old;
-    old2 = q[i]->old2;
-    q[i]->old = q[i]->old2 = 0;
-    if (old) old->neu = 0;
-    if (old2) old2->neu = 0;
-    if (!rc) {
-      Enter(bc, q[i], slot[i], old, old2);
-      if (C(256)) TakeOver(bc, q[i]);
-      if (old2) gone[ngone++] = old2->slot;
-      FreeRegion(bc, old);
-      FreeRegion(bc, old2);
-    } else {
-      FreeRegion(bc, q[i]);
+    if (rc) {
+      ForgetGrown(bc, q[i]);
+      continue;
     }
+    old = q[i]->old, old2 = q[i]->old2;
+    q[i]->old = q[i]->old2 = 0;
+    Enter(bc, q[i], slot[i], old, old2);
+#ifndef NOTAKEOVER
+    TakeOver(bc, q[i]);
+#endif
+    if (old2) gone[ngone++] = old2->slot;
+    FreeRegion(bc, old);
+    FreeRegion(bc, old2);
   }
   if (!rc) {
     bc->slotused += fresh - nf;
     bc->nfree -= nf;
     while (ngone) FreeSlot(bc, gone[--ngone]);
-    if (C(1 | 256)) DropRobbed(bc);
+    DropRobbed(bc);
   } else if (++bc->fails >= 3) {
     g_jitoff = true;
   }
@@ -5018,7 +4940,7 @@ struct JitEntry *JitEntryFor(struct BlockCache *bc, u64 pc) {
 }
 
 u16 *JitHeatFor(struct BlockCache *bc, u64 pc) {
-  return bc->heat + ((pc ^ (pc >> 13)) & (BLINK_JIT_ENTRIES - 1));
+  return bc->heat + ((pc ^ (pc >> 13)) & (BLINK_JIT_HEAT - 1));
 }
 
 bool NewJitTable(struct BlockCache *bc) {
@@ -5026,13 +4948,14 @@ bool NewJitTable(struct BlockCache *bc) {
   return !!(bc->jit = (struct JitEntry *)calloc(BLINK_JIT_ENTRIES0, sizeof(struct JitEntry)));
 }
 
-// a thread's table grows with what it has translated: most threads translate little. Only the
+// a thread's table grows with what it has translated: most threads translate little. It is at most an
+// eighth full, as a block whose place is taken can't be entered: it is translated once more. Only the
 // dispatcher comes here and nothing is queued, so no one holds an entry.
 static void GrowJitTable(struct BlockCache *bc) {
   unsigned i;
   u32 mask = bc->jmask * 4 + 3;
   struct JitEntry *j, *old = bc->jit, *neu;
-  if (bc->njit * (C(16384) ? 8 : C(4096) ? 4 : 2) <= bc->jmask || mask >= (C(8192) ? 4 : 1) * BLINK_JIT_ENTRIES) return;
+  if (bc->njit * 8 <= bc->jmask || mask >= BLINK_JIT_ENTRIES) return;
   if (!(neu = (struct JitEntry *)calloc(mask + 1, sizeof(*neu)))) return;
   bc->jit = neu;
   bc->njit = 0;
@@ -5063,12 +4986,22 @@ static bool TakeBlock(struct Machine *m, struct BlockCache *bc, u64 pc, u64 page
   return JitDecodeBlock(m, b, pc, true);
 }
 
+// is pc in a region that waits to be compiled
+static bool IsWaiting(struct BlockCache *bc, u64 pc) {
+  unsigned i;
+  for (i = 0; i < bc->nqueue; ++i) {
+    if (RegionIndex(bc->queue[i]->rg, pc) >= 0) return true;
+  }
+  for (i = 0; i < bc->ngrown; ++i) {
+    if (RegionIndex(bc->grown[i], pc) >= 0) return true;
+  }
+  return false;
+}
+
 // add to s[0..nb) up to `more` blocks reached from s[from..), breadth first, that have been
-// run often enough to be worth it (or are translated elsewhere, if `copies`)
-static bool IsWaiting(struct BlockCache *, u64);
+// run often enough to be worth it and are in no other region
 static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s, unsigned nb,
-                        unsigned from, unsigned more, bool copies, struct SrcBlock *tmp,
-                        unsigned ntmp) {
+                        unsigned from, unsigned more, struct SrcBlock *tmp, unsigned ntmp) {
   u64 out[BLINK_BLOCK_INSNS + 2], last;
   unsigned q, k, n, total = 0;
   struct JitEntry *j;
@@ -5077,15 +5010,12 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
   for (q = from; q < nb; ++q) {
     n = Successors(s + q, out, &last);
     for (k = 0; k < n && more && nb < (unsigned)Knob(0); ++k) {
-      if (C(16) && k + 2 == n && s[q].n && Mopcode(InsnRde(s[q].ins + s[q].n - 1)) == 0x0E8) continue;
       if (SrcIndex(s, nb, out[k]) >= 0) continue;
       j = JitEntryFor(bc, out[k]);
-      if (IsLive(bc, j, out[k])) {
-        if (!copies) continue;
-      } else if (*JitHeatFor(bc, out[k]) < (JitHot() + 3) / 4) {
+      if (IsLive(bc, j, out[k]) || *JitHeatFor(bc, out[k]) < (JitHot() + 3) / 4 ||
+          IsWaiting(bc, out[k])) {
         continue;
       }
-      if (C(2048) && !copies && IsWaiting(bc, out[k])) continue;
       b = tmp + ntmp;
       if (!TakeBlock(m, bc, out[k], s[q].pc, b)) continue;
       if (total + b->n > (unsigned)Knob(1)) return nb;
@@ -5099,18 +5029,6 @@ static unsigned AddWarm(struct Machine *m, struct BlockCache *bc, struct Src *s,
 
 static _Thread_local struct SrcBlock g_tmp[BLINK_REGION_FIRST];  // blocks decoded for a region
 
-// is pc in a region that waits to be compiled
-static bool IsWaiting(struct BlockCache *bc, u64 pc) {
-  unsigned i;
-  for (i = 0; i < bc->nqueue; ++i) {
-    if (RegionIndex(bc->queue[i]->rg, pc) >= 0) return true;
-  }
-  for (i = 0; i < bc->ngrown; ++i) {
-    if (RegionIndex(bc->grown[i], pc) >= 0) return true;
-  }
-  return false;
-}
-
 void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct SrcBlock *tmp = g_tmp;
   struct Src s[BLINK_REGION_FIRST];
@@ -5118,11 +5036,11 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
   struct JitRegion *rg;
   struct JitEntry *j;
   if (bc->rgen != bc->gen) DropRegions(m, bc);
-  if (C(2048) && IsWaiting(bc, b->pc)) {
-    JitFlushQueue(m, bc);  // it was taken along, and is still hot
+  if (IsWaiting(bc, b->pc)) {  // taken along by another, and still hot
+    JitFlushQueue(m, bc);
     return;
   }
-  if (bc->njit * (C(16384) ? 8 : C(4096) ? 4 : 2) > bc->jmask && bc->jmask + 1 < (C(8192) ? 4 : 1) * BLINK_JIT_ENTRIES) {
+  if (bc->njit * 8 > bc->jmask && bc->jmask + 1 < BLINK_JIT_ENTRIES) {
     JitFlushQueue(m, bc);
     GrowJitTable(bc);
   }
@@ -5133,7 +5051,7 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
     return;
   }
   s[0].pc = b->pc, s[0].ins = tmp->i, s[0].n = tmp->n;
-  nb = AddWarm(m, bc, s, 1, 0, BLINK_REGION_FIRST - 1, false, tmp, 1);
+  nb = AddWarm(m, bc, s, 1, 0, BLINK_REGION_FIRST - 1, tmp, 1);
   if (!(rg = MakeRegion(bc, s, nb, 0, 0))) return;
   j->rg = rg;
   j->pc = b->pc;
@@ -5146,8 +5064,10 @@ void JitQueue(struct Machine *m, struct BlockCache *bc, struct Block *b) {
 }
 
 // generated code took one of its exits (bc->grow) for the limit-th time and m->ip is where it
-// goes: translate the region again with a copy of the block there, and of a few warm ones
-// after it. The block's own region stays as it is.
+// goes: translate the region again with the block there. If that is in another region, all of that one
+// comes in and it goes; else a few warm blocks after it come along. So the same guest code is translated
+// once, or nearly: copies cost the host's compiler time and the CPU its instruction cache (every
+// region twice: scikit-learn's import 20.7 -> 27.7 s).
 void JitGrow(struct Machine *m, struct BlockCache *bc) {
   struct SrcBlock *tmp = g_tmp;
   static _Thread_local struct Src s[BLINK_REGION];
@@ -5155,7 +5075,7 @@ void JitGrow(struct Machine *m, struct BlockCache *bc) {
   struct JitSite *site = bc->grow;
   struct JitRegion *rg, *old, *in = 0;
   struct JitEntry *j;
-  unsigned i, k, n, nb, ndyn, here = 0;
+  unsigned i, k, nb, ndyn, here = 0;
   u64 pc = m->ip, from;
   static int nogrow = -1;  // BLINK_WASMJIT_NOGROW: regions stay as first translated
   bc->grow = 0;
@@ -5182,27 +5102,15 @@ void JitGrow(struct Machine *m, struct BlockCache *bc) {
     }
   }
   memcpy(dyn, old->dyn, ndyn * sizeof(*dyn));
-  if (C(16)) {
-    for (i = 0; i < nb; ++i) {
-      u64 out[BLINK_BLOCK_INSNS + 2], last = 0, rde = InsnRde(s[i].ins + s[i].n - 1);
-      n = Successors(s + i, out, &last);
-      if (from && last == from && !(Mopcode(rde) == 0x0FF && ModrmReg(rde) == 4)) return;
-      if (!from && Mopcode(rde) == 0x0E8 && out[n - 2] == pc) return;
-    }
-  }
   j = JitEntryFor(bc, pc);
-  if (C(2 | 4) && SrcIndex(s, nb, pc) < 0 && IsLive(bc, j, pc) && j->rg != old) {
-    if (C(2)) return;
+  if (SrcIndex(s, nb, pc) < 0 && IsLive(bc, j, pc)) {
     in = j->rg;
-    if (in->neu) {  // it is being replaced: later
+    if (in->neu) {  // another one waits to replace it: ask again when that is done
       site->count = 0;
       JitFlushQueue(m, bc);
       return;
     }
-    if (nb + in->nb > (unsigned)Knob(0) || old->start[nb] + in->start[in->nb] > (unsigned)Knob(1)) {
-      if (!C(8)) return;
-      in = 0;
-    }
+    if (nb + in->nb > (unsigned)Knob(0) || old->start[nb] + in->start[in->nb] > (unsigned)Knob(1)) return;
   }
   if (from) {
     for (i = 0; i < ndyn; ++i) here += dyn[i].from == from;
@@ -5229,7 +5137,7 @@ void JitGrow(struct Machine *m, struct BlockCache *bc) {
     if (!TakeBlock(m, bc, pc, s[0].pc, tmp)) return;
     s[nb].pc = pc, s[nb].ins = tmp[0].i, s[nb].n = tmp[0].n;
     ++nb;
-    nb = AddWarm(m, bc, s, nb, nb - 1, BLINK_GROW_MORE, !C(2 | 4), tmp, 1);
+    nb = AddWarm(m, bc, s, nb, nb - 1, BLINK_GROW_MORE, tmp, 1);
   } else if (!from) {
     return;
   }
@@ -5240,7 +5148,6 @@ void JitGrow(struct Machine *m, struct BlockCache *bc) {
   rg->old = old;
   old->neu = rg;
   if ((rg->old2 = in)) in->neu = rg;
-  g_left += site->count;
   site->count = 0;
   bc->grown[bc->ngrown++] = rg;
   JITSTAT(bc, JS_GROWN, 1);

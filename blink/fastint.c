@@ -708,7 +708,7 @@ int FastRun(struct Machine *m, struct BlockCache *bc, struct Block **pb, unsigne
       if (j->pc == ip && j->slot > 0 && j->gen == bc->gen) return -2;
     }
     if (b->jit >= 0) {
-      heat = bc->heat + ((ip ^ (ip >> 13)) & (BLINK_JIT_ENTRIES - 1));
+      heat = bc->heat + ((ip ^ (ip >> 13)) & (BLINK_JIT_HEAT - 1));
       if (*heat + 1u >= hot) return -1;  // the dispatcher counts this run, and queues it
       ++*heat;
     }
