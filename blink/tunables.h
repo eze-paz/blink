@@ -26,7 +26,7 @@
 #ifdef BLINK_WINDOW
 #define kWindowSize  0x80000000  // guest addresses below this may be in flat memory (memorymalloc.c)
 #define kWindowImage 0x400000    // where a program that can be anywhere goes in it
-#define kBrkRoom     0x2000000   // kept free behind the program for brk
+#define kBrkRoom     0x800000    // kept free behind the program for brk
 #define kBigReserve  0x8000000   // larger PROT_NONE maps stay out of it (glibc reserves this much per malloc arena)
 #endif
 #define kAslrMask      0x03ffff000000  // 16mb before pointers get nasty

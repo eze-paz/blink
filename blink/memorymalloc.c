@@ -121,6 +121,7 @@ static i64 g_wintop;                      // past the last one
 static i64 g_brkroom, g_brkroomend;       // not for maps
 static u64 g_winours[kWindowSize / 65536 / 64];
 static u64 g_winfree[kWindowSize / 4096 / 64];  // ours, and nothing is mapped there
+static u64 g_winlive[kWindowSize / 4096 / 64];  // the page is at its slot
 
 static bool WindowOwns(i64 virt, i64 size) {
   i64 a;
@@ -129,6 +130,15 @@ static bool WindowOwns(i64 virt, i64 size) {
     if (!(g_winours[a >> 22] >> (a >> 16 & 63) & 1)) return false;
   }
   return true;
+}
+
+static void SetLive(i64 virt, bool live) {
+  u64 bit = (u64)1 << (virt >> 12 & 63);
+  if (live) {
+    g_winlive[virt >> 18] |= bit;
+  } else {
+    g_winlive[virt >> 18] &= ~bit;
+  }
 }
 
 static void WindowMark(i64 virt, i64 size, bool isfree) {
@@ -277,10 +287,15 @@ static bool IsElfFile(int fd) {
   errno = err;
   return res;
 }
+static i64 BigReserve(void) {
+  static i64 v;
+  if (!v) v = getenv("BLINK_RES") ? (i64)atoi(getenv("BLINK_RES")) << 20 : kBigReserve;
+  return v;
+}
 // may a new private map be in flat memory? Of files only programs: they are read at once
 bool IsForWindow(i64 size, int prot, int fd) {
   return g_flat && (prot & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC) &&
-         (prot || size <= kBigReserve) && (fd == -1 || IsElfFile(fd));
+         (prot || size <= BigReserve()) && (fd == -1 || IsElfFile(fd));
 }
 
 // [virt, end) was mapped
@@ -289,6 +304,7 @@ static void WindowMapped(i64 virt, i64 end, bool slots, bool usable, int fd, i64
   long want = end - virt, got = 0, rc;
   WindowMark(virt, end - virt, false);
   for (a = virt; a < end; a += 4096) {
+    SetLive(a, slots);
     if (slots) {
       SlotClear(a);
     } else {
@@ -1842,6 +1858,7 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
 #ifdef BLINK_WINDOW
     if (IsAtSlot(virt, entry)) {
       WindowWritten(virt & -4096);
+      SetLive(virt & -4096, false);
       SlotPoison(virt & -4096, false);
       --*rss_delta;
       return false;
@@ -2648,10 +2665,10 @@ bool IsFullyUnmapped(struct System *s, i64 virt, i64 size) {
 }
 
 #ifdef BLINK_WINDOW
-// A fork would copy all of each library's code. So the pages of files that were never writable, and
-// so are as the file has them, are left out of it (madvise MADV_WIPEONFORK), and the child reads
-// them when they are touched, as without flat memory: which the child then does without, until it
-// executes another program.
+// A fork would copy all of each library's code, and look through all that is reserved or free. So
+// only pages that are at their slots are in it (madvise MADV_WIPEONFORK), less those of files that were
+// never writable, and so are as the file has them: the child reads these when they are touched, as
+// without flat memory. Which the child then does without, until it executes another program.
 static struct WinFile {
   i64 virt, end, offset, left;  // left: of its pages, those still in g_winclean
   int lazy;                     // of which we have that many references
@@ -2690,11 +2707,12 @@ static void WindowWritten(i64 virt) {
   if (IsClean(virt)) PutLazyRef(TakeClean(virt)->lazy, 1);
 }
 
-// the next run of such pages from *virt on, whole pages of the host's; false = no more
+// the next run of pages from *virt on that a fork can do without, whole pages of the host's; false = no more
 static bool NextClean(i64 *virt, i64 *end) {
   i64 a, b;
   for (a = *virt; a < g_wintop; a += 65536) {
-    for (b = a; b < g_wintop && IsClean(b); b += 4096) {
+    for (b = a; b < g_wintop && (IsClean(b) || !(g_winlive[b >> 18] >> (b >> 12 & 63) & 1)) &&
+                ((b & 65535) || WindowOwns(b, 4096)); b += 4096) {
     }
     if ((b &= -65536) > a) {
       *virt = a;
@@ -2718,6 +2736,8 @@ void WindowFork(struct System *s, bool before, bool child) {
       continue;
     }
     for (; a < b; a += 4096) {
+      if (!IsClean(a)) continue;
+      SetLive(a, false);
       unassert((mi = FindPteSlot(s, a, false, &is2m)) && !is2m);
       pt = LoadPte(mi);
       f = TakeClean(a);
@@ -2776,6 +2796,7 @@ static bool SlotProtect(struct System *s, i64 virt, u8 *mi, u64 key, bool guard,
       continue;
     }
     if (out || (key & PAGE_RW)) WindowWritten(virt);
+    if (in || out) SetLive(virt, in);
     if (in) {
       s->rss += 1;
       if (pt & PAGE_RSRV) {
