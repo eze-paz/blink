@@ -472,11 +472,11 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     SwapSeal();
   }
 #ifdef BLINK_WINDOW
-  WindowFork(m->system, true, false);
+  WindowFork(true, false);
 #endif
   pid = fork();
 #ifdef BLINK_WINDOW
-  if (pid) WindowFork(m->system, false, false);
+  if (pid) WindowFork(false, false);
 #endif
 #ifdef __HAIKU__
   // haiku wipes tls after fork() in child
@@ -524,7 +524,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 #endif
     RemoveOtherThreads(m->system);
 #ifdef BLINK_WINDOW
-    WindowFork(m->system, false, true);
+    WindowFork(false, true);
     ResetTlb(m);
 #endif
 #ifdef __wasm__

@@ -576,7 +576,8 @@ bool WindowIsFree(i64, i64);
 bool IsForWindow(i64, int, int);
 bool IsFlatPage(i64, u64);
 bool CopyVirtual(struct System *, i64, i64, i64);
-void WindowFork(struct System *, bool, bool);
+void WindowFork(bool, bool);
+bool WindowFault(struct System *, i64, u8 *, u64);
 #endif
 int FreeVirtual(struct System *, i64, i64);
 void CleanseMemory(struct System *, size_t);

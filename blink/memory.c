@@ -282,6 +282,9 @@ TryAgain:
       return 0;
     }
   } else {
+#ifdef BLINK_WINDOW
+    if ((entry & PAGE_LAZY) && !m->nofault && WindowFault(m->system, page, pslot, entry)) goto TryAgain;
+#endif
     if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {
       return 0;
     }
