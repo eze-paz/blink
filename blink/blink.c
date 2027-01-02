@@ -382,6 +382,7 @@ int main(int argc, char *argv[]) {
   g_blink_path = argc > 0 ? argv[0] : 0;
   WriteErrorInit();
   InitMap();
+  if (getenv("PAD")) fprintf(stderr, "%p\n", memset(malloc(atoi(getenv("PAD"))), 1, 1));
   GetOpts(argc, argv);
   if (!HasLinearMapping()) {
     // page tables only (blink.wasm, -m): guest addresses need not fit the host's, so keep
