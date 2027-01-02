@@ -351,6 +351,7 @@ static void If(struct Em *e, u8 blocktype) {
 // sake of the call on its slow path.
 static void Hint(struct Em *e, bool likely) {  // for the if that comes next
   u32 at = e->c->n;
+  if (!e->hints) return;  // (next, the probes)
   WBytes(e->hints, &at, sizeof(at));
   WB(e->hints, likely);
 }
@@ -3978,6 +3979,7 @@ static bool Native(struct Em *e, bool *ends) {
       LoadReg(e, 5);
       Set(e, L_Z);
       StoreRegFrom(e, 4, L_Z);
+      e->stk = false;  // (rsp may be anywhere now)
       EmPop(e);
       StoreRegFrom(e, 5, L_T);
       return true;

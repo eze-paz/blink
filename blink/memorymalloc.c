@@ -2234,6 +2234,42 @@ static u8 *FindPteSlot(struct System *s, i64 virt, bool split, bool *is2m) {
   }
 }
 
+static int CompareHostPages(const void *a, const void *b) {
+  const u8 *x = (*(struct HostPage *const *)a)->page, *y = (*(struct HostPage *const *)b)->page;
+  return (x > y) - (x < y);
+}
+
+// n free pages of the pool that are side by side, or 0
+static u8 *TakeRun(long n) {
+  u8 *p = 0;
+  long i, c, end = 0, run = 0;
+  struct HostPage *h, **v;
+  LOCK(&g_allocator.lock);
+  if ((c = g_allocator.free) >= n && (v = (struct HostPage **)malloc(c * sizeof(*v)))) {
+    for (i = 0, h = g_allocator.pages; h; h = h->next) v[i++] = h;
+    unassert(i == c);
+    qsort(v, c, sizeof(*v), CompareHostPages);
+    for (i = 0; i < c && !end; ++i) {
+      run = run && v[i]->page == v[i - 1]->page + 4096 ? run + 1 : 1;
+      if (run == n) end = i + 1;
+    }
+    if (end) {
+      p = v[end - n]->page;
+      for (i = end - n; i < end; ++i) FreeHostPage(v[i]);
+      g_allocator.pages = 0;
+      for (i = c; i--;) {
+        if (i >= end - n && i < end) continue;
+        v[i]->next = g_allocator.pages;
+        g_allocator.pages = v[i];
+      }
+      g_allocator.free -= n;
+    }
+    free(v);
+  }
+  UNLOCK(&g_allocator.lock);
+  return p;
+}
+
 // The top of a new stack gets its pages now, side by side in the host's memory: translated code
 // then finds all that is near the stack pointer with one test (wasmjit.c StackTest). They are pages
 // like others, and may go or move like them.
@@ -2243,10 +2279,12 @@ void PlaceStack(struct System *s, i64 virt, i64 size) {
   long i, n = MIN(size, kStackRun) / 4096;
   bool is2m;
   if (HasLinearMapping() || atomic_load(&g_swapon) || SwapAt()) return;
-  if (!(p = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0))) return;
-  LOCK(&g_allocator.lock);
-  g_swap.total += n;
-  UNLOCK(&g_allocator.lock);
+  if (!(p = TakeRun(n))) {
+    if (!(p = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0))) return;
+    LOCK(&g_allocator.lock);
+    g_swap.total += n;
+    UNLOCK(&g_allocator.lock);
+  }
   virt += size - n * 4096;
   for (i = 0; i < n; ++i, virt += 4096, p += 4096) {
     s->rss += 1;
