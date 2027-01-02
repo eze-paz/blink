@@ -855,6 +855,14 @@ static bool HostReorders(void);
 static bool IsFlat(struct Em *e) {
   return e->flat && !e->paged;
 }
+static int FlatX(void) {  // (experiment) 1: only the stack, 2: only the loads
+  static int x = -1;
+  if (x < 0) x = getenv("FLATX") ? atoi(getenv("FLATX")) : 0;
+  return x;
+}
+static bool IsFlatLoad(struct Em *e) {
+  return IsFlat(e) && FlatX() != 1;
+}
 static bool IsStk(struct Em *e) {
   return IsFlat(e) && e->stk && e->ebase == 4 && e->stkd + e->edisp >= -kStkMargin &&
          e->stkd + e->edisp < kStkMargin - 32;
@@ -968,7 +976,7 @@ static void MemCheck(struct Em *e, u32 size, bool write) {
     I32(e, 1);
     return;
   }
-  if (IsFlat(e) && !write) {
+  if (IsFlatLoad(e) && !write) {
     I32(e, 0), Set(e, L_DL);
     InFlat(e), IfUsual(e, 0x7f);
     Get(e, L_VA), Op(e, 0xa7), Mem(e, 0x2d, 0, (u32)(uintptr_t)g_winbase + size - 1), I32(e, 0xF7), Op(e, 0x47);
@@ -1011,7 +1019,7 @@ static void HostAddr(struct Em *e, bool write) {  // -> i32 host address of VA
     I32(e, (i32)(uintptr_t)g_winbase), Op(e, 0x6a);
     return;
   }
-  if (IsFlat(e) && !write) {
+  if (IsFlatLoad(e) && !write) {
     Get(e, L_DL), Op(e, 0x6a);
     return;
   }
@@ -1091,7 +1099,7 @@ static void FlatLoad(struct Em *e, unsigned lg) {
 #endif
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
 #ifdef BLINK_WINDOW
-  if (IsFlat(e)) {
+  if (IsStk(e) || IsFlatLoad(e)) {
     FlatLoad(e, lg);
     return;
   }
@@ -4494,7 +4502,7 @@ static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg) {
 static bool StackTest(struct Em *e, const struct XedDecodedInst *x, struct Eff *f) {
   e->ebase = -1, e->paged = false;
   if (!Effects(x, f)) return false;
-  if (!e->flat || HostReorders() || e->bc->nostk || e->stk || f->base != 4) return true;
+  if (!e->flat || FlatX() == 2 || HostReorders() || e->bc->nostk || e->stk || f->base != 4) return true;
   LoadReg(e, 4), GetAt(e, &e->bc->stk[0]), Mem(e, 0x29, 3, 0), Op(e, 0x7d);
   GetAt(e, &e->bc->stk[1]), Mem(e, 0x29, 3, 0), Op(e, 0x54), Op(e, 0x45);
   IfRare(e, 0x40);
