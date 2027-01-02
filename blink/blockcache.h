@@ -181,7 +181,7 @@ struct BlockCache {
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
   i64 stk[2];    // the stack where it is in one piece, writable and no code: first address and bytes, less margins
-  u32 stkdelta;  // what to add to an address there
+  u32 stkdelta;  // what translated code adds to an address there; 0 = nothing was translated for it yet
   bool nostk;    // the stack is not like that
   struct JitEntry *jit;  // [jmask + 1], zeroed: an entry with slot 0 is not callable
   u32 jmask;

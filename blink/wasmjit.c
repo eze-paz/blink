@@ -188,7 +188,6 @@ enum {
   L_R = 21,  // i64 x 16: the guest's registers
   L_G = 37,   // i32: where blink.wasm's memory starts (BLINK_JITBLOCK)
   L_MB = 38,  // i32: m + base
-  L_SD = 39,  // i32: bc->stkdelta
 };
 
 enum {
@@ -251,7 +250,8 @@ struct Em {
   bool legacy;  // VexMore translates an SSE instruction
   bool stk;     // rsp was found to be in bc->stk in this block, and has moved by stkd since
   i64 stkd;
-  bool instk;   // the access being translated is near that
+  bool instk;   // the access being translated is near that,
+  i64 stkdisp;  // at rsp + this
   int acc;  // window of the memory access being translated, or -1
   struct {
     int base;      // register, -1 = closed
@@ -889,6 +889,7 @@ static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
   }
   if (!Effects((struct XedDecodedInst *)e->rg->ins[k].xedd, &f) || (base = f.base) < 0) return;
   if (base == 4 && e->stk) return;
+  { static int nw = -1; if (nw < 0) nw = !!getenv("NOWIN"); if (nw) return; }
   if (e->win[0].base == base || e->win[1].base == base) return;
   if (e->win[w = 0].base >= 0 && e->win[w = 1].base >= 0) return;
   for (i = k; i < kend; ++i) {
@@ -952,11 +953,18 @@ static void MemCheck(struct Em *e, u32 size, bool write) {
   InPage(e, size, write);
 }
 
+// -> i32: host address of rsp - kStkMargin * 2, the same value for all accesses until rsp changes;
+// and the offset from there
+static u32 StackAddr(struct Em *e) {
+  LoadReg(e, 4), Op(e, 0xa7), I32(e, e->bc->stkdelta - kStkMargin * 2), Op(e, 0x6a), AddG(e);
+  return e->stkdisp + kStkMargin * 2;
+}
+
 static void HostAddr(struct Em *e, bool write) {  // -> i32 host address of VA
   Get(e, L_VA);
   Op(e, 0xa7);
   if (e->instk) {
-    Get(e, L_SD);
+    I32(e, e->bc->stkdelta);
   } else if (e->acc >= 0) {
     Get(e, L_DL);
   } else {
@@ -1002,6 +1010,11 @@ static void FlagsForFault(struct Em *);
 
 static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
   const bool instk = e->instk;
+  if (instk && !HostReorders()) {
+    u32 off = StackAddr(e);
+    Mem(e, kLoadOp[lg], 0, off);
+    return;
+  }
   if (!instk) MemCheck(e, 1u << lg, false), IfUsual(e, 0x7e);
   HostAddr(e, false);
   if (!HostReorders()) {
@@ -1031,6 +1044,11 @@ static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
 
 static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
   const bool instk = e->instk;
+  if (instk && !HostReorders()) {
+    u32 off = StackAddr(e);
+    Get(e, val), Mem(e, kStoreOp[lg], 0, off);
+    return;
+  }
   if (!instk) MemCheck(e, 1u << lg, true), IfUsual(e, 0x40);
   HostAddr(e, true);
   if (!HostReorders()) {
@@ -1061,7 +1079,9 @@ static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
 
 static void UseBase(struct Em *e, int base, i64 disp) {  // the access at L_VA is at that register + disp
   UseWindow(e, base);
-  e->instk = e->stk && base == 4 && e->stkd + disp >= -kStkMargin && e->stkd + disp < kStkMargin - 64;
+  e->instk = e->stk && base == 4 && e->stkd + disp >= -kStkMargin && e->stkd + disp < kStkMargin - 64 &&
+             disp >= -kStkMargin * 2;
+  e->stkdisp = disp;
 }
 
 // L_VA = effective address of the modrm memory operand
@@ -4391,7 +4411,6 @@ static bool StackTest(struct Em *e, const struct XedDecodedInst *x, struct Eff *
   Op(e, 0x50), IfRare(e, 0x40);
   Fallback(e, true);  // no: this instruction by its handler, and then code without this (bc->nostk)
   End(e), End(e);
-  GetAt(e, &e->bc->stkdelta), Mem(e, 0x28, 2, 0), Set(e, L_SD);
   e->stk = true, e->stkd = 0;
   return true;
 }
@@ -4500,12 +4519,33 @@ static void JumpTo(struct Em *e, u8 pc, u8 j) {
 }
 
 // c: the function; hs: its entry of the branch hint section
+// Finds how far the stack at sp goes, in one piece. false = not at all: this thread does without
+static bool FindStack(struct Machine *m, i64 sp) {
+  u32 d, delta;
+  struct BlockCache *bc = m->bcache;
+  i64 lo = sp & -4096, hi = lo;
+  if (IsStackPage(m->system, lo, &delta) && delta && (!bc->stkdelta || delta == bc->stkdelta)) {
+    while (hi - lo < kStackRun && IsStackPage(m->system, hi, &d) && d == delta) hi += 4096;
+    while (hi - lo < 2 * kStackRun && IsStackPage(m->system, lo - 4096, &d) && d == delta) lo -= 4096;
+    bc->stk[0] = lo + kStkMargin;
+    bc->stk[1] = hi - lo - 2 * kStkMargin;
+    if ((u64)(sp - bc->stk[0]) < (u64)bc->stk[1]) {
+      bc->stkdelta = delta;
+      return true;
+    }
+  }
+  bc->stk[0] = bc->stk[1] = 0;
+  bc->nostk = true;
+  if (bc->stkdelta) ++bc->gen;  // translate all anew
+  return false;
+}
 static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct JitRegion *rg,
                             struct Wbuf *c, struct Wbuf *hs) {
   struct Wbuf body = {0}, hints = {0};
   struct Em e = {&body, &hints, m, bc};
   u32 limit, i, at, need[BLINK_REGION], use[BLINK_REGION], set[BLINK_REGION];
   e.bneed = need, e.buse = use, e.bset = set;
+  if (!bc->stkdelta && !bc->nostk) FindStack(m, Get64(m->sp));  // (its address is part of the code)
   e.rg = rg;
   free(rg->sites), rg->sites = 0;
   body.n = 0;
@@ -4519,7 +4559,7 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   e.pass2 = true;
   RegionBody(&e);
   e.c = c;
-  WB(c, 9);                 // locals
+  WB(c, 8);                 // locals
   WB(c, 6), WB(c, 0x7e);    // next ip, x y z va t
   WB(c, 2), WB(c, 0x7f);    // h k
   WB(c, 4), WB(c, 0x7e);    // a b c d
@@ -4528,7 +4568,6 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   WB(c, 1), WB(c, 0x7f);    // flags
   WB(c, 16), WB(c, 0x7e);   // registers
   WB(c, 2), WB(c, 0x7f);    // base, m + base
-  WB(c, 1), WB(c, 0x7f);    // where the stack is
   Rebase(&e);
   GetAt(&e, &bc->ek), Mem(&e, 0x28, 2, 0), Set(&e, L_K);
   WUleb(hs, hints.n / 5);
@@ -5113,23 +5152,6 @@ void JitGrow(struct Machine *m, struct BlockCache *bc) {
 
 // ---- memory slow path (called from generated code) ----
 
-// Finds how far the stack at sp goes, in one piece. false = not at all: this thread does without
-static bool FindStack(struct Machine *m, i64 sp) {
-  u32 d;
-  struct BlockCache *bc = m->bcache;
-  i64 lo = sp & -4096, hi = lo;
-  if (IsStackPage(m->system, lo, &bc->stkdelta)) {
-    while (hi - lo < kStackRun && IsStackPage(m->system, hi, &d) && d == bc->stkdelta) hi += 4096;
-    while (hi - lo < 2 * kStackRun && IsStackPage(m->system, lo - 4096, &d) && d == bc->stkdelta) lo -= 4096;
-    bc->stk[0] = lo + kStkMargin;
-    bc->stk[1] = hi - lo - 2 * kStkMargin;
-    if ((u64)(sp - bc->stk[0]) < (u64)bc->stk[1]) return true;
-  }
-  bc->stk[0] = bc->stk[1] = 0;
-  bc->nostk = true;
-  ++bc->gen;  // translate all anew
-  return false;
-}
 static void JitTlbFill(struct Machine *m, i64 va, bool write) {
   u8 *h;
   i64 page = va & -4096;
