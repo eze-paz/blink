@@ -18,7 +18,10 @@
 #define BLINK_JIT_HOT 2000  // a block run this often is queued for translation (1000: a page 0.7 s of 14 sooner, for 290 MB more; 32: 14,700 modules for one page, slower than not translating)
 #endif
 #ifndef BLINK_JIT_ENTRIES
-#define BLINK_JIT_ENTRIES 65536  // most translated blocks kept per thread (power of 2)
+#define BLINK_JIT_ENTRIES 262144  // most entries for translated blocks per thread (power of 2)
+#endif
+#ifndef BLINK_JIT_HEAT
+#define BLINK_JIT_HEAT 65536  // counters of runs through the interpreter, by pc (power of 2)
 #endif
 #ifndef BLINK_JIT_ENTRIES0
 #define BLINK_JIT_ENTRIES0 1024  // ... and what the table starts with (it grows by 4)
@@ -33,7 +36,7 @@
 #define BLINK_JIT_BATCH 32  // blocks per generated module
 #endif
 #ifndef BLINK_REGION
-#define BLINK_REGION 255  // most blocks a region can grow to (at most 255)
+#define BLINK_REGION 64  // most blocks a region can grow to (at most 255; 128 and 255: the host compiles for longer, and no faster code)
 #endif
 #ifndef BLINK_REGION_FIRST
 #define BLINK_REGION_FIRST 16  // ... and start with
@@ -119,7 +122,7 @@ struct JitRegion {
   i32 slot;   // function-table slot
   u64 head;   // the block it was made for
   struct JitRegion *next, *prev;  // in BlockCache::regions
-  struct JitRegion *old;  // the region it replaces once compiled, or 0
+  struct JitRegion *old, *old2;  // the regions it replaces once compiled, or 0
   struct JitRegion *neu;  // the region waiting to replace this one, or 0
   struct JitSite *sites;
   u64 *pc;                // [nb]
@@ -185,7 +188,7 @@ struct BlockCache {
   u32 njit;              // entries in use
   u32 ngrown;
   struct JitRegion *grown[BLINK_JIT_BATCH];  // made anew by JitGrow, not compiled yet
-  u16 heat[BLINK_JIT_ENTRIES];  // runs through the interpreter, by pc (JitHeatFor)
+  u16 heat[BLINK_JIT_HEAT];  // runs through the interpreter, by pc (JitHeatFor)
 #endif
 #ifdef BLINK_JITSTATS
   // -DBLINK_JITSTATS: counts reported to the host (walijit.stat) every 2^20 dispatches
