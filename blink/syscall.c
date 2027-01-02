@@ -1398,7 +1398,11 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
     if (addr > m->system->brk) {
       size = addr - m->system->brk;
       CleanseMemory(m->system, size);
-      if (m->system->rss < GetMaxRss(m->system)) {
+      if (m->system->rss < GetMaxRss(m->system)
+#ifdef BLINK_WINDOW
+          && (m->system->brk >= kWindowSize || WindowIsFree(m->system->brk, size))
+#endif
+      ) {
         if (size / 4096 + m->system->vss < GetMaxVss(m->system)) {
           if (ReserveVirtual(m->system, m->system->brk, addr - m->system->brk,
                              PAGE_FILE | PAGE_RW | PAGE_U | PAGE_XD, -1, 0, 0,
@@ -1500,17 +1504,6 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
       return -1;
     }
   }
-#ifdef BLINK_WINDOW
-  // EXPERIMENT (BLINK_MEMLOW): an address that is only a wish (Go's heap) doesn't keep a map out of the block
-  static int low = -1;
-  if (low < 0) low = !getenv("BLINK_MEMLOW") || atoi(getenv("BLINK_MEMLOW"));
-  static int files = -1;  // (BLINK_MEMFILE: libraries stay out of the block, read as they are used)
-  if (files < 0) files = !!getenv("BLINK_MEMFILE");
-  if (low && virt >= kWindowSize && !(flags & (MAP_FIXED_LINUX | MAP_FIXED_NOREPLACE_LINUX | MAP_SHARED_LINUX)) &&
-      size <= 0x8000000) {
-    virt = 0;
-  }
-#endif
   newautomap = -1;
   fixedmap = false;
   if (flags & MAP_FIXED_LINUX) {
@@ -1534,15 +1527,14 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
     goto CreateTheMap;
   }
 #ifdef BLINK_WINDOW
-  // generated code reaches the window without a look at the page table: only plain memory goes there
-  if (((flags & MAP_SHARED_LINUX) || (files && fildes != -1) || (!(prot & 7) && size > 0x8000000) || (prot & 6) == 6 || size > 0x28000000) &&
-      (!virt || virt < kWindowSize || !IsFullyUnmapped(m->system, virt, size))) {
-    static i64 high = kHighStart;
-    static int nout;
-    if (nout++ < 12 && getenv("BLINK_MEMLOG")) fprintf(stderr, "T outside: prot %d flags %#x size %lld\n", prot, flags, (long long)size);
-    if ((virt = FindVirtual(m->system, high, size)) == -1) goto Finished;
-    high = ROUNDUP(virt + size, FLAG_pagesize);
-    goto CreateTheMap;
+  // (the address is only a wish: Go's for its heap, which would be slow there)
+  if (virt < kWindowSize && !WindowIsFree(virt, size)) virt = 0;
+  if ((!virt || virt >= kWindowSize) && !(flags & MAP_SHARED_LINUX) && IsForWindow(size, prot, fildes)) {
+    i64 at;
+    if ((at = WindowAlloc(size)) != -1) {
+      virt = at;
+      goto CreateTheMap;
+    }
   }
 #endif
   if ((!virt || !IsFullyUnmapped(m->system, virt, size))) {
@@ -1604,24 +1596,38 @@ static i64 MremapLocked(struct Machine *m, i64 old, u64 oldsize, u64 newsize,
     return enomem();
   }
   if (!fixed && IsValidAddrSize(old + oldsize, newsize - oldsize) &&
-      IsFullyUnmapped(s, old + oldsize, newsize - oldsize)) {
+      IsFullyUnmapped(s, old + oldsize, newsize - oldsize)
+#ifdef BLINK_WINDOW
+      && (old >= kWindowSize || WindowIsFree(old + oldsize, newsize - oldsize))
+#endif
+  ) {
     return ReserveVirtual(s, old + oldsize, newsize - oldsize, key, -1, 0, 0, 0) == -1 ? -1 : old;
   }
   if (!maymove) return enomem();
 #ifdef BLINK_WINDOW
-  if (old < kWindowSize || (fixed && want < kWindowSize)) return enomem();  // (window memory is where its address says)
+  bool flat = old < kWindowSize || (fixed && want < kWindowSize);
+  if (flat && !fixed && (virt = WindowAlloc(newsize)) != -1) {
+    fixed = true;
+    want = virt;
+  }
+#else
+  const bool flat = false;
 #endif
   virt = want;
   if (!fixed) {
-#ifdef BLINK_WINDOW
-    if ((virt = FindVirtual(s, kHighStart, newsize)) == -1) return -1;
-#else
     if ((virt = FindVirtual(s, s->automap, newsize)) == -1) return -1;
     s->automap = ROUNDUP(virt + (i64)newsize, FLAG_pagesize);
     if (s->automap >= FLAG_automapend) s->automap = FLAG_automapstart;
-#endif
   }
   if (ReserveVirtual(s, virt, newsize, key, -1, 0, 0, fixed) == -1) return -1;
+#ifdef BLINK_WINDOW
+  if (flat) {  // a page there is where its address says: it can't move
+    if (!CopyVirtual(s, old, virt, MIN(oldsize, newsize))) {
+      FreeVirtual(s, virt, newsize);
+      return enomem();
+    }
+  } else
+#endif
   if (!MoveVirtual(s, old, virt, MIN(oldsize, newsize))) {  // no memory for tables
     MoveVirtual(s, virt, old, MIN(oldsize, newsize));
     FreeVirtual(s, virt, newsize);
@@ -4386,9 +4392,6 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
     if (CopyFromUserRead(m, &hand, act, sizeof(hand)) == -1) return -1;
     flags = Read64(hand.flags);
     handler = Read64(hand.handler);
-#ifdef BLINK_WINDOW
-    if (handler > 1 && (sig == 11 || sig == 7) && getenv("BLINK_MEMLOG")) fprintf(stderr, "T handler for signal %d\n", sig);
-#endif
     if (handler == SIG_IGN_LINUX) {
       flags &= ~SA_NOCLDWAIT_LINUX;
     }

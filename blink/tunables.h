@@ -24,26 +24,17 @@
 #endif
 
 #ifdef BLINK_WINDOW
-// guest [0, kWindowSize) sits at one host block (g_winbase): generated code reaches it
-// with one compare and no page lookup, so the program, its libraries, brk, stack and
-// the first mmaps are all packed into it. Above it the usual page tables still work.
-#define kWindowSize    0x40000000
-#define kWindowLow     0x10000  // below this, generated code takes the checked path (null)
-#define kAslrMask      0x00ff0000
-#define kImageStart    0x04000000
-#define kAutomapStart  0x10000000
-#define kAutomapEnd    0x3e000000
-#define kDynInterpAddr 0x3f000000
-#define kStackTop      0x10000000
-#define kHighStart     0x200000000000  // maps that are not plain memory
-#else
+#define kWindowSize  0x80000000  // guest addresses below this may be in flat memory (memorymalloc.c)
+#define kWindowImage 0x400000    // where a program that can be anywhere goes in it
+#define kBrkRoom     0x2000000   // kept free behind the program for brk
+#define kBigReserve  0x8000000   // larger PROT_NONE maps stay out of it (glibc reserves this much per malloc arena)
+#endif
 #define kAslrMask      0x03ffff000000  // 16mb before pointers get nasty
 #define kImageStart    0x110001000000
 #define kAutomapStart  0x200000000000
 #define kAutomapEnd    0x400000000000
 #define kDynInterpAddr 0x454000000000
 #define kStackTop      0x500000000000
-#endif
 
 #define kRealSize  (16 * 1024 * 1024)  // size of ram for real mode
 #define kStackSize (8 * 1024 * 1024)   // size of stack for user mode

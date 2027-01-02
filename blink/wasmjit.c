@@ -188,7 +188,8 @@ enum {
   L_R = 21,  // i64 x 16: the guest's registers
   L_G = 37,   // i32: where blink.wasm's memory starts (BLINK_JITBLOCK)
   L_MB = 38,  // i32: m + base
-  L_PV = 39,  // i64: value loaded (flat block)
+  L_PV = 39,  // i64: a value loaded from flat memory
+  L_FLAT = 40,  // i64: bc->flatlen
 };
 
 enum {
@@ -249,10 +250,14 @@ struct Em {
   unsigned lzbits;
   u64 lzpc;
   bool legacy;  // VexMore translates an SSE instruction
-  int ebase;  // register of a base + edisp operand, or -1
+#ifdef BLINK_WINDOW
+  bool flat;    // loads try flat memory first
+  bool paged;   // not the access at hand: its page lookup is being emitted, or it is known to be elsewhere
+  int ebase;    // the access at hand is at this register + edisp; -1 = something else
   i64 edisp;
-  bool stk;   // rsp was checked in this block, and has moved by stkd since
+  bool stk;     // rsp was found to be in bc->stk in this block, and has moved by stkd since
   i64 stkd;
+#endif
   int acc;  // window of the memory access being translated, or -1
   struct {
     int base;      // register, -1 = closed
@@ -839,68 +844,32 @@ static bool Effects(const struct XedDecodedInst *x, struct Eff *f) {
 }
 
 #ifdef BLINK_WINDOW
-// EXPERIMENT (BLINK_MEM, bits): how generated code reaches the flat block
-enum { F_ON = 1, F_NOCHK = 2, F_PERM = 4, F_POISON = 8, F_TLBST = 16, F_INLINE = 32,
-       F_BASE = 64, F_STK = 128, F_WSPAN = 256, F_RSPAN = 512, F_NULL = 1024,
-       F_LFREE = 2048, F_SFREE = 4096, F_LIM = 8192, F_ZERO = 16384, F_SSE = 32768 };  // no check, but the first 64 KB are out of bounds: a trap
-extern u8 *g_winbase;
-static u8 g_perm[kWindowSize >> 12];  // 1: this page and the next may be written, and hold no code
-static u32 g_permlo = kWindowSize >> 12, g_permhi;
-#ifndef BLINK_MEMDEF
-#define BLINK_MEMDEF 0
-#endif
-static _Thread_local bool g_flatoff;  // translating with today's lookup for now
-static _Thread_local bool g_flatout;  // the access at hand is at a known address, out of the block
-static int Flat(void) {
-  static int v = -1;
-  if (v < 0) v = getenv("BLINK_MEM") ? atoi(getenv("BLINK_MEM")) : BLINK_MEMDEF;
-  return g_winbase && !g_flatoff && !g_flatout ? v : 0;
+// Flat memory (memorymalloc.c): a load reads the slot of its address. Where the last byte there is
+// 0xF7 the page may not be readable, or be elsewhere, so the page table is asked; so are all stores,
+// for they may hit code, or what is read-only. Accesses near a stack pointer that one test a block
+// found to be well inside the stack need no test.
+static bool HostReorders(void);
+#define kFlatMargin 32768  // displacements the test of a base register allows for
+#define kStkMargin  2048
+
+static bool IsFlat(struct Em *e) {
+  return e->flat && !e->paged;
 }
-static u64 Poison(unsigned lg) {
-  return 0xF7F7F7F7F7F7F7F7ull >> (64 - (8 << lg));
-}
-#define kStkMargin 2048
-static bool StkAcc(struct Em *e) {  // the access at hand is on the stack, checked before
-  return (Flat() & F_STK) && e->stk && e->ebase == 4 && e->stkd + e->edisp > -kStkMargin &&
+static bool IsStk(struct Em *e) {
+  return IsFlat(e) && e->stk && e->ebase == 4 && e->stkd + e->edisp >= -kStkMargin &&
          e->stkd + e->edisp < kStkMargin - 32;
 }
-static bool BaseAcc(struct Em *e) {
-  return (Flat() & F_BASE) && e->ebase >= 0 && e->edisp > -32768 && e->edisp < 32768;
-}
-static void InSpan(struct Em *e, int k) {  // i64 address -> i32
-  GetAt(e, &e->bc->span[k].lo), Mem(e, 0x29, 3, 0), Op(e, 0x7d);
-  GetAt(e, &e->bc->span[k].len), Mem(e, 0x29, 3, 0), Op(e, 0x54);
-}
-static void InFlat(struct Em *e, u32 size, bool write) {  // -> i32
-  int f = Flat();
-  if (f & F_NOCHK) {
-    I32(e, 1);
-  } else if (f & (write ? F_WSPAN : F_RSPAN)) {
-    Get(e, L_VA), InSpan(e, write);
-  } else if (BaseAcc(e)) {
-    LoadReg(e, e->ebase);
-    if (f & F_NULL) I64(e, -65536), Op(e, 0x7c);
-    if (f & F_LIM) GetAt(e, &e->bc->winlim), Mem(e, 0x29, 3, 0);
-    else I64(e, kWindowSize - (f & F_NULL ? 131072 : 65536));
-    Op(e, 0x54);
-  } else if (f & F_NULL) {
-    Get(e, L_VA), I64(e, -65536), Op(e, 0x7c);
-    if (f & F_LIM) GetAt(e, &e->bc->winlim), Mem(e, 0x29, 3, 0);
-    else I64(e, kWindowSize - 65536 - size);
-    Op(e, 0x54);
+static void InFlat(struct Em *e) {  // -> i32: L_VA is where slots can be
+  i64 low = g_winlow;
+  if (e->ebase >= 0 && e->edisp >= -kFlatMargin && e->edisp < kFlatMargin) {
+    LoadReg(e, e->ebase), low += kFlatMargin;
   } else {
-    Get(e, L_VA), I64(e, kWindowSize - size), Op(e, 0x54);  // lt_u
+    Get(e, L_VA);
   }
+  I64(e, -low), Op(e, 0x7c), Get(e, L_FLAT), Op(e, 0x54);  // i64.lt_u
 }
-static void FlatPerm(struct Em *e) {
-  Get(e, L_VA), Op(e, 0xa7), I32(e, 12), Op(e, 0x76);
-  Mem(e, 0x2d, 0, (u32)(uintptr_t)g_perm);
-}
-static void Probe(struct Em *e, u32 size, bool write) {
-  Get(e, L_VA);
-  Get(e, L_VA), I64(e, size - 1), Op(e, 0x7c);
-  Call(e, F_IMPORTS + g_nfun + (write ? 2 : 1));
-  Set(e, L_DL);
+static void LoadFlatLen(struct Em *e) {
+  if (e->flat) GetAt(e, &e->bc->flatlen), Mem(e, 0x29, 3, 0), Set(e, L_FLAT);
 }
 #endif
 static u32 JitTlbIndex(i64 va) {
@@ -947,7 +916,7 @@ static void PlanWindow(struct Em *e, unsigned k, unsigned kend) {
   i64 at = 0, lo = 0, hi = 0, a, b;
   bool wr = false;
 #ifdef BLINK_WINDOW
-  if (Flat() & F_ON) return;
+  if (e->flat) return;
 #endif
   for (w = 0; w < 2; ++w) {
     if (e->win[w].base >= 0 && k >= e->win[w].end) e->win[w].base = -1;
@@ -995,48 +964,23 @@ static void UseWindow(struct Em *e, int base) {  // for the access at L_VA
 // -> i32 condition: VA can be reached directly (then HostAddr gives its address)
 static void MemCheck(struct Em *e, u32 size, bool write) {
 #ifdef BLINK_WINDOW
-  int f = Flat();
-  if ((f & F_ON) && (!(write && (f & F_TLBST)) || StkAcc(e))) {
-    if (((f & F_NOCHK) && !(write && (f & F_PERM))) || StkAcc(e)) {
-      I32(e, 1);
-      return;
-    }
-    if (!write && (f & F_SSE)) {  // (what the slot holds says whether it may be read)
-      u32 g = (u32)(uintptr_t)g_winbase;
-      I32(e, 0), Set(e, L_DL);
-      InFlat(e, size, write), IfUsual(e, 0x7f);
-      Get(e, L_VA), Op(e, 0xa7);
-      if (!(f & F_ZERO)) {
-        Mem(e, 0x2d, 0, g + size - 1), I32(e, 0xF7), Op(e, 0x47);
-      } else if (size >= 8) {
-        Mem(e, 0x29, 0, g);
-        if (size > 8) Get(e, L_VA), Op(e, 0xa7), Mem(e, 0x29, 0, g + size - 8), Op(e, 0x84);
-        I64(e, 0), Op(e, 0x52);
-      } else {
-        Mem(e, size == 4 ? 0x28 : size == 2 ? 0x2f : 0x2d, 0, g), I32(e, 0), Op(e, 0x47);
-      }
-      Else(e), I32(e, 0), End(e);
-      IfUsual(e, 0x40);
-      I32(e, (i32)g), Set(e, L_DL);
-      Else(e);
-      TlbEntry(e, L_VA), Set(e, L_H);
-      InPage(e, size, write), IfUsual(e, 0x40);
-      Get(e, L_H), Mem(e, 0x28, 2, TlbOff(e, offsetof(struct JitTlb, delta))), Set(e, L_DL);
-      End(e);
-      End(e);
-    } else if (write && (f & F_PERM)) {
-      I32(e, 0), Set(e, L_DL);
-      InFlat(e, size, write), IfUsual(e, 0x40);
-      FlatPerm(e), IfUsual(e, 0x40);
-      I32(e, (i32)(uintptr_t)g_winbase), Set(e, L_DL);
-      End(e), End(e);
-      Get(e, L_DL), Op(e, 0x45), IfRare(e, 0x40);
-      Probe(e, size, write), End(e);
-    } else {
-      I32(e, (i32)(uintptr_t)g_winbase), Set(e, L_DL);
-      InFlat(e, size, write), Op(e, 0x45), IfRare(e, 0x40);
-      Probe(e, size, write), End(e);
-    }
+  if (IsStk(e)) {
+    I32(e, 1);
+    return;
+  }
+  if (IsFlat(e) && !write) {
+    I32(e, 0), Set(e, L_DL);
+    InFlat(e), IfUsual(e, 0x7f);
+    Get(e, L_VA), Op(e, 0xa7), Mem(e, 0x2d, 0, (u32)(uintptr_t)g_winbase + size - 1), I32(e, 0xF7), Op(e, 0x47);
+    Else(e), I32(e, 0), End(e);
+    IfUsual(e, 0x40);
+    I32(e, (i32)(uintptr_t)g_winbase), Set(e, L_DL);
+    Else(e);
+    TlbEntry(e, L_VA), Set(e, L_H);
+    InPage(e, size, false), IfUsual(e, 0x40);
+    Get(e, L_H), Mem(e, 0x28, 2, TlbOff(e, offsetof(struct JitTlb, delta))), Set(e, L_DL);
+    End(e);
+    End(e);
     Get(e, L_DL), I32(e, 0), Op(e, 0x47);
     return;
   }
@@ -1063,14 +1007,12 @@ static void HostAddr(struct Em *e, bool write) {  // -> i32 host address of VA
   Get(e, L_VA);
   Op(e, 0xa7);
 #ifdef BLINK_WINDOW
-  int f = Flat();
-  if ((f & F_ON) && (!(write && (f & F_TLBST)) || StkAcc(e))) {
-    if (((f & F_NOCHK) && !(write && (f & F_PERM))) || StkAcc(e)) {
-      I32(e, (i32)(uintptr_t)g_winbase);
-    } else {
-      Get(e, L_DL);
-    }
-    Op(e, 0x6a);
+  if (IsStk(e)) {
+    I32(e, (i32)(uintptr_t)g_winbase), Op(e, 0x6a);
+    return;
+  }
+  if (IsFlat(e) && !write) {
+    Get(e, L_DL), Op(e, 0x6a);
     return;
   }
 #endif
@@ -1117,133 +1059,43 @@ static void AtomicMem(struct Em *e, u8 op, unsigned lg) {
 
 static void FlagsForFault(struct Em *);
 
-static void EmitLoad0(struct Em *, unsigned);
-static void EmitStore0(struct Em *, unsigned, u8);
 #ifdef BLINK_WINDOW
-static void FlatHost(struct Em *e) {
-  Get(e, L_VA), Op(e, 0xa7);
-}
-static u32 FlatAt(struct Em *e) {  // the access's address in the block: an i32, and the offset to go with it
-  if (StkAcc(e) || BaseAcc(e)) {
-    LoadReg(e, e->ebase), Op(e, 0xa7);
-    return (u32)(uintptr_t)g_winbase + (u32)e->edisp;
-  }
-  FlatHost(e);
-  return (u32)(uintptr_t)g_winbase;
-}
-static u32 FlatTrapAt(struct Em *e) {
-  i64 d = 0;
-  if (e->ebase >= 0) {
-    LoadReg(e, e->ebase), d = e->edisp;
-  } else {
-    Get(e, L_VA);
-  }
-  Op(e, 0xa7), I32(e, (i32)(d - 65536)), Op(e, 0x6a);
-  return (u32)(uintptr_t)g_winbase + 65536;
-}
-static void FlatSlowLoad(struct Em *e, unsigned lg) {  // -> i64
-  FlagsForFault(e);
-  SyncForCall(e);
-  Probe(e, 1u << lg, false);
-  Get(e, L_DL), If(e, 0x7e);
-  FlatHost(e), Get(e, L_DL), Op(e, 0x6a), Mem(e, kLoadOp[lg], 0, 0);
-  Else(e);
-  Get(e, L_M), Get(e, L_VA), I32(e, lg), Call(e, F_LOAD);
-  End(e);
-}
-static void EmitLoad(struct Em *e, unsigned lg) {
-  int f = Flat();
+static void EmitLoad(struct Em *, unsigned);
+static void FlatLoad(struct Em *e, unsigned lg) {
   u32 g = (u32)(uintptr_t)g_winbase;
-  if (!(f & F_ON)) {
-    EmitLoad0(e, lg);
-  } else if (f & F_LFREE) {
-    g = FlatTrapAt(e), Mem(e, kLoadOp[lg], 0, g);
-  } else if (StkAcc(e)) {
-    g = FlatAt(e), Mem(e, kLoadOp[lg], 0, g);
-  } else if (f & F_POISON) {
-    I64(e, f & F_ZERO ? 0 : (i64)Poison(lg)), Set(e, L_PV);
-    InFlat(e, 1u << lg, false), IfUsual(e, 0x40);
-    FlatHost(e), Mem(e, kLoadOp[lg], 0, g), Set(e, L_PV);
-    End(e);
-    Get(e, L_PV);
-    if (f & F_ZERO) {
-      Op(e, 0x50);
-    } else if (f & F_SSE) {  // (the last byte: the access may begin in a page that can be read)
-      I64(e, (8 << lg) - 8), Op(e, 0x88), I64(e, 0xF7), Op(e, 0x51);
-    } else {
-      I64(e, (i64)Poison(lg)), Op(e, 0x51);
-    }
-    IfRare(e, 0x40);
-    if (f & F_INLINE) {
-      g_flatoff = true, EmitLoad0(e, lg), g_flatoff = false;
-    } else {
-      FlatSlowLoad(e, lg);
-    }
-    Set(e, L_PV);
-    End(e);
-    Get(e, L_PV);
-  } else if (f & F_NOCHK) {
-    FlatHost(e), Mem(e, kLoadOp[lg], 0, g);
-  } else {
-    InFlat(e, 1u << lg, false), IfUsual(e, 0x7e);
-    g = FlatAt(e), Mem(e, kLoadOp[lg], 0, g);
-    Else(e);
-    if (f & F_INLINE) {
-      g_flatoff = true, EmitLoad0(e, lg), g_flatoff = false;
-    } else {
-      FlatSlowLoad(e, lg);
-    }
-    End(e);
-  }
-}
-static void EmitStore(struct Em *e, unsigned lg, u8 val) {
-  int f = Flat();
-  u32 g = (u32)(uintptr_t)g_winbase;
-  if ((f & F_ON) && (f & F_SFREE)) {
-    g = FlatTrapAt(e), Get(e, val), Mem(e, kStoreOp[lg], 0, g);
+  if (IsStk(e)) {
+    LoadReg(e, 4), Op(e, 0xa7), Mem(e, kLoadOp[lg], 0, g + (u32)e->edisp);
     return;
   }
-  if ((f & F_ON) && StkAcc(e)) {
-    g = FlatAt(e), Get(e, val), Mem(e, kStoreOp[lg], 0, g);
-    return;
-  }
-  if (!(f & F_ON) || (f & F_TLBST)) {
-    EmitStore0(e, lg, val);
-    return;
-  }
-  if ((f & F_NOCHK) && !(f & F_PERM)) {
-    FlatHost(e), Get(e, val), Mem(e, kStoreOp[lg], 0, g);
-    return;
-  }
-  if (!(f & F_PERM)) {
-    InFlat(e, 1u << lg, true);
-  } else if (f & F_NOCHK) {
-    FlatPerm(e);
-  } else {
-    InFlat(e, 1u << lg, true), IfUsual(e, 0x7f), FlatPerm(e), Else(e), I32(e, 0), End(e);
+  I64(e, (i64)(0xF7F7F7F7F7F7F7F7ull >> (64 - (8 << lg)))), Set(e, L_PV);
+  InFlat(e);
+  if (HostReorders() && lg) {
+    Get(e, L_VA), Op(e, 0xa7), I32(e, (1 << lg) - 1), Op(e, 0x71), Op(e, 0x45), Op(e, 0x71);
   }
   IfUsual(e, 0x40);
-  g = FlatAt(e), Get(e, val), Mem(e, kStoreOp[lg], 0, g);
-  Else(e);
-  if (f & F_INLINE) {
-    g_flatoff = true, EmitStore0(e, lg, val), g_flatoff = false;
+  Get(e, L_VA), Op(e, 0xa7);
+  if (HostReorders()) {
+    WB(e->c, 0xfe), Mem(e, kAtomicLoadOp[lg], lg, g);
   } else {
-    FlagsForFault(e);
-    SyncForCall(e);
-    Probe(e, 1u << lg, true);
-    Get(e, L_DL), If(e, 0x40);
-    FlatHost(e), Get(e, L_DL), Op(e, 0x6a), Get(e, val), Mem(e, kStoreOp[lg], 0, 0);
-    Else(e);
-    Get(e, L_M), Get(e, L_VA), I32(e, lg), Get(e, val), Call(e, F_STORE);
-    End(e);
+    Mem(e, kLoadOp[lg], 0, g);
   }
+  Set(e, L_PV);
   End(e);
+  Get(e, L_PV), I64(e, (8 << lg) - 8), Op(e, 0x88), I64(e, 0xF7), Op(e, 0x51);
+  IfRare(e, 0x40);
+  e->paged = true, EmitLoad(e, lg), e->paged = false;
+  Set(e, L_PV);
+  End(e);
+  Get(e, L_PV);
 }
-#else
-#define EmitLoad0 EmitLoad
-#define EmitStore0 EmitStore
 #endif
-static void EmitLoad0(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
+static void EmitLoad(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
+#ifdef BLINK_WINDOW
+  if (IsFlat(e)) {
+    FlatLoad(e, lg);
+    return;
+  }
+#endif
   MemCheck(e, 1u << lg, false);
   IfUsual(e, 0x7e);
   HostAddr(e, false);
@@ -1271,7 +1123,14 @@ static void EmitLoad0(struct Em *e, unsigned lg) {  // VA -> i64 (zero-extended)
   End(e);
 }
 
-static void EmitStore0(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
+static void EmitStore(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
+#ifdef BLINK_WINDOW
+  if (IsStk(e)) {
+    LoadReg(e, 4), Op(e, 0xa7), Get(e, val);
+    Mem(e, kStoreOp[lg], 0, (u32)(uintptr_t)g_winbase + (u32)e->edisp);
+    return;
+  }
+#endif
   MemCheck(e, 1u << lg, true);
   IfUsual(e, 0x40);
   HostAddr(e, true);
@@ -1298,6 +1157,14 @@ static void EmitStore0(struct Em *e, unsigned lg, u8 val) {  // [VA] = val
   Call(e, F_STORE);
   CloseWindows(e);
   End(e);
+}
+
+static void UseBase(struct Em *e, int base, i64 disp) {  // the access at L_VA is at that register + disp
+  UseWindow(e, base);
+#ifdef BLINK_WINDOW
+  e->ebase = base, e->edisp = disp;
+  e->paged = false;
+#endif
 }
 
 // L_VA = effective address of the modrm memory operand
@@ -1339,10 +1206,10 @@ static void EmitEa(struct Em *e, bool seg) {
     Op(e, 0x7c);
   }
   Set(e, L_VA);
-  UseWindow(e, base);
-  e->ebase = base, e->edisp = e->disp;
+  UseBase(e, base, e->disp);
 #ifdef BLINK_WINDOW
-  g_flatout = IsRipRelative(rde) && !(seg && Sego(rde)) && (u64)(e->next + e->disp) >= kWindowSize;
+  e->paged = IsRipRelative(rde) && !(seg && Sego(rde)) &&
+             (u64)(e->next + e->disp - g_winlow) >= (u64)(kWindowSize - g_winlow);
 #endif
 }
 
@@ -1783,11 +1650,7 @@ static void EmPush(struct Em *e, u8 val) {
   I64(e, 8);
   Op(e, 0x7d);
   Set(e, L_VA);
-  UseWindow(e, 4);
-  e->ebase = 4, e->edisp = -8;
-#ifdef BLINK_WINDOW
-  g_flatout = false;
-#endif
+  UseBase(e, 4, -8);
   EmitStore(e, 3, val);
   StoreRegFrom(e, 4, L_VA);
 }
@@ -1795,11 +1658,7 @@ static void EmPush(struct Em *e, u8 val) {
 static void EmPop(struct Em *e) {  // -> L_T
   LoadReg(e, 4);
   Set(e, L_VA);
-  UseWindow(e, 4);
-  e->ebase = 4, e->edisp = 0;
-#ifdef BLINK_WINDOW
-  g_flatout = false;
-#endif
+  UseBase(e, 4, 0);
   EmitLoad(e, 3);
   Set(e, L_T);
   Get(e, L_VA);
@@ -4475,7 +4334,10 @@ static void Fallback(struct Em *e, bool last) {
   if (GetFlagClobbers(e->rde) || regs) regs |= 1u << R_FLAGS;
   Reload(e, e->loaded & regs);
   if (top) {
+#ifdef BLINK_WINDOW
+    LoadFlatLen(e);  // (that may have been an mmap)
     e->stk = false;
+#endif
     e->dirty = 0;
     e->win[0].base = e->win[1].base = -1;
   } else {
@@ -4626,6 +4488,25 @@ static void FreeRegion(struct BlockCache *bc, struct JitRegion *rg) {
   free(rg);
 }
 
+#ifdef BLINK_WINDOW
+// before the block's first instruction with an operand at rsp + constant: is rsp well inside the
+// stack? f: what the instruction does; false = not known
+static bool StackTest(struct Em *e, const struct XedDecodedInst *x, struct Eff *f) {
+  e->ebase = -1, e->paged = false;
+  if (!Effects(x, f)) return false;
+  if (!e->flat || HostReorders() || e->bc->nostk || e->stk || f->base != 4) return true;
+  LoadReg(e, 4), GetAt(e, &e->bc->stk[0]), Mem(e, 0x29, 3, 0), Op(e, 0x7d);
+  GetAt(e, &e->bc->stk[1]), Mem(e, 0x29, 3, 0), Op(e, 0x54), Op(e, 0x45);
+  IfRare(e, 0x40);
+  Get(e, L_M), LoadReg(e, 4), I32(e, 2), Call(e, F_TOUCH);
+  Op(e, 0x50), IfRare(e, 0x40);
+  Fallback(e, true);  // no: this instruction by its handler, and then code without this (bc->nostk)
+  End(e), End(e);
+  e->stk = true, e->stkd = 0;
+  return true;
+}
+#endif
+
 // the blocks of e->rg: loop { block*2nb { br_table k } load0 } code0 ... codeN-1 }, inside a block
 // that ends where the function is left
 static void RegionBody(struct Em *e) {
@@ -4653,7 +4534,9 @@ static void RegionBody(struct Em *e) {
     e->dirty = 0;
     e->lz = K_NONE;
     e->win[0].base = e->win[1].base = -1;
+#ifdef BLINK_WINDOW
     e->stk = false;
+#endif
     b.pc = rg->pc[i], b.ins = rg->ins + rg->start[i], b.n = rg->start[i + 1] - rg->start[i];
     n = Successors(&b, out, &last);
     e->selfdepth = 0;
@@ -4672,20 +4555,10 @@ static void RegionBody(struct Em *e) {
       e->len = Oplength(e->rde);
       e->pc = e->next;
       e->next += e->len;
-      e->acc = -1, e->ebase = -1;
+      e->acc = -1;
 #ifdef BLINK_WINDOW
-      g_flatout = false;
       struct Eff fx;
-      bool known = (Flat() & F_STK) && Effects(x, &fx);
-      if (known && fx.base == 4 && !e->stk && (fx.write || !(Flat() & F_LFREE))) {
-        LoadReg(e, 4), InSpan(e, 2), Op(e, 0x45);
-        IfRare(e, 0x40);
-        Get(e, L_M), LoadReg(e, 4), I32(e, 2), Call(e, F_TOUCH);
-        Op(e, 0x50), IfRare(e, 0x40);
-        Fallback(e, true);  // not a stack we know: this instruction by its handler, what follows interpreted
-        End(e), End(e);
-        e->stk = true, e->stkd = 0;
-      }
+      bool known = StackTest(e, x, &fx);
 #endif
       if (!KeepsLazy(e->rde)) SettleFlags(e);
       PlanWindow(e, k, rg->start[i + 1]);
@@ -4697,8 +4570,11 @@ static void RegionBody(struct Em *e) {
         ends = !normal;
       }
 #ifdef BLINK_WINDOW
-      if (!known || fx.wr >> 4 & 1) e->stk = false;
-      else if (fx.areg == 4) e->stkd += fx.adj;
+      if (!known || fx.wr >> 4 & 1) {
+        e->stk = false;
+      } else if (fx.areg == 4) {
+        e->stkd += fx.adj;
+      }
 #endif
     }
     if (!ends) Exit(e, e->next);  // on to the next instruction
@@ -4748,6 +4624,9 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   u32 limit, i, at, need[BLINK_REGION], use[BLINK_REGION], set[BLINK_REGION];
   e.bneed = need, e.buse = use, e.bset = set;
   e.rg = rg;
+#ifdef BLINK_WINDOW
+  e.flat = g_flat;
+#endif
   free(rg->sites), rg->sites = 0;
   body.n = 0;
   RegionBody(&e);  // first pass: which registers it uses and writes, how many ways out
@@ -4769,8 +4648,11 @@ static void TranslateRegion(struct Machine *m, struct BlockCache *bc, struct Jit
   WB(c, 1), WB(c, 0x7f);    // flags
   WB(c, 16), WB(c, 0x7e);   // registers
   WB(c, 2), WB(c, 0x7f);    // base, m + base
-  WB(c, 1), WB(c, 0x7e);    // value
+  WB(c, 2), WB(c, 0x7e);    // flat memory
   Rebase(&e);
+#ifdef BLINK_WINDOW
+  LoadFlatLen(&e);
+#endif
   GetAt(&e, &bc->ek), Mem(&e, 0x28, 2, 0), Set(&e, L_K);
   WUleb(hs, hints.n / 5);
   for (i = 0; i < hints.n; i += 5) {
@@ -5355,33 +5237,31 @@ void JitGrow(struct Machine *m, struct BlockCache *bc) {
 // ---- memory slow path (called from generated code) ----
 
 #ifdef BLINK_WINDOW
-static bool SpanPage(struct Machine *m, i64 page, int k) {
-  u64 want = k ? PAGE_V | PAGE_U | PAGE_RW | PAGE_XD : PAGE_V | PAGE_U;
-  return page >= 65536 && page < kWindowSize && (FindPageTableEntry(m, page) & want) == want;
+static i64 FlatLen(void) {  // (memory grows: what was mapped since this was last asked is found by page)
+  i64 end = ((i64)__builtin_wasm_memory_size(0) << 16) - (i64)(uintptr_t)g_winbase;
+  return g_flat ? MAX(MIN(end, kWindowSize) - g_winlow - 2 * kFlatMargin, 0) : 0;
 }
-static void FillSpan(struct Machine *m, i64 page, int k) {
+static bool IsStackPage(struct Machine *m, i64 page) {
+  const u64 want = PAGE_V | PAGE_U | PAGE_RW | PAGE_XD;
+  u64 pt = FindPageTableEntry(m, page);
+  return (pt & want) == want && IsFlatPage(page, pt);
+}
+// Finds how far the stack at sp goes. false = not at its slots: this thread does without
+static bool FindStack(struct Machine *m, i64 sp) {
   struct BlockCache *bc = m->bcache;
-  struct JitSpan *s = bc->span + k, *r;
-  int i, cap = k == 2 ? 64 : 2048;
-  i64 lo = page, hi = page + 4096;
-  if (page >= kWindowSize || (s->rhi && page >= s->rlo && page < s->rhi && k != 2)) return;
-  if (k < 2) {
-    for (i = 0; i < 8; ++i) {
-      if (page >= bc->runs[k][i].rlo && page < bc->runs[k][i].rhi) return;
-    }
+  i64 lo = sp & -4096, hi = lo, max = 1 << 18;
+  while (hi - lo < max && IsStackPage(m, hi)) hi += 4096;
+  if (hi > lo) {
+    while (hi - lo < 2 * max && IsStackPage(m, lo - 4096)) lo -= 4096;
+    bc->stk[0] = lo + kStkMargin;
+    bc->stk[1] = hi - lo - 2 * kStkMargin;
+    if ((u64)(sp - bc->stk[0]) < (u64)bc->stk[1]) return true;
   }
-  if (!SpanPage(m, page, k)) return;
-  for (i = 0; i < cap && SpanPage(m, lo - 4096, k); ++i) lo -= 4096;
-  for (i = 0; i < cap && SpanPage(m, hi, k); ++i) hi += 4096;
-  if (k < 2) {
-    r = &bc->runs[k][bc->nruns[k]++ & 7];
-    r->rlo = lo, r->rhi = hi;
-  }
-  if (k == 2 || hi - lo > s->rhi - s->rlo) {
-    s->rlo = lo, s->rhi = hi;
-    s->lo = k == 2 ? lo + kStkMargin : lo;
-    s->len = hi - lo - (k == 2 ? kStkMargin : 0) - 32;
-  }
+  bc->stk[0] = bc->stk[1] = 0;
+  bc->nostk = true;
+  atomic_store_explicit(&m->opcache->resetall, true, memory_order_release);
+  atomic_store_explicit(&m->codestale, true, memory_order_release);
+  return false;
 }
 #endif
 static void JitTlbFill(struct Machine *m, i64 va, bool write) {
@@ -5399,7 +5279,7 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
   }
   t = bc->tlb + JitTlbIndex(page);
 #ifdef BLINK_WINDOW
-  if (!write && (Flat() & F_RSPAN)) FillSpan(m, page, 0);
+  bc->flatlen = FlatLen();
 #endif
 #ifdef BLINK_JITSTATS
   if ((write ? t->wtag : t->rtag) == page - 1) JITSTAT(bc, JS_XCALL, 1);
@@ -5414,17 +5294,6 @@ static void JitTlbFill(struct Machine *m, i64 va, bool write) {
   if (write && (FindPageTableEntry(m, page) & PAGE_XD) &&
       t->rtag == page - 1) {  // (else that lookup dropped the table: the page may have moved)
     t->wtag = page - 1;
-#ifdef BLINK_WINDOW
-    if (Flat() & F_WSPAN) FillSpan(m, page, 1);
-    if (page < kWindowSize - 4096 && (Flat() & F_PERM) &&
-        (FindPageTableEntry(m, page + 4096) & (PAGE_V | PAGE_U | PAGE_RW | PAGE_XD)) ==
-            (PAGE_V | PAGE_U | PAGE_RW | PAGE_XD)) {
-      u32 p = page >> 12;
-      g_perm[p] = 1;
-      if (p < g_permlo) g_permlo = p;
-      if (p >= g_permhi) g_permhi = p + 1;
-    }
-#endif
   }
 }
 
@@ -5494,10 +5363,7 @@ __attribute__((export_name("walijit_store"))) void JitStore(struct Machine *m, i
 __attribute__((export_name("walijit_touch"))) u64 WalijitTouch(struct Machine *m,
                                                                 i64 va, u32 write) {
 #ifdef BLINK_WINDOW
-  if (write == 2) {
-    FillSpan(m, va & -4096, 2);
-    return (u64)(va - m->bcache->span[2].lo) < (u64)m->bcache->span[2].len;
-  }
+  if (write == 2) return FindStack(m, va);
 #endif
   JitTlbFill(m, va, write);
   return 0;
@@ -5506,10 +5372,8 @@ __attribute__((export_name("walijit_touch"))) u64 WalijitTouch(struct Machine *m
 void JitResetTlb(struct BlockCache *bc) {
   unsigned i;
 #ifdef BLINK_WINDOW
-  if (g_permhi > g_permlo) memset(g_perm + g_permlo, 0, g_permhi - g_permlo);
-  g_permlo = kWindowSize >> 12, g_permhi = 0;
-  memset(bc->span, 0, sizeof(bc->span)), memset(bc->runs, 0, sizeof(bc->runs));
-  bc->winlim = g_winbase ? kWindowSize - 131072 : 0;
+  bc->flatlen = FlatLen();
+  bc->stk[0] = bc->stk[1] = 0;
 #endif
   for (i = 0; i < BLINK_JIT_TLB; ++i) {
     bc->tlb[i].rtag = bc->tlb[i].wtag = NoTag(i);

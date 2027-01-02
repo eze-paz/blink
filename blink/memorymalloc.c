@@ -17,10 +17,10 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <pthread.h>
@@ -87,100 +87,214 @@ static u64 TrackHostPage(u8 *ptr) {
   return (uintptr_t)ptr;
 }
 
+static bool IsZeroPage(const u8 *);
 #ifdef BLINK_WINDOW
-// one host block holds guest [0, kWindowSize): every private page mapped there lives
-// at g_winbase + address, filled at map time (file pages read in, anonymous pages zero).
-// Generated code (wasmjit.c) reads and writes it with no checks while
-// VA - kWindowLow < g_winlim; that limit is 0 once a shared map lands in the window.
+static void SlotPoison(i64, bool);
+#endif
+
+#ifdef BLINK_WINDOW
+// ---- flat memory ----
+//
+// Programs, libraries, stacks and private memory are at guest addresses that are their host address
+// less g_winbase, so that translated code (wasmjit.c) reads them with one compare and no page lookup.
+// The page table stays the truth, for system calls, the interpreter, stores and all other memory:
+//
+// - a page that may be read and is private is at its slot, g_winbase + its address, always;
+// - the slot of any other page that was ever used, or can be used some way, holds 0xF7 bytes: a load
+//   that sees them looks at the page table, and finds the fault, or the page elsewhere;
+// - slots come from the host as the program maps memory, they are not one big block: a fork copies and
+//   a process holds what is used. What the host gives to the emulator itself in between is no map of
+//   the guest's. They are not given back, only used again.
+//
+// A map at an address that is not ours to give ends it all: WindowOff.
 u8 *g_winbase;
-i64 g_winlim;
-static u64 g_winidx;  // the window's first page: its host address >> 12
-static bool g_wintried;
+i64 g_winlow;                             // the lowest slot
+bool g_flat;                              // translated code may use the slots
+static u64 g_winpages, g_wincap;          // number of slots, and how many we may take
+static i64 g_wintop;                      // past the last one
+static i64 g_brkroom, g_brkroomend;       // not for maps
+static u64 g_winours[kWindowSize / 65536 / 64];
+static u64 g_winfree[kWindowSize / 4096 / 64];  // ours, and nothing is mapped there
 
-static void WindowInit(void) {
-  u8 *p;
-  if (g_wintried) return;
-  g_wintried = true;
-  if (HasLinearMapping()) return;
-  if (!(p = (u8 *)AllocateBig(kWindowSize, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANONYMOUS_, -1, 0))) {
-    LOGF("no guest memory window: %s", DescribeHostErrno(errno));
-    return;
+static bool WindowOwns(i64 virt, i64 size) {
+  i64 a;
+  if ((u64)virt >= kWindowSize || size > kWindowSize - virt) return false;
+  for (a = virt & -65536; a < virt + size; a += 65536) {
+    if (!(g_winours[a >> 22] >> (a >> 16 & 63) & 1)) return false;
   }
-  g_winidx = (uintptr_t)p >> 12;
-  g_winbase = p;
-  g_winlim = kWindowSize - 16 - kWindowLow;
+  return true;
 }
 
-static bool IsWindowPage(u8 *page) {
-  return g_winbase && page >= g_winbase && page < g_winbase + kWindowSize;
+static void WindowMark(i64 virt, i64 size, bool isfree) {
+  i64 a;
+  for (a = virt >> 12; a < (virt + size + 4095) >> 12; ++a) {
+    if (isfree) {
+      g_winfree[a >> 6] |= (u64)1 << (a & 63);
+    } else {
+      g_winfree[a >> 6] &= ~((u64)1 << (a & 63));
+    }
+  }
 }
 
-// EXPERIMENT: what may not be read holds poison (0xF7, or zeros with BLINK_MEM bit 16384), so that a load
-// finds out from the value (wasmjit.c Poison) and asks the page table. Its contents, if any, are kept aside.
-static u8 *g_hidden[kWindowSize >> 12];
-static u8 g_zeros[4096];
-static int WindowPoison(void) {
-  static int v = -1;
-  if (v < 0) v = atoi(getenv("BLINK_MEM") ? getenv("BLINK_MEM") : "0") & 16384 ? 0 : 0xF7;
+bool WindowIsFree(i64 virt, i64 size) {
+  i64 a;
+  if (!WindowOwns(virt, size)) return false;
+  for (a = virt >> 12; a < (virt + size + 4095) >> 12; ++a) {
+    if (!(g_winfree[a >> 6] >> (a & 63) & 1)) return false;
+  }
+  return true;
+}
+
+static void WindowTake(i64 virt, i64 size) {
+  i64 a;
+  for (a = virt; a < virt + size; a += 65536) g_winours[a >> 22] |= (u64)1 << (a >> 16 & 63);
+  WindowMark(virt, size, true);
+  g_winpages += size >> 12;
+  g_wintop = MAX(g_wintop, virt + size);
+}
+
+// size bytes of free slots; -1 = none
+i64 WindowAlloc(i64 size) {
+  u8 *p;
+  u64 w;
+  i64 a, v, n, top = g_wintop >> 12, run = 0;
+  if (!g_flat) return -1;
+  n = ROUNDUP(size, 4096) >> 12;
+  for (a = g_winlow >> 12; a < top;) {
+    if ((a | 63) >= g_brkroom >> 12 && a < g_brkroomend >> 12) {
+      a = g_brkroomend >> 12;
+      run = 0;
+      continue;
+    }
+    w = g_winfree[a >> 6] >> (a & 63);
+    if (!w) {
+      run = 0;
+      a = (a | 63) + 1;
+    } else if (w == ~(u64)0) {
+      run += 64, a += 64;
+    } else {
+      run = w & 1 ? run + 1 : 0, ++a;
+    }
+    if (run >= n) return (a - run) << 12;
+  }
+  size = ROUNDUP(size, 65536);
+  if (g_winpages + (size >> 12) > g_wincap) return -1;
+  if (!(p = (u8 *)AllocateBig(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS_, -1, 0))) return -1;
+  v = (i64)(uintptr_t)p - (i64)(uintptr_t)g_winbase;
+  if (v < g_winlow || v + size > kWindowSize || (v & 65535)) {
+    FreeBig(p, size);
+    return -1;
+  }
+  WindowTake(v, size);
+  for (a = v + (n << 12); a < v + size; a += 4096) SlotPoison(a, true);
   return v;
 }
-static void WindowHide(i64 virt) {  // before: not readable any more, by the page table
-  u8 *p = g_winbase + virt, *q = g_zeros;
-  if (g_hidden[virt >> 12]) return;
-  if (memcmp(p, g_zeros, 4096)) {
-    unassert((q = (u8 *)malloc(4096)));
-    memcpy(q, p, 4096);
-  } else if (!WindowPoison()) {
-    return;
+
+// Before a program is loaded: its place, size bytes at *virt or, if that is 0, anywhere.
+// false = not in flat memory
+bool WindowStart(i64 *virt, i64 size) {
+  u8 *p;
+  i64 at, want = *virt ? *virt : kWindowImage;
+  static bool tried;
+  struct rlimit lim;
+  if (HasLinearMapping()) return false;
+  size = ROUNDUP(size, 65536) + kBrkRoom;
+  if (!tried) {
+    tried = true;
+    // half of what the host can give at most: these pages can't be swapped out. Hosts with little
+    // (phones) go without.
+    if (getenv("BLINK_FLAT") && !atoi(getenv("BLINK_FLAT"))) return false;
+    if (getrlimit(RLIMIT_AS, &lim) || lim.rlim_cur < 0x40000000) return false;
+    g_wincap = MIN(lim.rlim_cur, kWindowSize) / 2 >> 12;
+    if ((want & 65535) || want < 65536 || (u64)size >> 12 > g_wincap) return false;
+    if (!(p = (u8 *)AllocateBig(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS_, -1, 0))) return false;
+    if ((uintptr_t)p < want || want + size > kWindowSize) {
+      FreeBig(p, size);
+      return false;
+    }
+    g_winbase = p - want;
+    g_winlow = want;
+    g_flat = true;
+    WindowTake(want, size);
+  } else if (!g_flat) {
+    return false;
+  } else if (!WindowIsFree(want, size)) {  // (another program in the same process)
+    g_brkroom = g_brkroomend = 0;
+    if (*virt || (at = WindowAlloc(size)) == -1) {
+      g_flat = false;
+      return false;
+    }
+    want = at;
   }
-  g_hidden[virt >> 12] = q;
-  memset(p, WindowPoison(), 4096);
+  g_brkroom = want;
+  g_brkroomend = want + size;
+  *virt = want;
+  return true;
 }
-static void WindowShow(i64 virt) {
-  u8 *q = g_hidden[virt >> 12];
-  if (!q) return;
-  memcpy(g_winbase + virt, q, 4096);
-  if (q != g_zeros) free(q);
-  g_hidden[virt >> 12] = 0;
+
+// The program has its own idea of where something is to be: from here on translated code uses the
+// page table only, which is right for all memory.
+static void WindowOff(struct System *s, i64 virt) {
+  if (!g_flat) return;
+  LOGF("map at %#" PRIx64 ", not in flat memory: no flat memory", virt);
+  g_flat = false;
+  InvalidateSystem(s, true, true);
 }
-static void WindowFree(i64 virt) {  // unmapped
-  u8 *p = g_winbase + virt, **q = g_hidden + (virt >> 12);
-  if (*q && *q != g_zeros) free(*q);
-  if (*q || memcmp(p, g_zeros, 4096)) {  // (a page never touched stays out of the RAM)
-    memset(p, WindowPoison(), 4096);
-    *q = WindowPoison() ? g_zeros : 0;
-  }
+
+static bool IsAtSlot(i64 virt, u64 pt) {
+  return (pt & (PAGE_V | PAGE_HOST | PAGE_RSRV)) == (PAGE_V | PAGE_HOST) &&
+         (pt & PAGE_TA) == (uintptr_t)(g_winbase + (virt & -4096)) && WindowOwns(virt & -4096, 4096);
 }
-// (a big reservation: its ends only, where guard pages are)
-static void WindowMapped(i64 virt, i64 end, bool readable) {
+// for translated code: is page virt, whose entry is pt, where it looks?
+bool IsFlatPage(i64 virt, u64 pt) {
+  return g_flat && IsAtSlot(virt, pt);
+}
+
+static void SlotPoison(i64 virt, bool always) {  // (a page never used stays out of the RAM)
+  u8 *p = g_winbase + virt;
+  if (always || !IsZeroPage(p)) memset(p, 0xF7, 4096);
+}
+static void SlotClear(i64 virt) {
+  u8 *p = g_winbase + virt;
+  if (!IsZeroPage(p)) memset(p, 0, 4096);
+}
+// Page a of a map or mprotect of [virt, end), which can't be read: must its slot say so? In a big
+// reservation nobody uses, only at the ends, where programs run into it.
+static bool IsGuard(i64 a, i64 virt, i64 end) {
+  return a < virt + 65536 || a >= end - 65536;
+}
+
+static bool IsElfFile(int fd) {
+  char b[4];
+  int err = errno;
+  bool res = VfsPread(fd, b, 4, 0) == 4 && !memcmp(b, "\177ELF", 4);
+  errno = err;
+  return res;
+}
+// may a new private map be in flat memory? Of files only programs: they are read at once
+bool IsForWindow(i64 size, int prot, int fd) {
+  return g_flat && (prot & (PROT_WRITE | PROT_EXEC)) != (PROT_WRITE | PROT_EXEC) &&
+         (prot || size <= kBigReserve) && (fd == -1 || IsElfFile(fd));
+}
+
+// [virt, end) was mapped
+static void WindowMapped(i64 virt, i64 end, bool slots, bool usable, int fd, i64 offset) {
   i64 a;
-  end = MIN(ROUNDUP(end, 4096), kWindowSize);
+  long want = end - virt, got = 0, rc;
+  WindowMark(virt, end - virt, false);
   for (a = virt; a < end; a += 4096) {
-    if (readable) WindowShow(a);
-    else if (!WindowPoison() || a < virt + 65536 || a >= end - 65536) WindowHide(a);
+    if (slots) {
+      SlotClear(a);
+    } else {
+      SlotPoison(a, usable || IsGuard(a, virt, end));
+    }
   }
-}
-
-static void WindowBreak(i64 virt) {
-  fprintf(stderr, "SPIKE: shared map at %#" PRIx64 " inside the window\n", virt);
-  _exit(97);
-}
-
-// back guest page virt at its window slot: read file pages in
-static void WindowFill(i64 virt, i64 end, int fd, i64 offset) {
-  u8 *slot = g_winbase + virt;
-  long want = MIN(end, kWindowSize) - virt, got = 0, rc;
-  if (fd == -1) return;  // slots are zero while unmapped (FreePage clears them)
-  static int paged = -1;  // EXPERIMENT: a read for every page, as the first flat block did
-  if (paged < 0) paged = !!getenv("BLINK_MEMPAGED");
+  if (!slots || fd == -1) return;
   while (got < want) {
-    rc = VfsPread(fd, slot + got, paged ? MIN(4096, want - got) : want - got, offset + got);
+    rc = VfsPread(fd, g_winbase + virt + got, want - got, offset + got);
     if (rc > 0) {
       got += rc;
-    } else if (rc == -1 && errno == EINTR) {
-      continue;
-    } else {
+    } else if (!(rc == -1 && errno == EINTR)) {
       break;
     }
   }
@@ -189,9 +303,6 @@ static void WindowFill(i64 virt, i64 end, int fd, i64 offset) {
 
 void FreeAnonymousPage(struct System *s, u8 *page) {
   struct HostPage *h;
-#ifdef BLINK_WINDOW
-  if (IsWindowPage(page)) return;  // stays at its slot (already cleared)
-#endif
   unassert((h = NewHostPage()));
   LOCK(&g_allocator.lock);
   h->page = page;
@@ -1090,7 +1201,11 @@ static long SwapPick(struct System *s, struct SwapPage *v, long want) {
     do {
       pt = LoadPte(mi);
       // private memory, and not code: what is decoded or translated of that isn't looked up again
-      if ((pt & (kind | PAGE_RSRV | PAGE_MAP | PAGE_MUG | PAGE_LOCKS)) == kind) {
+      if ((pt & (kind | PAGE_RSRV | PAGE_MAP | PAGE_MUG | PAGE_LOCKS)) == kind
+#ifdef BLINK_WINDOW
+          && !IsAtSlot(virt, pt)
+#endif
+      ) {
         if ((pt & PAGE_ACC) && laps < 2) {
           CasPte(mi, pt, pt & ~PAGE_ACC);
         } else {
@@ -1718,13 +1833,14 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
   if ((entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST) {
     unassert(~entry & PAGE_RSRV);
     s->memstat.committed -= 1;
-    page = FindHostPage(entry);
 #ifdef BLINK_WINDOW
-    if (IsWindowPage(page)) {
-      WindowFree(page - g_winbase);
-    } else
+    if (IsAtSlot(virt, entry)) {
+      SlotPoison(virt & -4096, false);
+      --*rss_delta;
+      return false;
+    }
 #endif
-      ClearPage(page);
+    ClearPage((page = FindHostPage(entry)));
     FreeAnonymousPage(s, page);
     --*rss_delta;
     return false;
@@ -1949,8 +2065,11 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   pagesize = FLAG_pagesize;
 
 #ifdef BLINK_WINDOW
-  WindowInit();
-  if (shared && g_winbase && virt < kWindowSize) WindowBreak(virt);
+  bool mine = WindowOwns(virt, size);
+  bool slots = mine && !shared && (flags & PAGE_U) && (fd == -1 || IsElfFile(fd));
+  if (!mine && (u64)virt < kWindowSize) WindowOff(s, virt);
+#else
+  const bool mine = false, slots = false;
 #endif
 
   if (HasLinearMapping()) {
@@ -2052,11 +2171,11 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     s->memstat.reserved += pages;
     flags |= PAGE_SHM | PAGE_RSRV;
     live = (u64)seg << 34 | (fd == -1 ? 0 : offset);
-  } else if (
-#ifdef BLINK_WINDOW
-      virt >= kWindowSize &&
-#endif
-      fd != -1 && !shared && (seg = LiveSegment(fd, offset, size, LIVE_EXISTING))) {
+  } else if (slots) {
+    vss_delta += pages;
+    rss_delta += pages;
+    s->memstat.committed += pages;
+  } else if (fd != -1 && !shared && (seg = LiveSegment(fd, offset, size, LIVE_EXISTING))) {
     // (Linux shows what others store through their shared maps in a private one until it is
     // written to, and Wine depends on it)
     vss_delta += pages;
@@ -2085,9 +2204,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   int lazy = -1;
   i64 offset0 = offset;
   (void)offset0;
-#ifdef BLINK_WINDOW
-  if (fd != -1 && !shared && virt >= kWindowSize) lazy = GetLazyFile(fd, offset, pages);
-#endif
+  if (fd != -1 && !shared && !slots) lazy = GetLazyFile(fd, offset, pages);
 
   // a shared map is ONE host map of the whole range, its guest pages pointing into it: a host map per 4 KiB page
   // ran out of the host's shared-map slots (Penguin's adapter keeps 56 per process: Chromium's shared memory)
@@ -2101,10 +2218,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       mi = GetPageAddress(s, pt, level == 39) + ti * 8;
       if (level > 12) {
         pt = LoadPte(mi);
-        if (level == 21 && !(pt & PAGE_V) && IsWhole2M(virt, end) &&
-#ifdef BLINK_WINDOW
-            virt >= kWindowSize &&
-#endif
+        if (level == 21 && !(pt & PAGE_V) && IsWhole2M(virt, end) && !mine &&
             (flags & PAGE_RSRV) &&
             !(flags & (PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_FILE | PAGE_SHM))) {
           StorePte(mi, flags | kReserve2M);
@@ -2123,14 +2237,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       for (;;) {
         u64 real;
 #ifdef BLINK_WINDOW
-        if (!shared && g_winbase && virt >= 0 && virt < kWindowSize) {
-          if (fd != -1) offset += 4096;
-          entry = ((g_winidx + (virt >> 12)) << 12) |
-                  (flags & ~(PAGE_MAP | PAGE_MUG | PAGE_RSRV)) | PAGE_HOST |
-                  PAGE_V;
-          s->memstat.reserved -= 1;
-          s->memstat.committed += 1;
-          ++rss_delta;
+        if (slots) {
+          entry = (uintptr_t)(g_winbase + virt) | flags | PAGE_HOST | PAGE_V;
         } else
 #endif
         if (flags & PAGE_SHM) {
@@ -2251,11 +2359,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       Mapped:
         if (virt >= end) {
 #ifdef BLINK_WINDOW
-          if (!shared && g_winbase && result < kWindowSize) {
-            WindowMapped(result, end, true);
-            if (fd != -1) WindowFill(result, end, fd, offset0);
-            if (!(flags & PAGE_U)) WindowMapped(result, end, false);
-          }
+          if (mine) WindowMapped(result, end, slots, shared || fd != -1 || (flags & PAGE_RW), fd, offset0);
 #endif
           s->rss += rss_delta;
           s->vss += vss_delta;
@@ -2455,6 +2559,11 @@ int FreeVirtual(struct System *s, i64 virt, i64 size) {
     }
   }
   free(ranges.p);
+#ifdef BLINK_WINDOW
+  for (i64 a = MAX(virt, 0); a < MIN(virt + size, g_wintop); a += 4096) {
+    if (WindowOwns(a, 4096)) WindowMark(a, 4096, true);
+  }
+#endif
   s->vss += vss_delta;
   s->rss += rss_delta;
   s->memchurn -= vss_delta;
@@ -2531,6 +2640,129 @@ bool IsFullyUnmapped(struct System *s, i64 virt, i64 size) {
   }
   return true;
 }
+
+#ifdef BLINK_WINDOW
+// Page virt (its entry at mi) gets key's protection, and its bytes go to its slot when it can be read
+// now, or away from there. *was and *now: the entry before and after. false = it is not mapped, or
+// there is no memory
+static bool SlotProtect(struct System *s, i64 virt, u8 *mi, u64 key, bool guard, u64 *was, u64 *now) {
+  u64 a, pt, pt2;
+  bool locked, in, out, ok = false;
+  u8 *p = g_winbase + virt;
+  const u64 place = PAGE_TA | PAGE_HOST | PAGE_RSRV | PAGE_LAZY;
+  SwapRoom();
+  locked = SwapLock();
+  while ((pt = LoadPte(mi)) & PAGE_V) {
+    a = 0;
+    pt2 = (pt & ~(PAGE_U | PAGE_RW | PAGE_XD)) | key;
+    in = (key & PAGE_U) && !IsAtSlot(virt, pt) && !(pt & (PAGE_MAP | PAGE_MUG | PAGE_SHM));
+    out = !(key & PAGE_U) && IsAtSlot(virt, pt);
+    if ((in || out) && (pt & PAGE_LOCKS)) {
+      WaitForPageToNotBeLocked(s, virt, mi);
+      continue;
+    }
+    if (in) {
+      if (!(pt & PAGE_RSRV)) {
+        memcpy(p, FindHostPage(pt), 4096);
+      } else if (pt & PAGE_LAZY) {
+        if ((a = ReadLazyPage(s, mi, pt)) == (u64)-1) break;
+        if (!a) continue;
+        memcpy(p, FindHostPage(a), 4096);
+      } else {
+        SlotClear(virt);
+      }
+      pt2 = (pt2 & ~place) | (uintptr_t)p | PAGE_HOST;
+    } else if (out) {
+      if (IsZeroPage(p)) {
+        pt2 = (pt2 & ~place) | PAGE_RSRV;
+      } else {
+        if ((a = AllocateAnonymousPage(s)) == (u64)-1) break;
+        memcpy(FindHostPage(a), p, 4096);
+        pt2 = (pt2 & ~place) | (a & (PAGE_TA | PAGE_HOST));
+      }
+    }
+    if (!CasPte(mi, pt, pt2)) {
+      if (a) DropLazyPage(s, a);
+      if (in) SlotPoison(virt, true);
+      continue;
+    }
+    if (in) {
+      s->rss += 1;
+      if (pt & PAGE_RSRV) {
+        s->memstat.reserved -= 1;
+        s->memstat.committed += 1;
+        if (pt & PAGE_LAZY) PutLazyPage(pt), DropLazyPage(s, a);
+      } else {
+        DropLazyPage(s, pt);
+      }
+    } else if (out) {
+      s->rss -= 1;
+      if (pt2 & PAGE_RSRV) {
+        s->memstat.reserved += 1;
+        s->memstat.committed -= 1;
+      }
+      SlotPoison(virt, guard || a);
+    } else if (!(key & PAGE_U) && guard) {
+      SlotPoison(virt, true);
+    }
+    *was = pt;
+    *now = pt2;
+    ok = true;
+    break;
+  }
+  SwapUnlock(locked);
+  return ok;
+}
+
+// Copies the private memory [from, from + size) to [to, to + size), which was just mapped: one of
+// them is flat memory. Under mmap_lock.
+bool CopyVirtual(struct System *s, i64 from, i64 to, i64 size) {
+  i64 i;
+  bool is2m, locked, ok = false;
+  u64 a, b, page, x;
+  u8 *pa, *pb, *src;
+  SwapRoom();
+  locked = SwapLock();
+  for (i = 0; i < size;) {
+    if (!(pa = FindPteSlot(s, from + i, false, &is2m))) goto Done;
+    if (is2m) {
+      i = ((from + i) & -(i64)0x200000) + 0x200000 - from;
+      continue;
+    }
+    a = LoadPte(pa);
+    page = 0;
+    if (a & PAGE_LAZY) {  // swapped out
+      if ((page = ReadLazyPage(s, pa, a)) == (u64)-1) goto Done;
+      if (!page) continue;
+      src = FindHostPage(page);
+    } else if (a & PAGE_RSRV) {
+      i += 4096;
+      continue;
+    } else {
+      src = FindHostPage(a);
+    }
+    if (!IsZeroPage(src)) {
+      if (!(pb = FindPteSlot(s, to + i, true, &is2m))) goto Done;
+      while ((b = LoadPte(pb)) & PAGE_RSRV) {
+        if ((x = AllocateAnonymousPage(s)) == (u64)-1) goto Done;
+        if (CasPte(pb, b, (x & (PAGE_TA | PAGE_HOST)) | (b & ~(PAGE_TA | PAGE_RSRV)))) {
+          s->memstat.reserved -= 1;
+          s->memstat.committed += 1;
+        } else {
+          DropLazyPage(s, x);
+        }
+      }
+      memcpy(FindHostPage(b), src, 4096);
+    }
+    if (page) DropLazyPage(s, page);
+    i += 4096;
+  }
+  ok = true;
+Done:
+  SwapUnlock(locked);
+  return ok;
+}
+#endif
 
 int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
                    bool hostonly) {
@@ -2618,19 +2850,16 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
         }
         if (!hostonly) {
           for (;;) {
-            pt2 = (pt & ~(PAGE_U | PAGE_RW | PAGE_XD)) | key;
 #ifdef BLINK_WINDOW
-            if (virt < kWindowSize && g_winbase && (pt2 & PAGE_U)) WindowShow(virt);
-#endif
-            if (CasPte(mi, pt, pt2)) {
-#ifdef BLINK_WINDOW
-              if (virt < kWindowSize && g_winbase && !(pt2 & PAGE_U) &&
-                  (!WindowPoison() || virt < orig_virt + 65536 || virt >= end - 65536)) {
-                WindowHide(virt);
+            if (WindowOwns(virt, 4096)) {
+              if (!SlotProtect(s, virt, mi, key, IsGuard(virt, orig_virt, end), &pt, &pt2)) {
+                goto MemoryDisappeared;
               }
-#endif
               break;
             }
+#endif
+            pt2 = (pt & ~(PAGE_U | PAGE_RW | PAGE_XD)) | key;
+            if (CasPte(mi, pt, pt2)) break;
             pt = LoadPte(mi);
             if (!(pt & PAGE_V)) {
               goto MemoryDisappeared;

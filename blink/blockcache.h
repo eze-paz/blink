@@ -181,12 +181,9 @@ struct BlockCache {
   struct JitEntry *queue[BLINK_JIT_BATCH];
   struct JitTlb tlb[BLINK_JIT_TLB];
 #ifdef BLINK_WINDOW
-  struct JitSpan {  // guest memory in a row that may all be read [0], or written and holds no code [1], [2] = the stack's
-    i64 lo, len;    // less margins
-    i64 rlo, rhi;
-  } span[3], runs[2][8];
-  u32 nruns[2], spank;
-  i64 winlim;
+  i64 flatlen;   // flat memory (memorymalloc.c): bytes from g_winlow on that loads may try, less margins; 0 = none
+  i64 stk[2];    // the stack, all of it at its slots, writable and no code: first address and bytes, less margins
+  bool nostk;    // the stack is somewhere else
 #endif
   struct JitEntry *jit;  // [jmask + 1], zeroed: an entry with slot 0 is not callable
   u32 jmask;
