@@ -651,6 +651,10 @@ void KillOtherThreads(struct System *s) {
 #endif
 }
 
+// In a fork's child: the other threads aren't there. They were running while their memory was
+// copied, so none of it can be freed here: a pointer may be older than what it points to (a block
+// its thread was just freeing would be freed twice), and only what the locks Fork() holds protect
+// is consistent.
 void RemoveOtherThreads(struct System *s) {
 #ifdef HAVE_THREADS
   struct Dll *e, *g;
@@ -661,7 +665,14 @@ void RemoveOtherThreads(struct System *s) {
     m = MACHINE_CONTAINER(e);
     if (m != g_machine) {
       dll_remove(&s->machines, e);
-      FreeMachineUnlocked(m);
+#ifdef __wasm__
+      WaliThreadReg(m->tid, 0, 0);
+#endif
+      if (IsMakingPath(m)) {
+        AbandonJit(&s->jit, m->path.jb);
+      }
+      m->sysdepth = 0;
+      CollectPageLocks(m);
     }
   }
   UNLOCK(&s->machines_lock);
