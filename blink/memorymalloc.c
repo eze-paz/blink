@@ -2234,6 +2234,48 @@ static u8 *FindPteSlot(struct System *s, i64 virt, bool split, bool *is2m) {
   }
 }
 
+// The top of a new stack gets its pages now, side by side in the host's memory: translated code
+// then finds all that is near the stack pointer with one test (wasmjit.c StackTest). They are pages
+// like others, and may go or move like them.
+void PlaceStack(struct System *s, i64 virt, i64 size) {
+  u8 *p, *mi;
+  u64 pt;
+  long i, n = MIN(size, kStackRun) / 4096;
+  bool is2m;
+  if (HasLinearMapping() || atomic_load(&g_swapon) || SwapAt()) return;
+  if (!(p = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0))) return;
+  LOCK(&g_allocator.lock);
+  g_swap.total += n;
+  UNLOCK(&g_allocator.lock);
+  virt += size - n * 4096;
+  for (i = 0; i < n; ++i, virt += 4096, p += 4096) {
+    s->rss += 1;
+    if ((mi = FindPteSlot(s, virt, true, &is2m)) && ((pt = LoadPte(mi)) & PAGE_RSRV) &&
+        !(pt & (PAGE_LAZY | PAGE_HOST | PAGE_MAP | PAGE_MUG | PAGE_SHM)) &&
+        CasPte(mi, pt, (pt & ~(PAGE_TA | PAGE_RSRV)) | TrackHostPage(p) | PAGE_HOST)) {
+      s->memstat.reserved -= 1;
+      s->memstat.committed += 1;
+    } else {
+      s->rss -= 1;
+      FreeAnonymousPage(s, p);
+    }
+  }
+}
+
+// how the host's address of a page of private memory that may be written and holds no code differs
+// from the program's; false = it isn't one
+bool IsStackPage(struct System *s, i64 page, u32 *delta) {
+  u8 *mi;
+  u64 pt;
+  bool is2m;
+  const u64 want = PAGE_V | PAGE_U | PAGE_RW | PAGE_XD | PAGE_HOST;
+  if (!(mi = FindPteSlot(s, page, false, &is2m)) || is2m) return false;
+  pt = LoadPte(mi);
+  if ((pt & (want | PAGE_RSRV | PAGE_MAP | PAGE_MUG | PAGE_SHM | PAGE_COW)) != want) return false;
+  *delta = (u32)(uintptr_t)FindHostPage(pt) - (u32)page;
+  return true;
+}
+
 // A store to the page of a private map that still shows a live one: it becomes a copy. Returns the
 // page's entry, without PAGE_RW if it may not be written; 0 if there is no memory.
 u64 LivePrivate(struct Machine *m, i64 page) {

@@ -1545,6 +1545,10 @@ CreateTheMap:
   if (virt != -1 && newautomap != -1) {
     m->system->automap = newautomap;
   }
+  if (virt != -1 && (flags & MAP_STACK_LINUX) && fildes == -1 && !(flags & MAP_SHARED_LINUX) &&
+      !(size & 4095)) {
+    PlaceStack(m->system, virt, size);
+  }
 Finished:
   return virt;
 }

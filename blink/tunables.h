@@ -45,6 +45,7 @@
 #endif
 
 #define kRealSize  (16 * 1024 * 1024)  // size of ram for real mode
+#define kStackRun (256 * 1024)           // top of a stack that is in one piece in the host's memory
 #define kStackSize (8 * 1024 * 1024)   // size of stack for user mode
 #define kNullSize  (2 * 1024 * 1024)   // minimum user mode image address
 

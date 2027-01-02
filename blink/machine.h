@@ -532,6 +532,8 @@ int LoadInstruction2(struct Machine *, u64);
 void ExecuteInstruction(struct Machine *);
 u64 AllocatePageTable(struct System *);
 u64 AllocateAnonymousPage(struct System *);
+void PlaceStack(struct System *, i64, i64);
+bool IsStackPage(struct System *, i64, u32 *);
 void FreeAnonymousPage(struct System *, u8 *);
 u64 ReadLazyPage(struct System *, u8 *, u64);
 void DropLazyPage(struct System *, u64);

@@ -882,7 +882,9 @@ error: unsupported executable; we need:\n\
              PAGE_FILE | PAGE_U | PAGE_RW | (execstack ? 0 : PAGE_XD), -1, 0, 0,
              0)) != -1) {
       unassert(AddFileMap(m->system, stack, kStackSize, "[stack]", -1));
-      Put64(m->sp, stack + kStackSize);
+      PlaceStack(m->system, stack, kStackSize);
+      // (the last page stays empty: what is near the stack pointer is all stack, see wasmjit.c kStkMargin)
+      Put64(m->sp, stack + kStackSize - 4096);
     } else {
       LOGF("failed to reserve stack memory");
       exit(EXIT_FAILURE_EXEC_FAILED);
